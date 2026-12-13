@@ -111,6 +111,12 @@ export function parsePublicUrl(raw: string): URL {
 
 type Resolved = { address: string; family: 4 | 6 };
 
+const DNS_TTL_MS = 300_000;
+const dnsCache = new Map<string, { resolved: Resolved; expiresAt: number }>();
+
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 48, maxFreeSockets: 24 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 48, maxFreeSockets: 24 });
+
 async function resolvePublic(hostname: string): Promise<Resolved> {
   const host = bareHost(hostname);
   if (hostBlocked(host)) throw new Error("Private and local addresses are blocked.");
@@ -118,6 +124,9 @@ async function resolvePublic(hostname: string): Promise<Resolved> {
     if (isBlockedIp(host)) throw new Error("Private and local addresses are blocked.");
     return { address: host, family: isIP(host) === 6 ? 6 : 4 };
   }
+  const now = Date.now();
+  const cached = dnsCache.get(host);
+  if (cached && cached.expiresAt > now) return cached.resolved;
   let records: { address: string; family: number }[];
   try {
     records = await lookup(host, { all: true, verbatim: true });
@@ -127,7 +136,9 @@ async function resolvePublic(hostname: string): Promise<Resolved> {
   const safe = records.filter((record) => !isBlockedIp(record.address));
   const chosen = safe.find((record) => record.family === 4) ?? safe[0];
   if (!chosen) throw new Error("Private and local addresses are blocked.");
-  return { address: chosen.address, family: chosen.family === 6 ? 6 : 4 };
+  const resolved: Resolved = { address: chosen.address, family: chosen.family === 6 ? 6 : 4 };
+  dnsCache.set(host, { resolved, expiresAt: now + DNS_TTL_MS });
+  return resolved;
 }
 
 type LookupCallback = (
@@ -188,17 +199,19 @@ function safeReferer(referer: string | undefined, fallbackOrigin: string): strin
 
 export async function fetchPublic(
   raw: string,
-  options: { accept: string; maxBytes: number; prefer: "page" | "image"; referer?: string },
+  options: { accept: string; maxBytes: number; prefer: "page" | "image"; referer?: string; signal?: AbortSignal },
 ): Promise<Fetched> {
   const seen = new Set<string>();
   let current = raw;
   for (let hop = 0; hop <= 4; hop += 1) {
+    if (options.signal?.aborted) throw new Error("Request aborted.");
     const url = parsePublicUrl(current);
     if (seen.has(url.href)) throw new Error("That address redirected in a loop.");
     seen.add(url.href);
     let step: Step | null = null;
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (options.signal?.aborted) throw new Error("Request aborted.");
       try {
         const got = await sendOnce(url, options);
         if (got.kind === "done" && (got.status === 429 || got.status >= 500) && attempt < 2) {
@@ -210,6 +223,7 @@ export async function fetchPublic(
         break;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error("That site could not be reached.");
+        if (options.signal?.aborted) throw lastError;
         const transient = /took too long|could not be reached|connection dropped/i.test(lastError.message);
         if (!transient || attempt === 2) throw lastError;
         await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
@@ -237,24 +251,36 @@ type Step =
 
 function sendOnce(
   url: URL,
-  options: { accept: string; maxBytes: number; prefer: "page" | "image"; referer?: string },
+  options: { accept: string; maxBytes: number; prefer: "page" | "image"; referer?: string; signal?: AbortSignal },
 ): Promise<Step> {
   const host = bareHost(url.hostname);
   const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
-  const lib = url.protocol === "https:" ? https : http;
+  const isHttps = url.protocol === "https:";
+  const lib = isHttps ? https : http;
+  const agent = isHttps ? httpsAgent : httpAgent;
 
   return resolvePublic(host).then(
     (resolved) =>
       new Promise<Step>((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(new Error("Request aborted."));
+          return;
+        }
         let settled = false;
+        let onAbort: (() => void) | null = null;
+        const cleanup = () => {
+          if (onAbort && options.signal) options.signal.removeEventListener("abort", onAbort);
+        };
         const finish = (value: Step) => {
           if (settled) return;
           settled = true;
+          cleanup();
           resolve(value);
         };
         const fail = (error: Error) => {
           if (settled) return;
           settled = true;
+          cleanup();
           reject(error);
         };
         const req = lib.request(
@@ -262,6 +288,7 @@ function sendOnce(
             protocol: url.protocol,
             hostname: host,
             port,
+            agent,
             method: "GET",
             path: `${url.pathname}${url.search}` || "/",
             timeout: 15_000,
@@ -271,7 +298,7 @@ function sendOnce(
               "User-Agent": UA,
               Accept: options.accept,
               "Accept-Language": "en",
-              "Accept-Encoding": "gzip, deflate, br",
+              "Accept-Encoding": options.prefer === "image" ? "identity" : "gzip, deflate, br",
               Referer: safeReferer(options.referer, url.origin),
             },
             lookup: pinLookup(resolved.address, resolved.family),
@@ -315,12 +342,16 @@ function sendOnce(
         );
         req.on("timeout", () => req.destroy(new Error("That site took too long to answer.")));
         req.on("error", (error) => {
-          if (error.message === "That site took too long to answer.") {
+          if (error.message === "That site took too long to answer." || error.message === "Request aborted.") {
             fail(error);
             return;
           }
           fail(new Error("That site could not be reached."));
         });
+        if (options.signal) {
+          onAbort = () => req.destroy(new Error("Request aborted."));
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
         req.end();
       }),
   );

@@ -68,9 +68,13 @@ import {
 } from "@/lib/library";
 import { readProgress, writeProgress, type Progress } from "@/lib/progress";
 import { SAVE_CHANNEL, isSaveReady } from "@/lib/save-channel";
+import { readImageFrames } from "@/lib/stream-frames";
 
 const KEEP_LANES = 10;
-const PREFETCH_AHEAD = 2;
+const STREAM_CONCURRENCY = 14;
+const CHAPTER_CONCURRENCY = 3;
+const PREFETCH_AHEAD = 4;
+const FLUSH_CHUNK_SIZE = 10;
 const MAX_CHAPTERS_PER_RUN = 500;
 const MAX_DISMISSED = 2000;
 const DISMISSED_KEY = "vitrine-dismissed";
@@ -86,6 +90,7 @@ const LOCAL_TYPES = new Set([
 ]);
 
 type FailedChapter = { url: string; label: string; reason: string };
+type ActiveChapter = { key: string; label: string; number: number | null; received: number; total: number };
 
 function readStorageUrl(): string {
   try {
@@ -242,9 +247,11 @@ export function CabinetApp() {
   const [importing, setImporting] = useState(false);
   const [importStatus, setImportStatus] = useState("");
   const [importDetail, setImportDetail] = useState("");
+  const [activeChapters, setActiveChapters] = useState<Record<string, ActiveChapter>>({});
   const [failedChapters, setFailedChapters] = useState<FailedChapter[]>([]);
   const [queueCount, setQueueCount] = useState(0);
   const stopImport = useRef(false);
+  const importAbortRef = useRef<AbortController | null>(null);
   const activeUrl = useRef("");
   const queuedUrls = useRef<string[]>([]);
   const busy = useRef(false);
@@ -435,11 +442,14 @@ export function CabinetApp() {
     shelfId: string,
     seriesName: string,
     existingImageUrls: Set<string>,
-    edgeHashes: Map<string, { pieceId: string; chapterKey: string }>,
+    edgeHashes: Map<string, { pieceId: string | null; chapterKey: string }>,
     recurringCreditHashes: Set<string>,
+    signal: AbortSignal,
   ): Promise<{ saved: number; creditsDropped: number; failedImages: number }> {
     const chapNum = chapterNumber(page.pageUrl, page.title);
     const chapKey = chapterId(page.pageUrl, page.title) || page.pageUrl;
+    const rowKey = `${shelfId}\n${chapKey}`;
+    const label = chapNum !== null ? `Chapter ${chapNum}` : chapterLabelFromUrl(page.pageUrl);
     const candidates = page.images.filter(
       (image) =>
         isChapterImage(image) &&
@@ -448,56 +458,76 @@ export function CabinetApp() {
     );
     if (candidates.length === 0) return { saved: 0, creditsDropped: 0, failedImages: 0 };
 
-    type Downloaded = {
-      index: number;
-      image: GatheredImage;
-      bytes: Uint8Array;
-      mime: string;
-    };
-
-    const downloaded: (Downloaded | null)[] = new Array(candidates.length).fill(null);
-    let cursor = 0;
-    let failedImages = 0;
-
-    const worker = async () => {
-      while (cursor < candidates.length) {
-        if (stopImport.current) return;
-        const index = cursor;
-        cursor += 1;
-        const image = candidates[index];
-        if (!image) continue;
-        try {
-          const got = await pullImage(image.url, page.pageUrl);
-          downloaded[index] = { index, image, bytes: got.bytes, mime: got.mime };
-        } catch {
-          failedImages += 1;
-        }
-      }
-    };
-
-    const lanes = Math.min(KEEP_LANES, candidates.length);
-    await Promise.all(Array.from({ length: lanes }, () => worker()));
-    if (stopImport.current) return { saved: 0, creditsDropped: 0, failedImages };
-
-    const inputs: PieceInput[] = [];
-    const newEdgeEntries: { hash: string; url: string; chapterKey: string }[] = [];
-    const duplicatePieceIds: string[] = [];
+    const total = candidates.length;
+    let received = 0;
+    let totalSaved = 0;
     let creditsDropped = 0;
+    let failedImages = 0;
+    let pendingBatch: PieceInput[] = [];
+    let flushChain: Promise<void> = Promise.resolve();
+    const newEdgeUrls = new Map<string, string>();
+    const duplicatePieceIds: string[] = [];
+    const edgeTasks: Promise<void>[] = [];
 
-    for (let index = 0; index < downloaded.length; index += 1) {
-      const item = downloaded[index];
-      if (!item) continue;
-      if (dismissedRef.current.has(item.image.url)) continue;
+    const setRowProgress = (done: number) => {
+      setActiveChapters((current) => ({
+        ...current,
+        [rowKey]: { key: rowKey, label, number: chapNum, received: done, total },
+      }));
+    };
 
-      const copy = new Uint8Array(item.bytes.byteLength);
-      copy.set(item.bytes);
-      let blob = new Blob([copy], { type: item.mime });
-      let mime = item.mime;
-      const rawDims = imageDimensions(item.bytes);
+    const clearRowProgress = () => {
+      setActiveChapters((current) => {
+        if (!(rowKey in current)) return current;
+        const next = { ...current };
+        delete next[rowKey];
+        return next;
+      });
+    };
+
+    const flushBatch = (items: PieceInput[]) => {
+      if (items.length === 0) return;
+      flushChain = flushChain.then(async () => {
+        const filtered = items.filter((item) => {
+          const hash = newEdgeUrls.get(item.imageUrl);
+          return !hash || !recurringCreditHashes.has(hash);
+        });
+        if (filtered.length === 0) return;
+        const saved = await addPiecesBatch(filtered);
+        const lateDupIds: string[] = [];
+        for (const piece of saved) {
+          if (piece.imageUrl) existingImageUrls.add(piece.imageUrl);
+          const hash = newEdgeUrls.get(piece.imageUrl);
+          if (!hash) continue;
+          if (recurringCreditHashes.has(hash)) {
+            lateDupIds.push(piece.id);
+            continue;
+          }
+          const entry = edgeHashes.get(hash);
+          if (entry && entry.chapterKey === chapKey) {
+            entry.pieceId = piece.id;
+          }
+        }
+        if (lateDupIds.length > 0) {
+          await removePieces(lateDupIds);
+        }
+        totalSaved += saved.length - lateDupIds.length;
+      });
+    };
+
+    const handleFrame = async (index: number, image: GatheredImage, bytes: Uint8Array, mime: string) => {
+      if (stopImport.current || signal.aborted) return;
+      if (dismissedRef.current.has(image.url)) return;
+
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      let blob = new Blob([copy], { type: mime });
+      let finalMime = mime;
+      const rawDims = imageDimensions(bytes);
       let width = rawDims?.width ?? 0;
       let height = rawDims?.height ?? 0;
 
-      const isEdge = index === 0 || index >= downloaded.length - 4;
+      const isEdge = index === 0 || index >= total - 4;
       if (isEdge) {
         let light = 0;
         let strip = 0;
@@ -512,33 +542,38 @@ export function CabinetApp() {
         } catch {
           // Keep if pixel probe fails on an unusual codec.
         }
-        if (width > 0 && height > 0 && isCreditInsert(width, height, item.image.alt, light, strip, brand)) {
+        if (stopImport.current || signal.aborted) return;
+        if (width > 0 && height > 0 && isCreditInsert(width, height, image.alt, light, strip, brand)) {
           creditsDropped += 1;
-          continue;
+          return;
         }
-        const hash = await sha256Hex(item.bytes);
+        const hash = await sha256Hex(bytes);
+        if (stopImport.current || signal.aborted) return;
         if (hash) {
           if (recurringCreditHashes.has(hash)) {
             creditsDropped += 1;
-            continue;
+            return;
           }
           const prior = edgeHashes.get(hash);
           if (prior && prior.chapterKey !== chapKey) {
             recurringCreditHashes.add(hash);
-            duplicatePieceIds.push(prior.pieceId);
+            if (prior.pieceId) duplicatePieceIds.push(prior.pieceId);
             edgeHashes.delete(hash);
             creditsDropped += 1;
-            continue;
+            return;
           }
-          newEdgeEntries.push({ hash, url: item.image.url, chapterKey: chapKey });
+          if (!prior) {
+            edgeHashes.set(hash, { pieceId: null, chapterKey: chapKey });
+          }
+          newEdgeUrls.set(image.url, hash);
         }
       }
 
       if (Math.max(width, height) > LONG_EDGE) {
         try {
-          const fitted = await fitPicture(blob, mime);
+          const fitted = await fitPicture(blob, finalMime);
           blob = fitted.blob;
-          mime = fitted.mime;
+          finalMime = fitted.mime;
           width = fitted.width;
           height = fitted.height;
         } catch {
@@ -546,43 +581,125 @@ export function CabinetApp() {
         }
       }
 
-      const pageNum = pageIndex(item.image.alt);
+      if (stopImport.current || signal.aborted) return;
+      const pageNum = pageIndex(image.alt);
       const tags = [`series:${seriesName}`];
       if (chapNum !== null) tags.push(`chapter:${chapNum}`);
       if (pageNum !== null) tags.push(`page:${pageNum}`);
 
-      inputs.push({
+      pendingBatch.push({
         shelfId,
-        title: item.image.alt || `Page ${String(pageNum ?? index + 1).padStart(3, "0")}`,
+        title: image.alt || `Page ${String(pageNum ?? index + 1).padStart(3, "0")}`,
         artist: page.credit,
         notes: "",
         tags,
         sourcePage: page.pageUrl,
-        imageUrl: item.image.url,
+        imageUrl: image.url,
         host: page.host,
         width,
         height,
-        mime,
+        mime: finalMime,
         blob,
         order: (chapNum ?? 0) * 100_000 + (pageNum ?? index + 1),
       });
-    }
 
-    if (duplicatePieceIds.length > 0) {
-      await removePieces(duplicatePieceIds);
-    }
-
-    const saved = await addPiecesBatch(inputs);
-    for (const piece of saved) {
-      if (piece.imageUrl) existingImageUrls.add(piece.imageUrl);
-    }
-    for (const entry of newEdgeEntries) {
-      const piece = saved.find((row) => row.imageUrl === entry.url);
-      if (piece && !edgeHashes.has(entry.hash)) {
-        edgeHashes.set(entry.hash, { pieceId: piece.id, chapterKey: entry.chapterKey });
+      if (pendingBatch.length >= FLUSH_CHUNK_SIZE) {
+        const chunk = pendingBatch;
+        pendingBatch = [];
+        flushBatch(chunk);
       }
+    };
+
+    const enqueueFrame = (index: number, image: GatheredImage, bytes: Uint8Array, mime: string) => {
+      const task = handleFrame(index, image, bytes, mime).catch(() => {
+        failedImages += 1;
+      });
+      edgeTasks.push(task);
+    };
+
+    setRowProgress(0);
+    try {
+      let streamed = false;
+      try {
+        const response = await fetch(appPath("/api/chapter-stream"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            urls: candidates.map((item) => item.url),
+            referer: page.pageUrl,
+            concurrency: STREAM_CONCURRENCY,
+          }),
+          signal,
+        });
+        if (response.ok && response.body) {
+          streamed = true;
+          for await (const frame of readImageFrames(response.body)) {
+            if (stopImport.current || signal.aborted) break;
+            received += 1;
+            setRowProgress(received);
+            const image = candidates[frame.header.index];
+            if (!image) continue;
+            if (frame.header.error || frame.bytes.length === 0) {
+              failedImages += 1;
+              continue;
+            }
+            const mime = sniffImageMime(frame.bytes) ?? (frame.header.mime || "image/jpeg");
+            enqueueFrame(frame.header.index, image, frame.bytes, mime);
+          }
+        }
+      } catch {
+        if (signal.aborted || stopImport.current) {
+          return { saved: totalSaved, creditsDropped, failedImages };
+        }
+        if (streamed) {
+          // Stream failed midway; continue with whatever arrived.
+        }
+      }
+
+      if (!streamed && !stopImport.current && !signal.aborted) {
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < candidates.length && !stopImport.current && !signal.aborted) {
+            const index = cursor;
+            cursor += 1;
+            const image = candidates[index];
+            if (!image) continue;
+            try {
+              const got = await pullImage(image.url, page.pageUrl);
+              received += 1;
+              setRowProgress(received);
+              enqueueFrame(index, image, got.bytes, got.mime);
+            } catch {
+              received += 1;
+              setRowProgress(received);
+              failedImages += 1;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(KEEP_LANES, candidates.length) }, () => worker()));
+      }
+
+      await Promise.all(edgeTasks);
+      if (stopImport.current || signal.aborted) {
+        await flushChain;
+        return { saved: totalSaved, creditsDropped, failedImages };
+      }
+
+      if (pendingBatch.length > 0) {
+        const tail = pendingBatch;
+        pendingBatch = [];
+        flushBatch(tail);
+      }
+      await flushChain;
+
+      if (duplicatePieceIds.length > 0) {
+        await removePieces(duplicatePieceIds);
+      }
+
+      return { saved: totalSaved, creditsDropped, failedImages };
+    } finally {
+      clearRowProgress();
     }
-    return { saved: saved.length, creditsDropped, failedImages };
   }
 
   async function runImport(target = url, explicitQueue?: string[]) {
@@ -604,9 +721,12 @@ export function CabinetApp() {
 
     busy.current = true;
     stopImport.current = false;
+    const abortController = new AbortController();
+    importAbortRef.current = abortController;
     activeUrl.current = next;
     if (next) setUrl(next);
     setImporting(true);
+    setActiveChapters({});
     setFailedChapters([]);
     setImportStatus("Reading chapter list…");
     setImportDetail("");
@@ -615,6 +735,7 @@ export function CabinetApp() {
     let totalDropped = 0;
     let skippedExisting = 0;
     let chaptersSaved = 0;
+    let chaptersProcessed = 0;
     const failures: FailedChapter[] = [];
 
     try {
@@ -626,12 +747,12 @@ export function CabinetApp() {
         queue = explicitQueue;
       } else {
         firstPage = await gatherPage({ data: { url: next } });
-        if (stopImport.current) return;
+        if (stopImport.current || abortController.signal.aborted) return;
         queue = resolveImportQueue(firstPage);
       }
 
       const seedPage = firstPage ?? (await gatherPage({ data: { url: queue[0] ?? next } }));
-      if (stopImport.current) return;
+      if (stopImport.current || abortController.signal.aborted) return;
 
       const shelf = await ensureShelf(seriesTitle(seedPage.title || seedPage.host || "Series"));
       const livePieces = getCabinetSnapshot().pieces;
@@ -666,79 +787,96 @@ export function CabinetApp() {
         }
       };
 
-      const edgeHashes = new Map<string, { pieceId: string; chapterKey: string }>();
-      const recurringCreditHashes = new Set<string>();
-
-      for (let index = 0; index < queue.length; index += 1) {
-        if (stopImport.current) break;
-        const pageUrl = queue[index];
-        if (!pageUrl) continue;
-
-        const chapNum = chapterNumber(pageUrl);
-        const label = chapNum !== null ? `Chapter ${chapNum}` : chapterLabelFromUrl(pageUrl);
-        const chapKey = chapterId(pageUrl);
-
-        if (index > 0 && chapKey && existingChapterIds.has(chapKey)) {
-          skippedExisting += 1;
-          setImportStatus(`Skipping ${label} (${index + 1}/${queue.length})`);
-          continue;
-        }
-
-        setImportStatus(`${label} (${index + 1} of ${queue.length})`);
+      const updateSummaryLine = () => {
+        setImportStatus(`Importing (${chaptersProcessed}/${queue.length})`);
         setImportDetail(
           `${chaptersSaved} chapters · ${totalSaved} pages saved${totalDropped > 0 ? ` · ${totalDropped} credits dropped` : ""}${skippedExisting > 0 ? ` · ${skippedExisting} already saved` : ""}`,
         );
+      };
 
-        schedulePrefetch(index);
+      const edgeHashes = new Map<string, { pieceId: string | null; chapterKey: string }>();
+      const recurringCreditHashes = new Set<string>();
+      let queueCursor = 0;
 
-        let page: GatherResult | null = null;
-        let lastError: unknown = null;
-        for (let attempt = 0; attempt < 3 && !page; attempt += 1) {
-          if (stopImport.current) break;
-          try {
-            const key = canonicalPage(pageUrl);
-            const promise = attempt === 0 ? prefetched.get(key) : undefined;
-            const fetchTask = promise ?? gatherPage({ data: { url: pageUrl } });
-            page = await Promise.race([
-              fetchTask,
-              new Promise<GatherResult>((_, reject) =>
-                window.setTimeout(() => reject(new Error("Chapter request timed out.")), 25_000),
-              ),
-            ]);
-            prefetched.delete(key);
-          } catch (err) {
-            prefetched.delete(canonicalPage(pageUrl));
-            lastError = err;
-            if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      const chapterWorker = async () => {
+        while (!stopImport.current && !abortController.signal.aborted) {
+          const index = queueCursor;
+          queueCursor += 1;
+          if (index >= queue.length) return;
+          const pageUrl = queue[index];
+          if (!pageUrl) continue;
+
+          const chapNum = chapterNumber(pageUrl);
+          const label = chapNum !== null ? `Chapter ${chapNum}` : chapterLabelFromUrl(pageUrl);
+          const chapKey = chapterId(pageUrl);
+
+          if (index > 0 && chapKey && existingChapterIds.has(chapKey)) {
+            skippedExisting += 1;
+            chaptersProcessed += 1;
+            updateSummaryLine();
+            continue;
           }
-        }
 
-        if (stopImport.current) break;
-        if (!page) {
-          failures.push({ url: pageUrl, label, reason: errorMessage(lastError, "Could not read chapter.") });
-          continue;
-        }
+          schedulePrefetch(index);
+          updateSummaryLine();
 
-        const result = await processChapterPage(
-          page,
-          shelf.id,
-          shelf.name,
-          existingImageUrls,
-          edgeHashes,
-          recurringCreditHashes,
-        );
-        totalSaved += result.saved;
-        totalDropped += result.creditsDropped;
-        if (result.saved > 0) {
-          chaptersSaved += 1;
-          if (chapKey) existingChapterIds.add(chapKey);
-        } else if (chapKey && existingChapterIds.has(chapKey)) {
-          skippedExisting += 1;
+          let page: GatherResult | null = null;
+          let lastError: unknown = null;
+          for (let attempt = 0; attempt < 3 && !page; attempt += 1) {
+            if (stopImport.current || abortController.signal.aborted) break;
+            try {
+              const key = canonicalPage(pageUrl);
+              const promise = attempt === 0 ? prefetched.get(key) : undefined;
+              const fetchTask = promise ?? gatherPage({ data: { url: pageUrl } });
+              page = await Promise.race([
+                fetchTask,
+                new Promise<GatherResult>((_, reject) =>
+                  window.setTimeout(() => reject(new Error("Chapter request timed out.")), 25_000),
+                ),
+              ]);
+              prefetched.delete(key);
+            } catch (err) {
+              prefetched.delete(canonicalPage(pageUrl));
+              lastError = err;
+              if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+            }
+          }
+
+          if (stopImport.current || abortController.signal.aborted) break;
+          if (!page) {
+            chaptersProcessed += 1;
+            failures.push({ url: pageUrl, label, reason: errorMessage(lastError, "Could not read chapter.") });
+            updateSummaryLine();
+            continue;
+          }
+
+          const result = await processChapterPage(
+            page,
+            shelf.id,
+            shelf.name,
+            existingImageUrls,
+            edgeHashes,
+            recurringCreditHashes,
+            abortController.signal,
+          );
+          chaptersProcessed += 1;
+          totalSaved += result.saved;
+          totalDropped += result.creditsDropped;
+          if (result.saved > 0) {
+            chaptersSaved += 1;
+            if (chapKey) existingChapterIds.add(chapKey);
+          } else if (chapKey && existingChapterIds.has(chapKey)) {
+            skippedExisting += 1;
+          }
+          if (result.failedImages > 0 && result.saved === 0 && !stopImport.current) {
+            failures.push({ url: pageUrl, label, reason: `${result.failedImages} images failed to download.` });
+          }
+          updateSummaryLine();
         }
-        if (result.failedImages > 0 && result.saved === 0) {
-          failures.push({ url: pageUrl, label, reason: `${result.failedImages} images failed to download.` });
-        }
-      }
+      };
+
+      const workers = Math.min(CHAPTER_CONCURRENCY, queue.length);
+      await Promise.all(Array.from({ length: workers }, () => chapterWorker()));
 
       setFailedChapters(failures);
       const summaryParts = [
@@ -752,13 +890,17 @@ export function CabinetApp() {
       setImportDetail(summary);
       toast.success(summary);
     } catch (error) {
-      const msg = errorMessage(error, "Could not import that address.");
-      setImportStatus("Import failed");
-      setImportDetail(msg);
-      toast.error(msg);
+      if (!stopImport.current) {
+        const msg = errorMessage(error, "Could not import that address.");
+        setImportStatus("Import failed");
+        setImportDetail(msg);
+        toast.error(msg);
+      }
     } finally {
+      importAbortRef.current = null;
       busy.current = false;
       activeUrl.current = "";
+      setActiveChapters({});
       setImporting(false);
       const upcoming = queuedUrls.current.shift();
       setQueueCount(queuedUrls.current.length);
@@ -1214,6 +1356,7 @@ export function CabinetApp() {
                     tone="quiet"
                     onClick={() => {
                       stopImport.current = true;
+                      importAbortRef.current?.abort();
                       queuedUrls.current = [];
                       setQueueCount(0);
                       setImportStatus("Stopping…");
@@ -1234,6 +1377,7 @@ export function CabinetApp() {
                         tone="danger"
                         onClick={() => {
                           stopImport.current = true;
+                          importAbortRef.current?.abort();
                           queuedUrls.current = [];
                           setQueueCount(0);
                           setConfirmClearAll(false);
@@ -1277,25 +1421,36 @@ export function CabinetApp() {
               />
             </form>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted">
-              <p>
-                {importStatus
-                  ? `${importStatus}${importDetail ? ` — ${importDetail}` : ""}`
-                  : "Imports from this chapter through the end of the series, skipping credits and saved chapters."}
-                {queueCount > 0 ? ` (${queueCount} queued)` : ""}
-              </p>
-              {failedChapters.length > 0 && !importing ? (
-                <Button
-                  tone="quiet"
-                  onClick={() =>
-                    void runImport(
-                      failedChapters[0]?.url ?? "",
-                      failedChapters.map((item) => item.url),
-                    )
-                  }
-                >
-                  Retry {failedChapters.length} failed
-                </Button>
+            <div className="flex flex-col gap-1 text-sm text-muted">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p>
+                  {importStatus
+                    ? `${importStatus}${importDetail ? ` — ${importDetail}` : ""}`
+                    : "Imports from this chapter through the end of the series, skipping credits and saved chapters."}
+                  {queueCount > 0 ? ` (${queueCount} queued)` : ""}
+                </p>
+                {failedChapters.length > 0 && !importing ? (
+                  <Button
+                    tone="quiet"
+                    onClick={() =>
+                      void runImport(
+                        failedChapters[0]?.url ?? "",
+                        failedChapters.map((item) => item.url),
+                      )
+                    }
+                  >
+                    Retry {failedChapters.length} failed
+                  </Button>
+                ) : null}
+              </div>
+              {Object.keys(activeChapters).length > 0 ? (
+                <p className="text-xs text-brass tabular-nums">
+                  Downloading:{" "}
+                  {Object.values(activeChapters)
+                    .sort((a, b) => (a.number ?? 0) - (b.number ?? 0))
+                    .map((entry) => `${entry.label} (${entry.received}/${entry.total})`)
+                    .join(" · ")}
+                </p>
               ) : null}
             </div>
           </section>
@@ -1454,6 +1609,7 @@ export function CabinetApp() {
                       const checked = selectedChapters.has(item.key);
                       const isExpanded = expandedChapter === item.key;
                       const label = item.number !== null ? `Chapter ${item.number}` : item.label;
+                      const activeEntry = activeChapters[item.key];
                       const chosenInChapter = isExpanded
                         ? expandedPieces.filter((piece) => pickedPages.has(piece.id))
                         : [];
@@ -1496,6 +1652,11 @@ export function CabinetApp() {
                                 <span className="truncate">{label}</span>
                               </span>
                               <span className="shrink-0 text-sm text-muted tabular-nums">
+                                {activeEntry ? (
+                                  <span className="mr-2 text-brass">
+                                    downloading {activeEntry.received}/{activeEntry.total} ·
+                                  </span>
+                                ) : null}
                                 {item.pieces.length} pages{item.unread > 0 ? ` · ${item.unread} left` : ""}
                               </span>
                             </button>

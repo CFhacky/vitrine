@@ -47,12 +47,14 @@ export async function gatherPublic(raw: string): Promise<GatherResult> {
 export async function downloadPublicImage(
   raw: string,
   referer?: string,
+  signal?: AbortSignal,
 ): Promise<{ mime: string; body: Buffer; finalUrl: string }> {
   const fetched = await fetchPublic(raw, {
     accept: IMAGE_ACCEPT,
     maxBytes: 12 * 1024 * 1024,
     prefer: "image",
     referer,
+    signal,
   });
   if (fetched.status >= 400) throw new Error(statusMessage(fetched.status));
   if (!fetched.body || fetched.body.length === 0) throw new Error("That picture was empty.");

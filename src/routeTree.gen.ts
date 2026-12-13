@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as SaveRouteImport } from './routes/save'
+import { Route as ApiChapterStreamRouteImport } from './routes/api/chapter-stream'
 import { Route as ApiImageRouteImport } from './routes/api/image'
 
 const IndexRoute = IndexRouteImport.update({
@@ -23,6 +24,11 @@ const SaveRoute = SaveRouteImport.update({
   path: '/save',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiChapterStreamRoute = ApiChapterStreamRouteImport.update({
+  id: '/api/chapter-stream',
+  path: '/api/chapter-stream',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiImageRoute = ApiImageRouteImport.update({
   id: '/api/image',
   path: '/api/image',
@@ -32,30 +38,34 @@ const ApiImageRoute = ApiImageRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/save': typeof SaveRoute
+  '/api/chapter-stream': typeof ApiChapterStreamRoute
   '/api/image': typeof ApiImageRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/save': typeof SaveRoute
+  '/api/chapter-stream': typeof ApiChapterStreamRoute
   '/api/image': typeof ApiImageRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/save': typeof SaveRoute
+  '/api/chapter-stream': typeof ApiChapterStreamRoute
   '/api/image': typeof ApiImageRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/save' | '/api/image'
+  fullPaths: '/' | '/save' | '/api/chapter-stream' | '/api/image'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/save' | '/api/image'
-  id: '__root__' | '/' | '/save' | '/api/image'
+  to: '/' | '/save' | '/api/chapter-stream' | '/api/image'
+  id: '__root__' | '/' | '/save' | '/api/chapter-stream' | '/api/image'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   SaveRoute: typeof SaveRoute
+  ApiChapterStreamRoute: typeof ApiChapterStreamRoute
   ApiImageRoute: typeof ApiImageRoute
 }
 
@@ -75,6 +85,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SaveRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/chapter-stream': {
+      id: '/api/chapter-stream'
+      path: '/api/chapter-stream'
+      fullPath: '/api/chapter-stream'
+      preLoaderRoute: typeof ApiChapterStreamRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/image': {
       id: '/api/image'
       path: '/api/image'
@@ -88,6 +105,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   SaveRoute: SaveRoute,
+  ApiChapterStreamRoute: ApiChapterStreamRoute,
   ApiImageRoute: ApiImageRoute,
 }
 export const routeTree = rootRouteImport

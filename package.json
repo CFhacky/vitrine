@@ -16,7 +16,7 @@
     "preview:stop": "node scripts/preview.mjs stop",
     "typecheck": "tsc --noEmit",
     "check:auth": "node scripts/check-auth-invariant.mjs",
-    "test": "node --test scripts/browser-smoke-verdict.test.mjs scripts/migration-plan.test.mjs scripts/preview.test.mjs scripts/sign-out-plan.test.mjs && node --experimental-strip-types --test src/lib/import-qa.test.ts src/lib/library.test.ts src/lib/image-probe.test.ts src/lib/chapter-pdf.test.ts src/lib/crawl.test.ts src/lib/export-set.test.ts src/lib/order.test.ts src/lib/keys.test.ts src/lib/save-channel.test.ts src/server/extract.test.ts src/server/guard.test.ts src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts",
+    "test": "node --test scripts/browser-smoke-verdict.test.mjs scripts/migration-plan.test.mjs scripts/preview.test.mjs scripts/sign-out-plan.test.mjs && node --experimental-strip-types --test src/lib/import-qa.test.ts src/lib/library.test.ts src/lib/image-probe.test.ts src/lib/chapter-pdf.test.ts src/lib/stream-frames.test.ts src/lib/crawl.test.ts src/lib/export-set.test.ts src/lib/order.test.ts src/lib/keys.test.ts src/lib/save-channel.test.ts src/server/extract.test.ts src/server/guard.test.ts src/lib/app-data/app-data.test.ts src/lib/app-data/readiness-schedule.test.ts src/lib/auth/gate-identity.test.ts src/lib/auth/sign-in-gate.test.ts src/lib/preview-path-prefix.test.ts",
     "lint": "eslint .",
     "format": "prettier --write ."
   },
