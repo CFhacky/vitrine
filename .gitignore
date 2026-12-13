@@ -1,0 +1,12 @@
+node_modules
+.grok
+.tanstack
+.vercel
+artifacts
+attachments
+screenshots
+dist
+.output
+.env
+.env.*
+*.log
