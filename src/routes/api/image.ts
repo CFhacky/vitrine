@@ -5,10 +5,12 @@ export const Route = createFileRoute("/api/image")({
   server: {
     handlers: {
       GET: async ({ request }) => {
-        const raw = new URL(request.url).searchParams.get("url");
+        const params = new URL(request.url).searchParams;
+        const raw = params.get("url");
+        const ref = params.get("ref") || undefined;
         if (!raw) return Response.json({ error: "Missing picture address." }, { status: 400 });
         try {
-          const image = await downloadPublicImage(raw);
+          const image = await downloadPublicImage(raw, ref);
           return new Response(new Uint8Array(image.body), {
             status: 200,
             headers: {

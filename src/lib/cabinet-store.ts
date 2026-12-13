@@ -59,6 +59,10 @@ export function useCabinet(): Snapshot {
   return useSyncExternalStore(subscribe, () => snapshot, () => EMPTY);
 }
 
+export function getCabinetSnapshot(): Snapshot {
+  return snapshot;
+}
+
 export function pieceBlob(id: string): Blob | null {
   return blobs.get(id) ?? null;
 }
@@ -183,6 +187,27 @@ export function bootCabinet() {
   return bootPromise;
 }
 
+const pendingShelves = new Map<string, Promise<Shelf>>();
+
+export async function ensureShelf(name: string): Promise<Shelf> {
+  if (bootPromise) await bootPromise;
+  const clean = name.trim().replace(/\s+/g, " ").slice(0, 40) || "Series";
+  const key = clean.toLowerCase();
+  const existing = snapshot.shelves.find((shelf) => shelf.name.toLowerCase() === key);
+  if (existing) return existing;
+  const inflight = pendingShelves.get(key);
+  if (inflight) return inflight;
+  const promise = (async () => {
+    const again = snapshot.shelves.find((shelf) => shelf.name.toLowerCase() === key);
+    if (again) return again;
+    return addShelf(clean);
+  })().finally(() => {
+    pendingShelves.delete(key);
+  });
+  pendingShelves.set(key, promise);
+  return promise;
+}
+
 export async function addShelf(name: string): Promise<Shelf> {
   const clean = name.trim().replace(/\s+/g, " ").slice(0, 40);
   if (!clean) throw new Error("Name the shelf first.");
@@ -241,37 +266,69 @@ export async function removeShelf(id: string) {
   });
 }
 
-export async function addPiece(
-  input: Omit<Piece, "id" | "savedAt" | "bytes" | "order"> & { blob: Blob; order?: number },
-): Promise<Piece> {
-  const piece: Piece = {
-    id: crypto.randomUUID(),
-    shelfId: knownShelf(input.shelfId, snapshot.shelves),
-    title: input.title.trim().slice(0, 140) || "Untitled",
-    artist: input.artist.trim().slice(0, 120),
-    notes: input.notes.trim().slice(0, 2000),
-    tags: input.tags,
-    sourcePage: input.sourcePage,
-    imageUrl: input.imageUrl,
-    host: input.host,
-    savedAt: Date.now(),
-    width: input.width,
-    height: input.height,
-    mime: input.mime,
-    bytes: input.blob.size,
-    order: input.order ?? Date.now(),
-  };
+export type PieceInput = Omit<Piece, "id" | "savedAt" | "bytes" | "order"> & {
+  blob: Blob;
+  order?: number;
+};
+
+export async function addPiecesBatch(inputs: PieceInput[]): Promise<Piece[]> {
+  if (inputs.length === 0) return [];
+  if (bootPromise) await bootPromise;
+  const existingKeys = new Set(
+    snapshot.pieces
+      .filter((piece) => piece.imageUrl.length > 0)
+      .map((piece) => `${piece.shelfId}\n${piece.imageUrl}`),
+  );
+  const now = Date.now();
+  const created: { piece: Piece; blob: Blob }[] = [];
+  for (let index = 0; index < inputs.length; index += 1) {
+    const input = inputs[index];
+    if (!input) continue;
+    const shelfId = knownShelf(input.shelfId, snapshot.shelves);
+    if (input.imageUrl) {
+      const key = `${shelfId}\n${input.imageUrl}`;
+      if (existingKeys.has(key)) continue;
+      existingKeys.add(key);
+    }
+    const piece: Piece = {
+      id: crypto.randomUUID(),
+      shelfId,
+      title: input.title.trim().slice(0, 140) || "Untitled",
+      artist: input.artist.trim().slice(0, 120),
+      notes: input.notes.trim().slice(0, 2000),
+      tags: input.tags,
+      sourcePage: input.sourcePage,
+      imageUrl: input.imageUrl,
+      host: input.host,
+      savedAt: now + index,
+      width: input.width,
+      height: input.height,
+      mime: input.mime,
+      bytes: input.blob.size,
+      order: input.order ?? now + index,
+    };
+    created.push({ piece, blob: input.blob });
+  }
+  if (created.length === 0) return [];
   const database = await openDb();
   const tx = database.transaction("pieces", "readwrite");
-  tx.objectStore("pieces").put({ ...piece, blob: input.blob });
+  const store = tx.objectStore("pieces");
+  for (const row of created) store.put({ ...row.piece, blob: row.blob });
   try {
     await transactionDone(tx);
   } catch (error) {
     throw explain(error);
   }
-  blobs.set(piece.id, input.blob);
-  publish({ ...snapshot, pieces: [piece, ...snapshot.pieces] });
+  for (const row of created) blobs.set(row.piece.id, row.blob);
+  const added = created.map((row) => row.piece);
+  publish({ ...snapshot, pieces: [...added, ...snapshot.pieces] });
   void navigator.storage?.persist?.();
+  return added;
+}
+
+export async function addPiece(input: PieceInput): Promise<Piece> {
+  const [piece] = await addPiecesBatch([input]);
+  if (!piece) throw new Error("The picture was already saved.");
   return piece;
 }
 
@@ -374,23 +431,40 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[]): Promi
 
 export async function clearAllPieces(): Promise<void> {
   const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
+  const tx = database.transaction(["pieces", "shelves"], "readwrite");
   tx.objectStore("pieces").clear();
+  const shelfStore = tx.objectStore("shelves");
+  for (const shelf of snapshot.shelves) {
+    if (shelf.id !== UNSORTED_ID) shelfStore.delete(shelf.id);
+  }
   await transactionDone(tx);
   for (const url of objectUrls.values()) URL.revokeObjectURL(url);
   objectUrls.clear();
   blobs.clear();
-  publish({ ...snapshot, pieces: [] });
+  publish({
+    ...snapshot,
+    shelves: snapshot.shelves.filter((shelf) => shelf.id === UNSORTED_ID),
+    pieces: [],
+  });
+}
+
+export async function removePieces(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const idSet = new Set(ids);
+  const database = await openDb();
+  const tx = database.transaction("pieces", "readwrite");
+  const store = tx.objectStore("pieces");
+  for (const id of idSet) store.delete(id);
+  await transactionDone(tx);
+  for (const id of idSet) {
+    const url = objectUrls.get(id);
+    if (url) URL.revokeObjectURL(url);
+    objectUrls.delete(id);
+    blobs.delete(id);
+  }
+  publish({ ...snapshot, pieces: snapshot.pieces.filter((piece) => !idSet.has(piece.id)) });
 }
 
 export async function removePiece(id: string) {
-  const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
-  tx.objectStore("pieces").delete(id);
-  await transactionDone(tx);
-  const url = objectUrls.get(id);
-  if (url) URL.revokeObjectURL(url);
-  objectUrls.delete(id);
-  blobs.delete(id);
-  publish({ ...snapshot, pieces: snapshot.pieces.filter((piece) => piece.id !== id) });
+  await removePieces([id]);
 }

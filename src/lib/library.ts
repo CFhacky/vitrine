@@ -73,23 +73,25 @@ export function chapterNumber(url: string, title = ""): number | null {
   return labeledNumber(path) ?? labeledNumber(` ${title}`);
 }
 
-/** Scanlation inserts: a wide donation banner, or the small staff card that opens a chapter. Story pages and double-page spreads stay. */
-export function isCreditPage(width: number, height: number, label = ""): boolean {
+/** Scanlation inserts: a wide donation banner, or the small staff card that opens a chapter. Story pages, sliced strips, and double-page spreads stay. */
+export function isCreditPage(width: number, height: number, _label = ""): boolean {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width < 40 || height < 40) return false;
   const ratio = width / height;
-  if (ratio >= 1.55) return true;
+  if (ratio >= 1.55 && height >= 600) return true;
   const staff = width >= 960 && width <= 1040 && height >= 1300 && height <= 1380 && ratio < 0.85;
   return staff;
 }
 
-/** Donation banner, staff card, white promo, square server card, or a page with a support strip. Story pages and spreads stay. */
+/** Donation banner, staff card, white promo, square notice card, narrow vertical promo, or a support-strip insert. Story pages and spreads stay. */
 export function isCreditInsert(width: number, height: number, label = "", light = 0, strip = 0, brand = 0): boolean {
   if (isCreditPage(width, height, label)) return true;
-  if (light >= 0.7 && height >= 600) return true;
+  if (light >= 0.78 && height >= 600) return true;
+  if (light >= 0.68 && strip >= 0.88 && height >= 600) return true;
   const ratio = width / Math.max(height, 1);
-  if (ratio >= 0.92 && ratio <= 1.12 && height >= 600) return true;
+  if (ratio >= 0.97 && ratio <= 1.03 && height >= 600) return true;
+  if (ratio <= 0.58 && height >= 1200 && height <= 2200) return true;
   if (brand >= 0.04 && height >= 400) return true;
-  return strip >= 0.4 && height >= 600;
+  return false;
 }
 
 export function pageIndex(label: string): number | null {

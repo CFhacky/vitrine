@@ -17,6 +17,11 @@ export function SaveDesk({
   const zipName = zipDownloadName(label);
 
   useEffect(() => {
+    setZipHref(null);
+    setNote("");
+  }, [files]);
+
+  useEffect(() => {
     return () => {
       if (zipHref) URL.revokeObjectURL(zipHref);
     };

@@ -117,17 +117,20 @@ export function extractPage(html: string, pageUrl: string): GatherResult {
   }
 
   for (const el of root.querySelectorAll("img")) {
-    const srcset = largestSrcset(el.getAttribute("srcset") || el.getAttribute("data-srcset") || "");
-    const raw =
-      srcset ||
-      el.getAttribute("src") ||
+    const alt = clean(el.getAttribute("alt") || "", 180);
+    const srcset = largestSrcset(el.getAttribute("data-srcset") || el.getAttribute("srcset") || "");
+    const srcAttr = (el.getAttribute("src") || "").trim();
+    const lazyAttr =
       el.getAttribute("data-src") ||
-      el.getAttribute("data-original") ||
       el.getAttribute("data-lazy-src") ||
+      el.getAttribute("data-original") ||
+      el.getAttribute("data-url") ||
       "";
+    const resolvedSrc = srcAttr ? resolveUrl(srcAttr, base) : null;
+    const srcIsPlaceholder = !resolvedSrc || skipped(resolvedSrc, "");
+    const raw = srcset || (lazyAttr && srcIsPlaceholder ? lazyAttr : srcAttr || lazyAttr);
     const url = resolveUrl(raw, base);
     if (!url) continue;
-    const alt = clean(el.getAttribute("alt") || "", 180);
     const width = Number.parseInt(el.getAttribute("width") || "", 10);
     const height = Number.parseInt(el.getAttribute("height") || "", 10);
     if (

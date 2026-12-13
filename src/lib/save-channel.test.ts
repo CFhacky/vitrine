@@ -8,21 +8,31 @@ test("a ready ping is recognized and a file list is not", () => {
   assert.equal(isSaveReady(null), false);
 });
 
-test("a file handoff keeps names and blobs and rejects a path", () => {
+test("a file handoff allows safe nested archive paths and rejects traversal", () => {
   const blob = new Blob(["picture"], { type: "image/webp" });
   const handoff = readSaveFiles({
     channel: "vitrine-save",
     type: "files",
     label: "Chapter 10",
-    files: [{ name: "001-plate.webp", blob }],
+    files: [
+      { name: "001-plate.webp", blob },
+      { name: "Record-of-Ragnarok/Chapter-010/001.jpg", blob },
+    ],
   });
   assert.equal(handoff?.label, "Chapter 10");
-  assert.equal(handoff?.files.length, 1);
-  assert.equal(handoff?.files[0]?.name, "001-plate.webp");
-  assert.equal(readSaveFiles({
-    channel: "vitrine-save",
-    type: "files",
-    label: "Chapter 10",
-    files: [{ name: "../001-plate.webp", blob }],
-  }), null);
+  assert.equal(handoff?.files.length, 2);
+  assert.equal(handoff?.files[1]?.name, "Record-of-Ragnarok/Chapter-010/001.jpg");
+
+  for (const bad of ["../001.jpg", "a/../b.jpg", "/abs/001.jpg", "a\\b.jpg", "a//b.jpg", "./001.jpg"]) {
+    assert.equal(
+      readSaveFiles({
+        channel: "vitrine-save",
+        type: "files",
+        label: "Chapter 10",
+        files: [{ name: bad, blob }],
+      }),
+      null,
+      `expected rejection for ${bad}`,
+    );
+  }
 });

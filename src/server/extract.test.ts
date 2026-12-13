@@ -117,3 +117,17 @@ test("a site root does not follow every link", () => {
   );
   assert.deepEqual(links, ["https://museum.example/?page=2"]);
 });
+
+test("prefers data-src over lazy-load placeholder src", () => {
+  const page = extractPage(
+    `<html><body>
+      <img src="/assets/spinner.gif" data-src="https://cdn.example/ch1-p1.jpg" alt="Chapter 1 image 01">
+      <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-lazy-src="https://cdn.example/ch1-p2.jpg" alt="Chapter 1 image 02">
+    </body></html>`,
+    "https://reads.example/comic/series-chapter-1/",
+  );
+  assert.deepEqual(
+    page.images.map((item) => item.url),
+    ["https://cdn.example/ch1-p1.jpg", "https://cdn.example/ch1-p2.jpg"],
+  );
+});

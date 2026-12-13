@@ -177,9 +177,18 @@ function imageHeader(contentType: string, finalUrl: string): boolean {
   return /\.(?:jpe?g|png|gif|webp|avif)(?:$|\?)/i.test(finalUrl);
 }
 
+function safeReferer(referer: string | undefined, fallbackOrigin: string): string {
+  if (!referer) return `${fallbackOrigin}/`;
+  try {
+    return parsePublicUrl(referer).href;
+  } catch {
+    return `${fallbackOrigin}/`;
+  }
+}
+
 export async function fetchPublic(
   raw: string,
-  options: { accept: string; maxBytes: number; prefer: "page" | "image" },
+  options: { accept: string; maxBytes: number; prefer: "page" | "image"; referer?: string },
 ): Promise<Fetched> {
   const seen = new Set<string>();
   let current = raw;
@@ -226,7 +235,10 @@ type Step =
   | { kind: "redirect"; location: string }
   | { kind: "done"; status: number; contentType: string; body: Buffer | null; imageHeader: boolean };
 
-function sendOnce(url: URL, options: { accept: string; maxBytes: number; prefer: "page" | "image" }): Promise<Step> {
+function sendOnce(
+  url: URL,
+  options: { accept: string; maxBytes: number; prefer: "page" | "image"; referer?: string },
+): Promise<Step> {
   const host = bareHost(url.hostname);
   const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
   const lib = url.protocol === "https:" ? https : http;
@@ -252,7 +264,7 @@ function sendOnce(url: URL, options: { accept: string; maxBytes: number; prefer:
             port,
             method: "GET",
             path: `${url.pathname}${url.search}` || "/",
-            timeout: 12_000,
+            timeout: 15_000,
             servername: host,
             headers: {
               Host: url.host,
@@ -260,7 +272,7 @@ function sendOnce(url: URL, options: { accept: string; maxBytes: number; prefer:
               Accept: options.accept,
               "Accept-Language": "en",
               "Accept-Encoding": "gzip, deflate, br",
-              Referer: `${url.origin}/`,
+              Referer: safeReferer(options.referer, url.origin),
             },
             lookup: pinLookup(resolved.address, resolved.family),
           },

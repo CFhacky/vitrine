@@ -28,7 +28,17 @@ test("credit inserts are dropped and story pages are kept", () => {
   assert.equal(isCreditPage(1970, 1400, "Chapter 1 image 05"), false, "double-page spread");
   assert.equal(isCreditInsert(900, 1200, "Chapter 1 image 68", 0.96), true, "white promo");
   assert.equal(isCreditInsert(900, 1200, "Chapter 1 image 69", 0.92), true, "title card");
+  assert.equal(isCreditInsert(1440, 2048, "Chapter 10 image 49", 0.819, 0.775, 0), true, "discord promo");
+  assert.equal(isCreditInsert(2048, 2048, "Chapter 85 image 41", 0.381, 0.297, 0), true, "square notice card");
+  assert.equal(isCreditInsert(1125, 2000, "Chapter 85 image 42", 0.003, 0.011, 0.069), true, "vertical promo card");
+  assert.equal(isCreditInsert(1350, 619, "Chapter 98 image 01", 0.929, 1, 0), true, "wide advice banner");
+
+  // Real story pages & sliced panels that previously false-positived must stay
   assert.equal(isCreditInsert(1427, 2048, "Chapter 15 image 20", 0.1), false, "story page stays");
+  assert.equal(isCreditInsert(1427, 2048, "Chapter 15 image 41", 0.614, 0.51, 0), false, "bright story page stays");
+  assert.equal(isCreditInsert(2186, 1600, "Chapter 127 image 24", 0.622, 0.759, 0), false, "bright spread stays");
+  assert.equal(isCreditInsert(1400, 1500, "Chapter 126 image 01", 0.53, 0.366, 0), false, "sliced top panel stays");
+  assert.equal(isCreditInsert(1400, 557, "Chapter 126 image 02", 0.221, 0.206, 0), false, "sliced bottom strip stays");
 });
 
 test("every numbered chapter image is kept, junk is not", () => {
