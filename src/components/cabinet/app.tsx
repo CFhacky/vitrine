@@ -76,7 +76,6 @@ const CHAPTER_CONCURRENCY = 3;
 const PREFETCH_AHEAD = 4;
 const FLUSH_CHUNK_SIZE = 10;
 const MAX_CHAPTERS_PER_RUN = 500;
-const MAX_DISMISSED = 2000;
 const DISMISSED_KEY = "vitrine-dismissed";
 const URL_KEY = "vitrine-url";
 
@@ -97,26 +96,6 @@ function readStorageUrl(): string {
     return localStorage.getItem(URL_KEY) ?? "";
   } catch {
     return "";
-  }
-}
-
-function readDismissedUrls(): Set<string> {
-  try {
-    const raw = localStorage.getItem(DISMISSED_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? new Set(parsed.filter((v): v is string => typeof v === "string")) : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-function writeDismissedUrls(urls: Set<string>) {
-  try {
-    const trimmed = [...urls].slice(-MAX_DISMISSED);
-    localStorage.setItem(DISMISSED_KEY, JSON.stringify(trimmed));
-  } catch {
-    // Private mode or full quota.
   }
 }
 
@@ -272,7 +251,7 @@ export function CabinetApp() {
   const [dragOver, setDragOver] = useState(false);
   const [undoCount, setUndoCount] = useState(0);
 
-  const dismissedRef = useRef<Set<string>>(readDismissedUrls());
+  const dismissedRef = useRef<Set<string>>(new Set());
   const undoStack = useRef<{ piece: Piece; blob: Blob }[][]>([]);
   const anchorPageIndex = useRef<number | null>(null);
   const dragDepth = useRef(0);
@@ -286,6 +265,11 @@ export function CabinetApp() {
   useEffect(() => {
     void bootCabinet();
     setFramed(window.parent !== window);
+    try {
+      localStorage.removeItem(DISMISSED_KEY);
+    } catch {
+      // Ignore storage restrictions.
+    }
     return () => {
       if (saveListener.current) window.removeEventListener("message", saveListener.current);
     };
@@ -418,23 +402,15 @@ export function CabinetApp() {
   }
 
   function markDismissed(urls: string[]) {
-    let changed = false;
     for (const item of urls) {
-      if (!item) continue;
-      if (!dismissedRef.current.has(item)) {
-        dismissedRef.current.add(item);
-        changed = true;
-      }
+      if (item) dismissedRef.current.add(item);
     }
-    if (changed) writeDismissedUrls(dismissedRef.current);
   }
 
   function unmarkDismissed(urls: string[]) {
-    let changed = false;
     for (const item of urls) {
-      if (item && dismissedRef.current.delete(item)) changed = true;
+      if (item) dismissedRef.current.delete(item);
     }
-    if (changed) writeDismissedUrls(dismissedRef.current);
   }
 
   async function processChapterPage(
@@ -1075,7 +1051,7 @@ export function CabinetApp() {
     }
   }
 
-  async function deletePiecesByIds(ids: string[], label: string) {
+  async function deletePiecesByIds(ids: string[], label: string, rememberDismissed = true) {
     if (ids.length === 0) return;
     const undoRows: { piece: Piece; blob: Blob }[] = [];
     const urls: string[] = [];
@@ -1085,7 +1061,8 @@ export function CabinetApp() {
       if (piece && blob) undoRows.push({ piece, blob });
       if (piece?.imageUrl) urls.push(piece.imageUrl);
     }
-    markDismissed(urls);
+    if (rememberDismissed) markDismissed(urls);
+    else unmarkDismissed(urls);
     await removePieces(ids);
     if (undoRows.length > 0) {
       undoStack.current.push(undoRows);
@@ -1382,7 +1359,6 @@ export function CabinetApp() {
                           setQueueCount(0);
                           setConfirmClearAll(false);
                           dismissedRef.current.clear();
-                          writeDismissedUrls(dismissedRef.current);
                           undoStack.current = [];
                           setUndoCount(0);
                           setSelectedChapters(new Set());
@@ -1684,6 +1660,7 @@ export function CabinetApp() {
                                 void deletePiecesByIds(
                                   item.pieces.map((row) => row.id),
                                   label,
+                                  false,
                                 );
                               }}
                             >
