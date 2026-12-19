@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { imageDimensions, sniffImageMime } from "./image-probe.ts";
+import {
+  DHASH_THRESHOLD,
+  hammingDistanceHex,
+  imageDimensions,
+  matchesAnyDHash,
+  sniffImageMime,
+} from "./image-probe.ts";
+
+test("computes Hamming distance and matches near-duplicate dHashes", () => {
+  assert.equal(hammingDistanceHex("0000000000000000", "0000000000000000"), 0);
+  assert.equal(hammingDistanceHex("0000000000000000", "000000000000000f"), 4);
+  assert.equal(hammingDistanceHex("0000000000000000", "00000000000000ff"), 8);
+  assert.equal(matchesAnyDHash("000000000000000f", ["0000000000000000"], DHASH_THRESHOLD), true);
+  assert.equal(matchesAnyDHash("00000000000000ff", ["0000000000000000"], DHASH_THRESHOLD), false);
+});
 
 test("sniffs container mime from magic bytes", () => {
   assert.equal(sniffImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");

@@ -131,3 +131,37 @@ test("prefers data-src over lazy-load placeholder src", () => {
     ["https://cdn.example/ch1-p1.jpg", "https://cdn.example/ch1-p2.jpg"],
   );
 });
+
+test("extracts images and nextUrl from ts_reader.run scripts", () => {
+  const html = `<html><body><script>
+    ts_reader.run({"sources":[{"source":"Server 1","images":["https://cdn.example/01.jpg","https://cdn.example/02.webp","https://cdn.example/03.png"]}],"nextUrl":"https://reads.example/comic/series-chapter-2/","prevUrl":""});
+  </script></body></html>`;
+  const page = extractPage(html, "https://reads.example/comic/series-chapter-1/");
+  assert.deepEqual(
+    page.images.map((i) => i.url),
+    ["https://cdn.example/01.jpg", "https://cdn.example/02.webp", "https://cdn.example/03.png"],
+  );
+  assert.ok(page.follow.includes("https://reads.example/comic/series-chapter-2/"));
+});
+
+test("extracts chapter_preloaded_images JS arrays (Madara)", () => {
+  const html = `<html><body><script>
+    var chapter_preloaded_images = ["https:\\/\\/cdn.example\\/a.jpg","https:\\/\\/cdn.example\\/b.jpg","https:\\/\\/cdn.example\\/c.jpg"];
+  </script></body></html>`;
+  const page = extractPage(html, "https://reads.example/comic/series-chapter-1/");
+  assert.deepEqual(
+    page.images.map((i) => i.url),
+    ["https://cdn.example/a.jpg", "https://cdn.example/b.jpg", "https://cdn.example/c.jpg"],
+  );
+});
+
+test("extracts image arrays from __NEXT_DATA__ scripts", () => {
+  const html = `<html><body><script id="__NEXT_DATA__" type="application/json">
+    {"props":{"pageProps":{"cover":["https://cdn.example/cover.jpg"],"pages":["https://cdn.example/p1.jpg","https://cdn.example/p2.jpg","https://cdn.example/p3.jpg"]}}}
+  </script></body></html>`;
+  const page = extractPage(html, "https://reads.example/comic/series-chapter-1/");
+  assert.deepEqual(
+    page.images.map((i) => i.url),
+    ["https://cdn.example/p1.jpg", "https://cdn.example/p2.jpg", "https://cdn.example/p3.jpg"],
+  );
+});

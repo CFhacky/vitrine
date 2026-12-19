@@ -150,6 +150,16 @@ export function zipDownloadName(label: string): string {
   return `${cleaned}.zip`;
 }
 
+export function cbzDownloadName(label: string): string {
+  const cleaned = label.replace(/[^\w.-]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "") || "vitrine";
+  return `${cleaned}.cbz`;
+}
+
+export async function cbzStored(files: NamedFile[]): Promise<Blob> {
+  const zip = await zipStored(files);
+  return zip.slice(0, zip.size, "application/vnd.comicbook+zip");
+}
+
 export async function pickDirectory(): Promise<Directory> {
   const pick = directoryPicker();
   if (!pick) throw new Error("This browser has no folder picker. Download the zip instead.");

@@ -164,6 +164,14 @@ export function extractPage(html: string, pageUrl: string): GatherResult {
     add({ url, alt: clean(el.text || "", 180), kind: "link", score: 12 });
   }
 
+  const domPageCount = [...found.values()].filter((item) => item.kind === "page").length;
+  if (domPageCount < 3) {
+    const scriptUrls = extractScriptImages(root, base);
+    scriptUrls.forEach((url, index) => {
+      add({ url, alt: `Page ${String(index + 1).padStart(3, "0")}`, kind: "page", score: 65 });
+    });
+  }
+
   const images = dedupeCandidates(found.values())
     .slice(0, PICTURE_LIMIT)
     .map(({ url, alt, kind }) => ({ url, alt, kind }));
@@ -289,8 +297,142 @@ export function listFollowLinks(html: string, pageUrl: string): string[] {
     push(href, "same");
   }
 
+  for (const script of root.querySelectorAll("script")) {
+    const text = script.text || "";
+    if (!text.includes("ts_reader.run")) continue;
+    const parsed = parseTsReader(text);
+    if (parsed?.nextUrl) push(parsed.nextUrl, "next");
+    if (parsed?.prevUrl) push(parsed.prevUrl, "same");
+  }
+
   sames.sort((a, b) => chapterSortKey(a) - chapterSortKey(b));
   return [...nexts, ...sames, ...rest].slice(0, FOLLOW_LIMIT);
+}
+
+function parseTsReader(text: string): { images: string[]; nextUrl?: string; prevUrl?: string } | null {
+  const marker = text.indexOf("ts_reader.run(");
+  if (marker < 0) return null;
+  const start = text.indexOf("{", marker);
+  if (start < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let end = -1;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  if (end < 0) return null;
+  try {
+    const data = JSON.parse(text.slice(start, end + 1)) as {
+      sources?: { images?: unknown }[];
+      nextUrl?: unknown;
+      prevUrl?: unknown;
+    };
+    const images: string[] = [];
+    if (Array.isArray(data.sources)) {
+      for (const source of data.sources) {
+        if (!Array.isArray(source?.images)) continue;
+        for (const item of source.images) {
+          if (typeof item === "string" && item.trim()) images.push(item.trim());
+        }
+        if (images.length > 0) break;
+      }
+    }
+    return {
+      images,
+      nextUrl: typeof data.nextUrl === "string" && data.nextUrl ? data.nextUrl : undefined,
+      prevUrl: typeof data.prevUrl === "string" && data.prevUrl ? data.prevUrl : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function findLongestImageArray(value: unknown, depth = 0): string[] {
+  if (depth > 10 || value == null || typeof value !== "object") return [];
+  if (Array.isArray(value)) {
+    const strs = value.filter(
+      (item): item is string => typeof item === "string" && /^https?:\/\//i.test(item) && IMAGE_EXT.test(item),
+    );
+    let best = strs.length >= 3 ? strs : [];
+    for (const item of value) {
+      const nested = findLongestImageArray(item, depth + 1);
+      if (nested.length > best.length) best = nested;
+    }
+    return best;
+  }
+  let best: string[] = [];
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    const nested = findLongestImageArray(child, depth + 1);
+    if (nested.length > best.length) best = nested;
+  }
+  return best;
+}
+
+function extractScriptImages(root: HTMLElement, base: URL): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addUrl = (raw: string) => {
+    const resolved = resolveUrl(raw.replace(/\\\//g, "/"), base);
+    if (!resolved || seen.has(resolved) || skipped(resolved, "")) return;
+    seen.add(resolved);
+    out.push(resolved);
+  };
+
+  const nextDataEl = root.querySelector('script#__NEXT_DATA__[type="application/json"]');
+  if (nextDataEl) {
+    try {
+      const best = findLongestImageArray(JSON.parse(nextDataEl.text));
+      for (const item of best) addUrl(item);
+      if (out.length >= 3) return out;
+    } catch {
+      // Ignore malformed __NEXT_DATA__.
+    }
+  }
+
+  for (const script of root.querySelectorAll("script")) {
+    const type = (script.getAttribute("type") || "").toLowerCase();
+    if (type === "application/ld+json" || type === "application/json") continue;
+    const text = script.text || "";
+    if (!text) continue;
+
+    if (text.includes("ts_reader.run")) {
+      const parsed = parseTsReader(text);
+      if (parsed && parsed.images.length > 0) {
+        for (const item of parsed.images) addUrl(item);
+        if (out.length > 0) return out;
+      }
+    }
+
+    const arrayMatches = text.matchAll(/(?:chapter_preloaded_images|images)\s*[:=]\s*\[([^\]]{20,})\]/gi);
+    for (const match of arrayMatches) {
+      const body = match[1] ?? "";
+      const urls = [...body.matchAll(/["'](https?:\\?\/\\?\/[^"']+)["']/gi)].map((m) =>
+        (m[1] ?? "").replace(/\\\//g, "/"),
+      );
+      const valid = urls.filter((item) => IMAGE_EXT.test(item));
+      if (valid.length >= 3) {
+        for (const item of valid) addUrl(item);
+        if (out.length >= 3) return out;
+      }
+    }
+  }
+  return out;
 }
 
 function chapterSortKey(url: string): number {

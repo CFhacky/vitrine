@@ -214,3 +214,64 @@ export async function probeEdgeBlob(blob: Blob): Promise<EdgeProbe> {
     bitmap.close();
   }
 }
+
+export const DHASH_THRESHOLD = 6;
+
+/** Hamming distance between two equal-length hexadecimal perceptual hashes (0 = identical). */
+export function hammingDistanceHex(a: string, b: string): number {
+  if (!a || !b || a.length !== b.length) return Number.POSITIVE_INFINITY;
+  let distance = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    const va = Number.parseInt(a[i] ?? "", 16);
+    const vb = Number.parseInt(b[i] ?? "", 16);
+    if (Number.isNaN(va) || Number.isNaN(vb)) return Number.POSITIVE_INFINITY;
+    let xor = va ^ vb;
+    while (xor > 0) {
+      distance += xor & 1;
+      xor >>>= 1;
+    }
+  }
+  return distance;
+}
+
+/** Return true when `hash` is within `maxDist` bits of any hash in `existing`. */
+export function matchesAnyDHash(
+  hash: string,
+  existing: Iterable<string>,
+  maxDist = DHASH_THRESHOLD,
+): boolean {
+  if (!hash) return false;
+  for (const candidate of existing) {
+    if (hammingDistanceHex(hash, candidate) <= maxDist) return true;
+  }
+  return false;
+}
+
+/** Compute a 64-bit difference hash (dHash) as a 16-char hex string from a 9x8 grayscale sample. */
+export async function computeDHash(blob: Blob): Promise<string> {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 9;
+    canvas.height = 8;
+    const context = canvas.getContext("2d");
+    if (!context) return "";
+    context.drawImage(bitmap, 0, 0, 9, 8);
+    const data = context.getImageData(0, 0, 9, 8).data;
+    const luma = (x: number, y: number) => {
+      const idx = (y * 9 + x) * 4;
+      return (data[idx] ?? 0) * 0.299 + (data[idx + 1] ?? 0) * 0.587 + (data[idx + 2] ?? 0) * 0.114;
+    };
+    let hex = "";
+    for (let y = 0; y < 8; y += 1) {
+      let byte = 0;
+      for (let x = 0; x < 8; x += 1) {
+        byte = (byte << 1) | (luma(x, y) > luma(x + 1, y) ? 1 : 0);
+      }
+      hex += byte.toString(16).padStart(2, "0");
+    }
+    return hex;
+  } finally {
+    bitmap.close();
+  }
+}

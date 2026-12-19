@@ -1,6 +1,14 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/cabinet/button";
-import { pickDirectory, writeDirectory, zipDownloadName, zipStored, type NamedFile } from "@/lib/export-set";
+import {
+  cbzDownloadName,
+  cbzStored,
+  pickDirectory,
+  writeDirectory,
+  zipDownloadName,
+  zipStored,
+  type NamedFile,
+} from "@/lib/export-set";
 
 export function SaveDesk({
   label,
@@ -13,19 +21,25 @@ export function SaveDesk({
 }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  const [zipHref, setZipHref] = useState<string | null>(null);
+  const [archiveHref, setArchiveHref] = useState<string | null>(null);
+  const [archiveName, setArchiveName] = useState("");
   const zipName = zipDownloadName(label);
+  const cbzName = cbzDownloadName(label);
 
   useEffect(() => {
-    setZipHref(null);
+    setArchiveHref((current) => {
+      if (current) URL.revokeObjectURL(current);
+      return null;
+    });
+    setArchiveName("");
     setNote("");
   }, [files]);
 
   useEffect(() => {
     return () => {
-      if (zipHref) URL.revokeObjectURL(zipHref);
+      if (archiveHref) URL.revokeObjectURL(archiveHref);
     };
-  }, [zipHref]);
+  }, [archiveHref]);
 
   async function chooseFolder() {
     if (files.length === 0 || busy) return;
@@ -41,7 +55,7 @@ export function SaveDesk({
     setBusy(true);
     try {
       await writeDirectory(directory, files, (done, total) => setNote(`Writing ${done} of ${total}`));
-      setNote(`Wrote ${files.length} files into the folder, in scan order.`);
+      setNote(`Wrote ${files.length} files into the folder, in scan order (with ComicInfo.xml + manifest.json).`);
     } catch (error) {
       setNote(error instanceof Error ? error.message : "Could not write that folder.");
     } finally {
@@ -49,20 +63,25 @@ export function SaveDesk({
     }
   }
 
-  async function packZip() {
+  async function packArchive(kind: "zip" | "cbz") {
     if (files.length === 0 || busy) return;
     setBusy(true);
-    setNote("Packing the zip…");
+    setNote(kind === "cbz" ? "Packing CBZ…" : "Packing the zip…");
     try {
-      const blob = await zipStored(files);
+      const blob = kind === "cbz" ? await cbzStored(files) : await zipStored(files);
       const href = URL.createObjectURL(blob);
-      setZipHref((current) => {
+      setArchiveHref((current) => {
         if (current) URL.revokeObjectURL(current);
         return href;
       });
-      setNote("The zip is packed. Press Save zip. Then unzip it into a folder.");
+      setArchiveName(kind === "cbz" ? cbzName : zipName);
+      setNote(
+        kind === "cbz"
+          ? "The CBZ is ready. Press Save CBZ."
+          : "The zip is packed. Press Save zip. Then unzip it into a folder.",
+      );
     } catch (error) {
-      setNote(error instanceof Error ? error.message : "Could not pack that zip.");
+      setNote(error instanceof Error ? error.message : `Could not pack that ${kind}.`);
     } finally {
       setBusy(false);
     }
@@ -75,36 +94,41 @@ export function SaveDesk({
         <p className="mt-1 text-sm text-muted">
           {files.length === 0
             ? "Those pictures are not in this browser anymore."
-            : `${files.length} ${files.length === 1 ? "picture" : "pictures"}, numbered in scan order.`}
+            : `${files.length} ${files.length === 1 ? "file" : "files"}, numbered in scan order with ComicInfo.xml + manifest.json.`}
         </p>
       </div>
       {framed ? (
         <p className="text-sm text-muted">
-          This preview cannot write a folder. Use the save window. If it did not open, pack a zip here and press Save zip.
+          This preview cannot write a folder. Use Pack a zip or Pack CBZ instead.
         </p>
       ) : (
         <p className="text-sm text-muted">
-          Choose a folder on this computer. The pictures are written as separate files, in the order they were scanned.
+          Write directly into a folder on this computer, or pack a portable ZIP or comic-reader CBZ archive.
         </p>
       )}
       <div className="flex flex-wrap gap-2">
         {framed ? null : (
           <Button disabled={busy || files.length === 0} onClick={() => void chooseFolder()}>
-            {busy && !zipHref ? note || "Writing" : "Choose a folder"}
+            {busy && !archiveHref ? note || "Writing" : "Choose a folder"}
           </Button>
         )}
-        {zipHref ? (
+        {archiveHref ? (
           <a
-            href={zipHref}
-            download={zipName}
-            className="inline-flex h-11 items-center justify-center rounded-md border border-line bg-surface px-4 text-sm font-medium text-fg hover:border-brass"
+            href={archiveHref}
+            download={archiveName}
+            className="inline-flex h-11 items-center justify-center rounded-md border border-brass bg-brass px-4 text-sm font-medium text-on-accent hover:opacity-90"
           >
-            Save zip
+            {archiveName.endsWith(".cbz") ? "Save CBZ" : "Save zip"}
           </a>
         ) : (
-          <Button tone="quiet" disabled={busy || files.length === 0} onClick={() => void packZip()}>
-            Pack a zip
-          </Button>
+          <>
+            <Button tone="quiet" disabled={busy || files.length === 0} onClick={() => void packArchive("zip")}>
+              Pack a zip
+            </Button>
+            <Button tone="quiet" disabled={busy || files.length === 0} onClick={() => void packArchive("cbz")}>
+              Pack CBZ
+            </Button>
+          </>
         )}
       </div>
       {note ? <p className="text-sm text-muted">{note}</p> : null}

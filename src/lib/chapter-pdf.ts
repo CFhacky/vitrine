@@ -2,9 +2,10 @@ import { PDFDocument, type PDFImage } from "pdf-lib";
 import { sniffImageMime } from "./image-probe.ts";
 
 export type PdfPage = { bytes: Uint8Array; mime: string };
-export type JpegConverter = (bytes: Uint8Array, mime: string) => Promise<Uint8Array>;
+export type PdfOptions = { maxWidth?: number; jpegQuality?: number };
+export type JpegConverter = (bytes: Uint8Array, mime: string, options?: PdfOptions) => Promise<Uint8Array>;
 
-async function browserToJpeg(bytes: Uint8Array, mime: string): Promise<Uint8Array> {
+async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptions): Promise<Uint8Array> {
   if (typeof createImageBitmap !== "function" || typeof document === "undefined") {
     throw new Error(`Unsupported PDF image format: ${mime}`);
   }
@@ -12,15 +13,22 @@ async function browserToJpeg(bytes: Uint8Array, mime: string): Promise<Uint8Arra
   copy.set(bytes);
   const bitmap = await createImageBitmap(new Blob([copy], { type: mime || "image/webp" }));
   try {
+    const maxWidth = options?.maxWidth && options.maxWidth > 0 ? options.maxWidth : 0;
+    const scale = maxWidth > 0 && bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, bitmap.width);
-    canvas.height = Math.max(1, bitmap.height);
+    canvas.width = width;
+    canvas.height = height;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Canvas 2D context is unavailable.");
     context.fillStyle = "#ffffff";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(bitmap, 0, 0);
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    context.fillRect(0, 0, width, height);
+    context.imageSmoothingEnabled = scale < 1;
+    context.imageSmoothingQuality = "high";
+    context.drawImage(bitmap, 0, 0, width, height);
+    const quality = options?.jpegQuality ?? 0.9;
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
     if (!blob) throw new Error("Could not convert image for PDF.");
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
@@ -32,25 +40,31 @@ async function embedPageImage(
   doc: PDFDocument,
   page: PdfPage,
   convertToJpeg: JpegConverter,
+  options?: PdfOptions,
 ): Promise<PDFImage> {
   const detected = sniffImageMime(page.bytes) ?? page.mime.toLowerCase();
-  if (detected.includes("png")) {
-    try {
-      return await doc.embedPng(page.bytes);
-    } catch {
-      const jpg = await convertToJpeg(page.bytes, "image/png");
-      return doc.embedJpg(jpg);
+  const forceResize = Boolean(options?.maxWidth && options.maxWidth > 0 && typeof createImageBitmap === "function");
+
+  if (!forceResize) {
+    if (detected.includes("png")) {
+      try {
+        return await doc.embedPng(page.bytes);
+      } catch {
+        const jpg = await convertToJpeg(page.bytes, "image/png", options);
+        return doc.embedJpg(jpg);
+      }
+    }
+    if (detected.includes("jpeg") || detected.includes("jpg")) {
+      try {
+        return await doc.embedJpg(page.bytes);
+      } catch {
+        const jpg = await convertToJpeg(page.bytes, "image/jpeg", options);
+        return doc.embedJpg(jpg);
+      }
     }
   }
-  if (detected.includes("jpeg") || detected.includes("jpg")) {
-    try {
-      return await doc.embedJpg(page.bytes);
-    } catch {
-      const jpg = await convertToJpeg(page.bytes, "image/jpeg");
-      return doc.embedJpg(jpg);
-    }
-  }
-  const jpg = await convertToJpeg(page.bytes, detected || "image/webp");
+
+  const jpg = await convertToJpeg(page.bytes, detected || "image/webp", options);
   return doc.embedJpg(jpg);
 }
 
@@ -58,10 +72,11 @@ async function embedPageImage(
 export async function chapterPdf(
   pages: PdfPage[],
   convertToJpeg: JpegConverter = browserToJpeg,
+  options?: PdfOptions,
 ): Promise<Blob> {
   const doc = await PDFDocument.create();
   for (const page of pages) {
-    const image = await embedPageImage(doc, page, convertToJpeg);
+    const image = await embedPageImage(doc, page, convertToJpeg, options);
     const sheet = doc.addPage([image.width, image.height]);
     sheet.drawImage(image, { x: 0, y: 0, width: image.width, height: image.height });
   }

@@ -1,0 +1,54 @@
+export type ManifestPage = {
+  index: number;
+  file: string;
+  title: string;
+  width: number;
+  height: number;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  sourceUrl: string;
+};
+
+export type ManifestChapter = {
+  number: number | null;
+  folder: string;
+  sourcePage: string;
+  pageCount: number;
+  pages: ManifestPage[];
+};
+
+export type SeriesManifest = {
+  schemaVersion: 1;
+  series: string;
+  exportedAt: string;
+  chapterCount: number;
+  pageCount: number;
+  chapters: ManifestChapter[];
+};
+
+/** Build a deterministic JSON manifest for downstream reading/codex pipelines. */
+export function buildSeriesManifest(input: {
+  series: string;
+  exportedAt?: string;
+  chapters: ManifestChapter[];
+}): SeriesManifest {
+  const orderedChapters = [...input.chapters].sort((a, b) => {
+    if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
+    if (a.number !== null && b.number === null) return -1;
+    if (a.number === null && b.number !== null) return 1;
+    return a.folder.localeCompare(b.folder);
+  });
+  const pageCount = orderedChapters.reduce((sum, ch) => sum + ch.pages.length, 0);
+  return {
+    schemaVersion: 1,
+    series: input.series,
+    exportedAt: input.exportedAt ?? new Date().toISOString(),
+    chapterCount: orderedChapters.length,
+    pageCount,
+    chapters: orderedChapters.map((ch) => ({
+      ...ch,
+      pageCount: ch.pages.length,
+    })),
+  };
+}
