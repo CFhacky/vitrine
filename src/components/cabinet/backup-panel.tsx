@@ -1,16 +1,18 @@
+import { inspectRawRecords } from "@/lib/audit-storage";
 import { pageDigest } from "@/lib/page-digest";
-import { auditCabinet } from "@/lib/cabinet-audit";
+import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
 import { readProgress } from "@/lib/progress";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
 import { Database } from "lucide-react";
 import { Button } from "./button";
-import { useCabinet, pieceBlob, restoreEmptyCabinet } from "@/lib/cabinet-store";
-import { readImportArchive, replaceImportArchive } from "@/lib/import-journal";
+import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, restoreEmptyCabinet, type Piece, type PieceInput } from "@/lib/cabinet-store";
+import { readImportArchive, restoreEmptyJournal } from "@/lib/import-journal";
 import { encodeBackup, decodeBackup, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
-const keys = ["vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
+type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
+const keys = ["vitrine-series-meta-v1","vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
 export function BackupPanel({disabled=false, onRepair}: {
  disabled?: boolean;
  onRepair?: (url: string) => void;
@@ -25,50 +27,90 @@ export function BackupPanel({disabled=false, onRepair}: {
    try {await task()} catch(e){setMessage(e instanceof Error ? e.message : "Backup operation failed.")}
    finally {setBusy(false)}
  }
- const [issues,setIssues]=useState<ReturnType<typeof auditCabinet>>([]);
+ const [issues,setIssues]=useState<ReviewIssue[]>([]);
+ const [replacement,setReplacement] = useState<{page: Piece; hash:string; file:File} | null>(null);
  const [cancel] = useState(()=>({requested:false}));
+ const edited = cabinet.pieces.filter(p => p.imageHistory?.length);
  async function verify(){
    cancel.requested=false;
    setIssues([]);
-   const {jobs,quarantine}=await readImportArchive();
-   const findings=auditCabinet({pages:cabinet.pieces,shelves:cabinet.shelves,jobs,held:quarantine,bookmarks:readProgress().bookmarks});
+   setReplacement(null);
+   const [{jobs,quarantine},raw] = await Promise.all([readImportArchive(),readRawCabinet()]);
+   const findings:ReviewIssue[]=[...raw.issues, ...auditCabinet({
+     pages:raw.pages, shelves:raw.shelves, jobs, held:quarantine, bookmarks:readProgress().bookmarks
+   })];
    let legacy=0, checked=0;
-   const inputs = [
-     ...cabinet.pieces.map(p=>({...p, blob:pieceBlob(p.id)})),
-     ...quarantine.map(q=>q.input),
-   ];
+   const inputs: PieceInput[] = [...raw.pages, ...quarantine.map(q=>q.input)];
+   const visited = new Set<PieceInput>();
    for (let index=0; index<inputs.length; index++){
      if(cancel.requested){ setMessage("Verification cancelled. No data changed."); return; }
      const piece=inputs[index];
+     if(visited.has(piece)) continue;
+     visited.add(piece);
      if(piece.originals) inputs.push(...piece.originals);
-     const where=(cabinet.shelves.find(s=>s.id===piece.shelfId)?.name ?? "Unknown shelf")+" / "+piece.title;
-     if(!piece.blob || !piece.blob.size) {
-       findings.push({severity:"error",detail:"Missing image: "+where}); continue;
+     const where=(raw.shelves.find(s=>s.id===piece.shelfId)?.name ?? "Unknown shelf")+" / "+piece.title;
+     if(!(piece.blob instanceof Blob)){
+       findings.push({severity:"error", detail:"Missing image: "+where});
+       continue;
      }
+     const active = raw.pages[index];
+     const damage: string[]=[];
+     let hash:string | undefined;
      if(!piece.sourceDigest) legacy++;
-     else if(await pageDigest(piece.blob)!==piece.sourceDigest)
-       findings.push({severity:"error",detail:"Checksum mismatch: "+where});
-     try {
-       const image=await createImageBitmap(piece.blob);
-       image.close();
-     } catch {
-       findings.push({severity:"error",detail:"Unreadable image: "+where});
+     if(!piece.blob.size) damage.push("Missing image");
+     else {
+       if(piece.sourceDigest) {
+         try {
+           hash=await pageDigest(piece.blob);
+           if(hash!==piece.sourceDigest) damage.push("Checksum mismatch");
+         } catch { findings.push({severity:"warning",detail:"Could not check digest: "+where}); }
+       }
+       try {
+         const image=await createImageBitmap(piece.blob);
+         image.close();
+       } catch { damage.push("Unreadable image"); }
+     }
+     if(damage.length){
+       // Offer replacement only for a current stored row, never its embedded
+       // originals or a held page with a matching image address.
+       if(active && !hash) {
+         try {hash=await pageDigest(active.blob);} catch { /* Keep unreadable bytes intact. */ }
+       }
+       findings.push({
+         severity:"error", detail:damage.join(" · ")+": "+where,
+         replacement: active && hash ? {page:active,hash} : undefined,
+       });
      }
      checked++;
      if(checked%10===0) setMessage("Checking image "+checked+" of "+inputs.length);
    }
    setIssues(findings);
-   setMessage("Checked "+cabinet.pieces.length+" pages and "+(inputs.length-cabinet.pieces.length)+
+   setMessage("Checked "+raw.pages.length+" pages and "+(inputs.length-raw.pages.length)+
      " held or original images. "+findings.length+" findings. "+legacy+" without an original checksum.");
  }
+ async function applyReplacement(){
+   if(!replacement) return;
+   await replaceDamagedImage(replacement.page,replacement.hash,replacement.file);
+   setReplacement(null);
+   setIssues([]);
+   setMessage("Replaced "+replacement.page.title+". The previous image is kept below. Verify again to refresh findings.");
+ }
+ async function rollback(page:Piece) {
+   await undoImageReplacement(page);
+   setReplacement(null);
+   setIssues([]);
+   setMessage("Restored previous bytes for "+page.title+". Verify again to inspect them.");
+ }
  async function backup(){
-   const pages = cabinet.pieces.map(p=>{
-     const blob=pieceBlob(p.id);
-     if(!blob) throw Error("Missing stored image. Backup stopped.");
-     return {...p,blob};
-   });
-   const preferences=Object.fromEntries([...keys,...cabinet.shelves.map(s=>"vitrine-reader:"+s.id)].map(k=>[k,localStorage.getItem(k)]));
-   const file=await encodeBackup({pages,shelves:cabinet.shelves,journal:await readImportArchive(),preferences});
+   const raw=await readRawCabinet();
+   const shelfIds=new Set(raw.shelves.map(s=>s.id));
+   if(raw.issues.some(i=>i.severity==="error") ||
+     raw.pages.some(p=>!p.blob.size || !shelfIds.has(p.shelfId))) {
+     throw Error("Backup stopped to avoid omitting stored records. Verify the cabinet and resolve malformed rows, empty images or missing shelves first.");
+   }
+   const pages = raw.pages.map(p=>({...p,tags:p.tags??[],order:p.order??0}));
+   const preferences=Object.fromEntries([...keys,...raw.shelves.map(s=>"vitrine-reader:"+s.id)].map(k=>[k,localStorage.getItem(k)]));
+   const file=await encodeBackup({pages,shelves:raw.shelves,journal:await readImportArchive(),preferences});
    const link=document.createElement("a");
    link.href=URL.createObjectURL(file);
    link.download="Vitrine-"+new Date().toISOString().slice(0,10)+".vitrine";
@@ -77,30 +119,43 @@ export function BackupPanel({disabled=false, onRepair}: {
  }
  async function restore(){
    if(!copy) return;
-   const before=await readImportArchive();
-   if(cabinet.pieces.length || before.jobs.length || before.quarantine.length) throw Error("Restore requires an empty cabinet. Open a fresh browser profile.");
+   const [before, raw]=await Promise.all([readImportArchive(),readRawCabinet()]);
+   if(cabinet.pieces.length || raw.pages.length || raw.issues.length || raw.shelves.length!==1 || before.jobs.length || before.quarantine.length) throw Error("Restore requires an empty cabinet. Open a fresh browser profile.");
    const prefKeys=[...keys,...copy.shelves.map(s=>"vitrine-reader:"+s.id)];
    const previous=Object.fromEntries(prefKeys.map(key=>[key,localStorage.getItem(key)]));
-   function apply(values: CabinetCopy["preferences"]) {
-     for (const key of prefKeys) localStorage.removeItem(key);
-     for (const key of prefKeys) {
+   const applied=new Map<string,string|null>();
+   function apply(values: CabinetCopy["preferences"], targets: string[]) {
+     for (const key of targets) {
+       localStorage.removeItem(key);
+       applied.set(key,null);
+     }
+     for (const key of targets) {
        const value=values[key];
-       if (typeof value==="string") localStorage.setItem(key,value);
+       if (typeof value==="string") {
+         localStorage.setItem(key,value);
+         applied.set(key,value);
+       }
      }
    }
+   const rollbackJournal=await restoreEmptyJournal(copy.journal);
    try {
-     apply(copy.preferences);
-     await replaceImportArchive(copy.journal);
-     try {await restoreEmptyCabinet(copy.shelves,copy.pages)}
-     catch(e){await replaceImportArchive(before);throw e}
+     if(prefKeys.some(key=>localStorage.getItem(key)!==previous[key])) {
+       throw Error("Reading preferences changed in another tab. Restore cancelled.");
+     }
+     apply(copy.preferences,prefKeys);
+     await restoreEmptyCabinet(copy.shelves,copy.pages);
    } catch(error) {
-     apply(previous);
+     // Avoid reverting unrelated preferences changed by another tab.
+     try {
+       const unchanged=prefKeys.filter(key=>applied.has(key) && localStorage.getItem(key)===applied.get(key));
+       apply(previous,unchanged);
+     } finally {await rollbackJournal()}
      throw error;
    }
    location.reload();
  }
  return <Dialog.Root onOpenChange={open=>{
-   if(!open){setCopy(null);setIssues([]);setMessage("");return}
+   if(!open){cancel.requested=true;setReplacement(null);setCopy(null);setIssues([]);setMessage("");return}
    navigator.storage?.estimate?.().then(({usage,quota})=>{
      if(quota) setStorage(formatBytes(usage??0)+" used of "+formatBytes(quota)+" browser allowance");
    }).catch(()=>{});
@@ -114,9 +169,24 @@ export function BackupPanel({disabled=false, onRepair}: {
  <Button disabled={busy} onClick={()=>void run(verify)}>Verify cabinet</Button>
  {busy && message.startsWith("Checking image") && <Button tone="quiet" onClick={()=>{cancel.requested=true}}>Stop verification</Button>}
  {issues.length>0 && <ol className="text-sm space-y-2">
-  {issues.map(({severity,detail,repairUrl},index)=>(
+  {issues.map(({severity,detail,repairUrl,replacement:target},index)=>(
     <li key={index} className="break-words">
       <b>{severity}</b> {detail}
+      {target && <label className="block mt-2">Choose a local replacement
+        <input type="file" disabled={busy || disabled} accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,image/avif"
+          className="block max-w-full p-2 border border-line" onChange={e=>{
+            const file=e.target.files?.[0];
+            if(file) setReplacement({...target,file});
+            e.target.value="";
+          }}/>
+      </label>}
+      {target && replacement?.page.id===target.page.id && <div className="my-2">
+        <p>Replace {target.page.title} with {replacement.file.name} ({formatBytes(replacement.file.size)})? The original stays available for undo.</p>
+        <div className="flex flex-wrap gap-2 mt-2">
+          <Button disabled={busy || disabled} onClick={()=>void run(applyReplacement)}>Replace image</Button>
+          <Button tone="quiet" disabled={busy} onClick={()=>setReplacement(null)}>Cancel</Button>
+        </div>
+      </div>}
       {repairUrl && onRepair && (
         <div className="mt-1">
           <Dialog.Close asChild>
@@ -129,12 +199,26 @@ export function BackupPanel({disabled=false, onRepair}: {
     </li>
   ))}
  </ol>}
+ {edited.length>0 && <details>
+   <summary className="cursor-pointer">Image replacements ({edited.length})</summary>
+   <ol className="text-sm space-y-2 mt-2">
+     {edited.map(page=><li key={page.id} className="break-words">
+       <p>{cabinet.shelves.find(s=>s.id===page.shelfId)?.name} / {page.title}</p>
+       <Button disabled={busy || disabled} tone="quiet" onClick={()=>{
+         if(window.confirm("Restore the previous image for " + page.title + "? It may be damaged. This removes the current replacement.")) void run(()=>rollback(page));
+       }}>Undo replacement</Button>
+     </li>)}
+   </ol>
+ </details>}
  <Button disabled={busy} onClick={()=>void run(backup)}>Download backup</Button>
  <label>Verify a trusted backup
  <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{
  const file=e.target.files?.[0];if(!file)return;
  setCopy(null);e.target.value="";
- void run(async()=>{const data=await decodeBackup(file);setCopy(data);
+ void run(async()=>{const data=await decodeBackup(file);
+ const records=inspectRawRecords(data.shelves,data.pages);
+ if(records.issues.some(i=>i.severity==="error")) throw Error("Malformed cabinet records. This backup cannot be restored.");
+ setCopy(data);
  setMessage("Verified "+data.pages.length+" pages and "+data.journal.quarantine.length+" hidden images. "+(cabinet.pieces.length?"Restore in a fresh browser profile.":"Restoring will replace reading preferences."))});
  }} disabled={busy}/></label>
  <p role="status">{message}</p>

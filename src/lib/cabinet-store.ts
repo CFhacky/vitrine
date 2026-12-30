@@ -1,3 +1,6 @@
+import { inspectRawRecords } from "./audit-storage";
+import { pageDigest } from "./page-digest";
+import { sniffImageMime } from "./image-probe";
 import { useSyncExternalStore } from "react";
 import { sequencePieces } from "@/lib/order";
 
@@ -26,6 +29,8 @@ export type Piece = {
   bytes: number;
   order: number;
   sourceDigest?: string;
+  imageRevision?: string;
+  imageHistory?: SavedImage[];
   originals?: StoredPiece[];
 };
 
@@ -121,7 +126,9 @@ function openDb(): Promise<IDBDatabase> {
       req.onupgradeneeded = () => {
         const database = req.result;
         if (!database.objectStoreNames.contains("shelves")) {
-          database.createObjectStore("shelves", { keyPath: "id" });
+          database.createObjectStore("shelves", { keyPath: "id" }).add({
+            id: UNSORTED_ID, name: "Unsorted", createdAt: 0,
+          });
         }
         if (!database.objectStoreNames.contains("pieces")) {
           database.createObjectStore("pieces", { keyPath: "id" });
@@ -141,43 +148,39 @@ function knownShelf(id: string, shelves: Shelf[]): string {
   return shelves.some((shelf) => shelf.id === id) ? id : UNSORTED_ID;
 }
 
-async function load() {
+export async function readRawCabinet() {
   const database = await openDb();
-  let shelves = await request<Shelf[]>(database.transaction("shelves").objectStore("shelves").getAll());
-  if (!shelves.some((shelf) => shelf.id === UNSORTED_ID)) {
-    const unsorted: Shelf = { id: UNSORTED_ID, name: "Unsorted", createdAt: 0 };
-    const tx = database.transaction("shelves", "readwrite");
-    tx.objectStore("shelves").put(unsorted);
-    await transactionDone(tx);
-    shelves = [unsorted, ...shelves];
+  const tx = database.transaction(["shelves","pieces"], "readonly");
+  const [shelves,rows] = await Promise.all([
+    request<unknown[]>(tx.objectStore("shelves").getAll()),
+    request<unknown[]>(tx.objectStore("pieces").getAll()),
+    transactionDone(tx),
+  ]);
+  const result = inspectRawRecords(shelves, rows);
+  if (!result.shelves.some(s => s.id === UNSORTED_ID)) {
+    result.issues.push({severity:"warning", detail:"Missing default shelf. Showing an unsaved fallback."});
+    result.shelves.unshift({id:UNSORTED_ID,name:"Unsorted",createdAt:0});
   }
-  const stored = await request<StoredPiece[]>(database.transaction("pieces").objectStore("pieces").getAll());
+  return result;
+}
+
+async function load() {
+  const {shelves,pages} = await readRawCabinet();
   const pieces: Piece[] = [];
   blobs.clear();
-  for (const row of stored) {
-    if (!row?.id || !(row.blob instanceof Blob)) continue;
+  for (const row of pages) {
     const { blob, ...piece } = row;
-    const next = {
+    blobs.set(piece.id,blob);
+    pieces.push({
       ...piece,
       shelfId: knownShelf(piece.shelfId, shelves),
       tags: piece.tags ?? [],
-      order: typeof piece.order === "number" && Number.isFinite(piece.order) ? piece.order : 0,
-    };
-    blobs.set(next.id, blob);
-    pieces.push(next);
+      order: piece.order ?? 0,
+    });
   }
-  const sequenced = sequencePieces(pieces);
-  publish({ ready: true, error: null, shelves, pieces: sequenced.pieces });
-  if (sequenced.changed) {
-    const databaseWrite = await openDb();
-    const tx = databaseWrite.transaction("pieces", "readwrite");
-    for (const piece of sequenced.pieces) {
-      const blob = blobs.get(piece.id);
-      if (!blob) continue;
-      tx.objectStore("pieces").put({ ...piece, blob });
-    }
-    await transactionDone(tx);
-  }
+  // The display ordering and fallback shelf are not repairs. Never rewrite a
+  // potentially damaged source record merely because the library was opened.
+  publish({ ready: true, error: null, shelves, pieces: sequencePieces(pieces).pieces });
 }
 
 export function bootCabinet() {
@@ -297,6 +300,8 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
       id: crypto.randomUUID(),
       shelfId,
       sourceDigest: input.sourceDigest,
+      imageRevision: input.imageRevision,
+      imageHistory: input.imageHistory,
       originals: input.originals,
       title: input.title.trim().slice(0, 140) || "Untitled",
       artist: input.artist.trim().slice(0, 120),
@@ -340,82 +345,70 @@ export async function addPiece(input: PieceInput): Promise<Piece> {
   return piece;
 }
 
+// Metadata changes cannot carry cached image bytes back into storage. A different
+// tab may have repaired that page, stitched it or removed it since this tab opened.
+async function editStoredRows(ids:string[], change:(row:StoredPiece,shelves:Shelf[])=>StoredPiece) {
+  if(!ids.length) return;
+  const database=await openDb();
+  const tx=database.transaction(["pieces","shelves"],"readwrite");
+  const done=transactionDone(tx);
+  const shelves=tx.objectStore("shelves").getAll();
+  const store=tx.objectStore("pieces");
+  const latest=new Map<string,StoredPiece>();
+  let failure:unknown;
+  for(const id of new Set(ids)){
+    const read=store.get(id);
+    read.onsuccess=()=>{
+      try {
+        if(!read.result) return;
+        const current = read.result as StoredPiece;
+        const next=change(current,shelves.result);
+        if(current!==next) store.put(next);
+        latest.set(id,next);
+      } catch (error) { failure=error; tx.abort(); }
+    };
+  }
+  try {await done;} catch(error){throw explain(failure??error);}
+  const touched=new Set(ids);
+  const pieces=snapshot.pieces.flatMap(piece=>{
+    if(!touched.has(piece.id)) return [piece];
+    const row=latest.get(piece.id);
+    if(!row){releaseBlob(piece.id);return [];}
+    const {blob,...metadata}=row;
+    if(!(blob instanceof Blob))return [piece];
+    releaseBlob(piece.id);
+    blobs.set(piece.id,blob);
+    return [{...metadata,tags:metadata.tags??[],order:piece.order}];
+  });
+  publish({...snapshot,pieces});
+}
+
 export async function updatePiece(
   id: string,
   patch: Partial<Pick<Piece, "shelfId" | "title" | "artist" | "notes" | "tags">>,
 ) {
-  const current = snapshot.pieces.find((piece) => piece.id === id);
-  const blob = blobs.get(id);
-  if (!current || !blob) return;
-  const next: Piece = {
+  await editStoredRows([id], (current,shelves) => ({
     ...current,
-    ...patch,
     title: (patch.title ?? current.title).trim().slice(0, 140) || "Untitled",
     artist: (patch.artist ?? current.artist).trim().slice(0, 120),
     notes: (patch.notes ?? current.notes).trim().slice(0, 2000),
-    shelfId: knownShelf(patch.shelfId ?? current.shelfId, snapshot.shelves),
-    tags: (patch.tags ?? current.tags).map((tag) => tag.trim().slice(0, 24)).filter(Boolean).slice(0, 12),
-  };
-  const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
-  tx.objectStore("pieces").put({ ...next, blob });
-  await transactionDone(tx);
-  publish({
-    ...snapshot,
-    pieces: snapshot.pieces.map((piece) => (piece.id === id ? next : piece)),
-  });
+    shelfId: patch.shelfId === undefined ? current.shelfId : knownShelf(patch.shelfId, shelves),
+    tags: (patch.tags ?? current.tags ?? []).map((tag) => tag.trim().slice(0, 24)).filter(Boolean).slice(0, 12),
+  }));
 }
 
 export async function movePieces(ids: string[], shelfId: string) {
-  const target = knownShelf(shelfId, snapshot.shelves);
-  const idSet = new Set(ids);
-  const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
-  const store = tx.objectStore("pieces");
-  for (const piece of snapshot.pieces) {
-    if (!idSet.has(piece.id)) continue;
-    const blob = blobs.get(piece.id);
-    if (!blob) continue;
-    store.put({ ...piece, shelfId: target, blob });
-  }
-  try {
-    await transactionDone(tx);
-  } catch (error) {
-    throw explain(error);
-  }
-  publish({
-    ...snapshot,
-    pieces: snapshot.pieces.map((piece) => (idSet.has(piece.id) ? { ...piece, shelfId: target } : piece)),
-  });
+  await editStoredRows(ids,(current,shelves)=>({...current,shelfId:knownShelf(shelfId,shelves)}));
 }
 
 export async function tagPieces(ids: string[], tag: string) {
   const clean = tag.trim().slice(0, 24);
-  if (!clean) throw new Error("Name the tag first.");
-  const key = clean.toLowerCase();
-  const idSet = new Set(ids);
-  const nextPieces = snapshot.pieces.map((piece) => {
-    if (!idSet.has(piece.id)) return piece;
-    if (piece.tags.some((item) => item.toLowerCase() === key)) return piece;
-    return { ...piece, tags: [...piece.tags, clean].slice(0, 12) };
+  if (!clean) return;
+  await editStoredRows(ids,current=>{
+    const tags=current.tags??[];
+    if(tags.some(item=>item.toLowerCase()===clean.toLowerCase())) return current;
+    return {...current,tags:[...tags,clean].slice(0,12)};
   });
-  const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
-  const store = tx.objectStore("pieces");
-  for (const piece of nextPieces) {
-    if (!idSet.has(piece.id)) continue;
-    const prev = snapshot.pieces.find((item) => item.id === piece.id);
-    if (!prev || prev === piece) continue;
-    const blob = blobs.get(piece.id);
-    if (!blob) continue;
-    store.put({ ...piece, blob });
-  }
-  try {
-    await transactionDone(tx);
-  } catch (error) {
-    throw explain(error);
-  }
-  publish({ ...snapshot, pieces: nextPieces });
 }
 
 export async function restorePieces(rows: { piece: Piece; blob: Blob }[], removeIds: string[] = []): Promise<void> {
@@ -489,16 +482,129 @@ function releaseBlob(id: string) {
 }
 
 export async function restoreEmptyCabinet(shelves: Shelf[], pages: StoredPiece[]) {
+  if (inspectRawRecords(shelves,pages).issues.some(i=>i.severity === "error")) {
+    throw Error("Malformed backup records. Restore cancelled.");
+  }
   const db = await openDb();
   const tx = db.transaction(["pieces", "shelves"], "readwrite");
   const done = transactionDone(tx);
   const store = tx.objectStore("pieces");
   const count = store.count();
-  count.onsuccess = () => {
-    if (count.result) return tx.abort();
-    for (const shelf of shelves) tx.objectStore("shelves").put(shelf);
-    for (const page of pages) store.add(page);
+  const currentShelves = tx.objectStore("shelves").getAll();
+  currentShelves.onsuccess = () => {
+    const current = inspectRawRecords(currentShelves.result, []);
+    if (count.result || current.issues.length || current.shelves.some(s => s.id !== UNSORTED_ID)) return tx.abort();
+    try {
+      for (const shelf of shelves) tx.objectStore("shelves").put(shelf);
+      for (const page of pages) store.add(page);
+    } catch {
+      tx.abort();
+    }
   };
+  // The caller reloads the page after commit. A later view refresh failure
+  // must never be mistaken for a failed durable write and trigger rollback.
   await done;
-  await load();
+}
+
+type ImageMetadata = Pick<Piece, "width" | "height" | "bytes" | "mime" | "sourceDigest">;
+type SavedImage = ImageMetadata & {
+  revision: string;
+  blob?: Blob;
+  emptyType?: string;
+};
+
+type ImageGuard = Pick<Piece, "id" | "imageRevision" | "savedAt" | "sourceDigest" | "imageUrl" | "sourcePage" | "shelfId">;
+function sameImage(row: StoredPiece | undefined, guard: ImageGuard) {
+  return row && row.id === guard.id && row.savedAt === guard.savedAt &&
+    row.shelfId === guard.shelfId && row.imageRevision === guard.imageRevision &&
+    row.sourcePage === guard.sourcePage && row.imageUrl === guard.imageUrl &&
+    row.sourceDigest === guard.sourceDigest && row.blob instanceof Blob;
+}
+
+// Read the newest row inside the write transaction. Keep its labels, position,
+// original source references and any intervening note changes. The blob cache
+// and UI are updated only once the browser confirms a successful commit.
+async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => StoredPiece) {
+  const db = await openDb();
+  const tx = db.transaction("pieces","readwrite");
+  const done = transactionDone(tx);
+  const store = tx.objectStore("pieces");
+  const get = store.get(guard.id);
+  let updated: StoredPiece | undefined;
+  let failure: unknown;
+  get.onsuccess = () => {
+    try {
+      if (!sameImage(get.result,guard)) throw Error("Page changed. Verify again before editing.");
+      updated = transform(get.result);
+      store.put(updated);
+    } catch (error) {
+      failure = error;
+      tx.abort();
+    }
+  };
+  try { await done; } catch (error) { throw explain(failure ?? error); }
+  if (!updated) throw Error("Image update did not finish.");
+  const {blob,...piece} = updated;
+  releaseBlob(piece.id);
+  blobs.set(piece.id, blob);
+  publish({...snapshot,pieces:snapshot.pieces.map(p =>
+    p.id === piece.id ? {...piece,order:p.order} : p
+  )});
+}
+
+export async function replaceDamagedImage(guard: ImageGuard, originalHash:string, file:File) {
+  if (!file.size) throw Error("Choose a nonempty image.");
+  const type = sniffImageMime(new Uint8Array(await file.slice(0,32).arrayBuffer()));
+  if (!type) throw Error("Choose a JPEG, PNG, WebP, GIF, AVIF or BMP image.");
+  // A replacement retains the original in history and needs all its own bytes.
+  // Browser estimates are advisory. The actual transaction can still abort.
+  const estimate = await navigator.storage?.estimate?.().catch(() => undefined);
+  if (estimate?.quota && estimate.usage !== undefined && file.size > estimate.quota-estimate.usage) {
+    throw Error("Insufficient browser quota to keep both copies. Original retained.");
+  }
+  const blob = new Blob([await file.arrayBuffer()], {type});
+  let bitmap: ImageBitmap;
+  try { bitmap = await createImageBitmap(blob); }
+  catch { throw Error("That image cannot be decoded. Original retained."); }
+  const {width,height} = bitmap;
+  bitmap.close();
+  const digest = await pageDigest(blob);
+  if (digest === originalHash) throw Error("The chosen file matches the current image. No changes made.");
+  const db = await openDb();
+  const latest = await request<StoredPiece>(db.transaction("pieces").objectStore("pieces").get(guard.id));
+  if (!sameImage(latest,guard) || await pageDigest(latest.blob) !== originalHash) {
+    throw Error("Page changed. Verify again before replacing.");
+  }
+  const revision = crypto.randomUUID();
+  await changeImage(guard,row=>{
+    if (row.blob.size !== latest.blob.size) throw Error("Page changed. Verify again before replacing.");
+    const previous:SavedImage = {
+      revision, width:row.width, height:row.height, mime:row.mime, bytes:row.bytes, sourceDigest:row.sourceDigest,
+      // The archive's binary section forbids empty payloads. Retain the MIME type
+      // so rolling back a zero-byte image still reproduces the exact original.
+      ...(row.blob.size ? {blob:row.blob} : {emptyType:row.blob.type}),
+    };
+    return {...row, blob, mime:type, width, height, bytes:blob.size,
+      sourceDigest:digest, imageRevision:revision, imageHistory:[...(row.imageHistory ?? []),previous]};
+  });
+}
+
+export async function undoImageReplacement(guard: ImageGuard) {
+  await changeImage(guard,row=>{
+    const history = [...(row.imageHistory ?? [])];
+    const previous = history.pop();
+    if (!previous) throw Error("No earlier image available.");
+    const {blob,emptyType,revision,bytes,width,height,mime,sourceDigest} = previous;
+    if (revision !== row.imageRevision) throw Error("Replacement history changed. Reload first.");
+    const restored = {...row,bytes,width,height,mime,sourceDigest,blob:blob ?? new Blob([], {type:emptyType})};
+    if (history.length) {
+      restored.imageHistory=history;
+      restored.imageRevision=history.at(-1)?.revision;
+    } else {
+      delete restored.imageHistory;
+      delete restored.imageRevision;
+    }
+    if (previous.sourceDigest === undefined) delete restored.sourceDigest;
+    return restored;
+  });
 }

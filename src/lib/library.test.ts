@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
+import { parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
 
 test("a chapter title becomes the series, and the number stays a number", () => {
   assert.equal(seriesTitle("Record of Ragnarok Chapter 10"), "Record of Ragnarok");
@@ -117,4 +117,20 @@ test("preserve release spelling through import, library, updates and archive fil
 test("archive paths retain non-Latin titles and normalize dot and device segments", () => {
   assert.equal(archivePath("\u82b1\u706b", "Chapter 010", "001.jpg"), "\u82b1\u706b/Chapter-010/001.jpg");
   assert.equal(archivePath("..", "CON", "001.jpg"), "item/_CON/001.jpg");
+});
+
+test("range controls distinguish printed releases and reject malformed boundaries", () => {
+  const menu = ["prologue","chapter-12.1","chapter-12.10","chapter-12B","extra-2"].map(x=>"https://example.org/ash/"+x+"/");
+  for (const [index,value] of ["Prologue","012.1","12.10","12b","Extra 2"].entries()) {
+    const token = parseRelease(value);
+    assert.deepEqual(chaptersInRange(menu,token,token),[menu[index]]);
+  }
+  assert.equal(parseRelease("  "), null);
+  assert.throws(()=>chaptersInRange(menu, "12.10","12.1"), /before/);
+  for (const value of ["-1","2e3","13..3","1.2.3","extra words"]) assert.throws(()=>parseRelease(value));
+});
+
+test("numbered prologues precede the first regular release",()=>{
+  const urls = ["prologue-1","prologue-2","chapter-1","chapter-2"].map(x=>"https://example.org/ash/"+x+"/");
+  assert.deepEqual(chaptersInRange(chapterQueue(urls[0],urls.slice().reverse()),parseRelease("Prologue 1"),"2"),urls);
 });

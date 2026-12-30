@@ -28,6 +28,8 @@ try {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
+    import {updatePiece, movePieces, tagPieces} from "../src/lib/cabinet-store";
+    window.testEdits={updatePiece, movePieces, tagPieces};
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
   );
@@ -58,11 +60,12 @@ try {
     headless: true,
   });
   const errors = [];
-  async function freshCabinet() {
-    const page = await browser.newPage({
+  async function freshCabinet(context) {
+    context ??= await browser.newContext({
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
     });
+    const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
@@ -156,8 +159,8 @@ try {
     }
   });
 
-  const snapshot = () =>
-    p.evaluate(async () => {
+  const snapshot = (page = p) =>
+    page.evaluate(async () => {
       const request = (req) =>
         new Promise((resolve, reject) => {
           req.onsuccess = () => resolve(req.result);
@@ -199,6 +202,200 @@ try {
   console.log(
     "PASS cabinet verification spotted the wrong digest and preserved both IndexedDB entries byte for byte.",
   );
+  const fileInput = p.getByLabel("Choose a local replacement");
+  const waitMessage = (page, hint) => page.getByRole("dialog").getByRole("status")
+    .filter({hasText: hint}).waitFor();
+  const replace = button(p,"Replace image");
+  await fileInput.setInputFiles({name:"wrong.png",mimeType:"image/png",buffer:Buffer.from("invalid")});
+  await replace.click();
+  await waitMessage(p,"Choose a JPEG");
+  assert.deepEqual(await snapshot(),before);
+
+  const valid = {name:"replacement.png", mimeType:"image/png",buffer:Buffer.from(before[1].content)};
+  // Chrome may allow this tiny test DB to exceed its quota even under
+  // DevTools origin limits. Inject QuotaExceededError at the precise write.
+  // All other operations, including abort, cache checks and reload, use IndexedDB.
+  await p.evaluate(()=>{
+    const put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(...args){
+      if(this.name==="pieces" && args[0].imageHistory){
+        IDBObjectStore.prototype.put=put;
+        throw new DOMException("Injected quota failure", "QuotaExceededError");
+      }
+      return put.apply(this,args);
+    };
+  });
+  await fileInput.setInputFiles(valid);
+  await replace.click();
+  await waitMessage(p, /out of room/i);
+  assert.deepEqual(await snapshot(),before);
+  console.log("PASS invalid image and injected Chrome quota failure left the two stored pages untouched.");
+
+  const staleTabs = await Promise.all([1,2,3].map(()=>freshCabinet(p.context())));
+  // Exercise transaction rollback after the image and history have been queued.
+  await p.evaluate(()=>{
+    const put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(...args){
+      const pending=put.apply(this,args);
+      if(this.name==="pieces" && args[0].imageHistory){
+        IDBObjectStore.prototype.put=put;
+        this.transaction.abort();
+      }
+      return pending;
+    };
+  });
+  await replace.click();
+  await waitMessage(p,/could not be saved|abort/i);
+  assert.deepEqual(await snapshot(),before);
+  await replace.click();
+  await waitMessage(p,"Replaced Chapter 1 image 1");
+  const changed=await snapshot();
+  assert.deepEqual(changed[1],before[1]);
+  assert.equal(changed[0].id,before[0].id);
+  assert.equal(changed[0].sourceDigest,before[1].sourceDigest);
+  assert.deepEqual(changed[0].content,before[1].content);
+  assert.equal(changed[0].imageHistory.length,1);
+  await staleTabs[0].evaluate(()=>window.testEdits.updatePiece("test-page-1",{notes:"new note"}));
+  await staleTabs[1].evaluate(()=>window.testEdits.movePieces(["test-page-1"],"s1"));
+  await staleTabs[2].evaluate(()=>window.testEdits.tagPieces(["test-page-1"],"kept"));
+  const annotated=await snapshot();
+  assert.equal(annotated[0].notes,"new note");
+  assert.deepEqual(annotated[0].tags,["kept"]);
+  assert.equal(annotated[0].imageRevision,changed[0].imageRevision);
+  assert.deepEqual(annotated[0].content,changed[0].content);
+  await staleTabs[0].evaluate(()=>window.testEdits.updatePiece("test-page-1",{notes:"",tags:[]}));
+  await Promise.all(staleTabs.map(page=>page.close()));
+  console.log("PASS three stale tabs retained the repaired image, revision and each other's annotations.");
+  console.log("PASS forced transaction abort preserved the original. Retry retained the page ID and the adjacent page.");
+  await p.reload();
+  await button(p,"Cabinet backup").click();
+  await button(p,"Verify cabinet").click();
+  await waitMessage(p,"0 findings");
+  await p.evaluate(()=>localStorage.setItem("vitrine-series-meta-v1",JSON.stringify({s1:{author:"Rowan"}})));
+  const [download]=await Promise.all([p.waitForEvent("download"),button(p,"Download backup").click()]);
+  const path=join(dir,"repaired.vitrine");
+  await download.saveAs(path);
+  const restored=await freshCabinet();
+  await button(restored,"Cabinet backup").click();
+  await restored.locator("input[accept='.vitrine']").setInputFiles(path);
+  await waitMessage(restored,"Verified 2 pages");
+  await button(restored,"Restore into empty cabinet").click();
+  await restored.locator(".vt-volume").first().waitFor();
+  assert.equal(await restored.evaluate(()=>JSON.parse(localStorage.getItem("vitrine-series-meta-v1")).s1.author),"Rowan");
+  for(const page of [p,restored]){
+    await page.reload();
+    await button(page,"Cabinet backup").click();
+    await page.getByText("Image replacements (1)").click();
+    page.once("dialog",d=>d.accept());
+    await button(page,"Undo replacement").click();
+    await waitMessage(page,"Restored previous bytes");
+    await page.reload();
+    await page.locator(".vt-volume").first().waitFor();
+    const undone=await snapshot(page);
+    assert.deepEqual(undone,before);
+  }
+  console.log("PASS prior image survived reload and a fresh-profile backup restore. Both rollbacks restored bytes, IDs, digests and placement.");
+
+  // Simulate a separate tab changing a row while the confirmation is open.
+  // Source metadata is deliberately unchanged to test actual byte comparison.
+  const damagePage=async bytes=>p.evaluate(async bytes=>{
+    const db=await new Promise((resolve,reject)=>{
+      const req=indexedDB.open("vitrine"); req.onsuccess=()=>resolve(req.result); req.onerror=()=>reject(req.error);
+    });
+    try {
+      const tx=db.transaction("pieces","readwrite"), store=tx.objectStore("pieces");
+      const read=store.get("test-page-1");
+      read.onsuccess=()=>{
+        const blob=new Blob([new Uint8Array(bytes)],{type:"image/png"});
+        store.put({...read.result,blob,bytes:blob.size});
+      };
+      await new Promise((resolve,reject)=>{
+        tx.oncomplete=resolve; tx.onabort=()=>reject(tx.error);
+      });
+    } finally { db.close(); }
+  },bytes);
+  await button(p,"Cabinet backup").click();
+  await button(p,"Verify cabinet").click();
+  await waitMessage(p,/Checked 2 pages/);
+  await fileInput.setInputFiles(valid);
+  await damagePage([137,80,78,71,1,2,3,4]);
+  const stale = await snapshot();
+  await replace.click();
+  await waitMessage(p,"Page changed");
+  assert.deepEqual(await snapshot(),stale);
+  await button(p,"Close").click();
+  for (const empty of [false,true]){
+    if (empty) await damagePage([]);
+    const damaged=await snapshot();
+    await p.reload();
+    await button(p,"Cabinet backup").click();
+    await button(p,"Verify cabinet").click();
+    await waitMessage(p,/Checked 2 pages/);
+    assert.match(await dialog.innerText(),empty ? /Missing image/ : /Unreadable image/);
+    await fileInput.setInputFiles(valid);
+    await replace.click();
+    await waitMessage(p,"Replaced Chapter 1 image 1");
+    await p.reload();
+    await button(p,"Cabinet backup").click();
+    await p.getByText("Image replacements (1)").click();
+    p.once("dialog",d=>d.accept());
+    await button(p,"Undo replacement").click();
+    await waitMessage(p,"Restored previous bytes");
+    assert.deepEqual(await snapshot(),damaged);
+    await button(p,"Close").click();
+  }
+  await damagePage(before[0].content);
+  console.log("PASS stale audit confirmation refused. Undecodable and empty images both retained exact original bytes and metadata.");
+
+  // Inject malformed rows only after the UI has a clean in-memory snapshot.
+  // Both the first audit and a cold boot must report the bad data, never normalize it.
+  const malformed = async (seed = false) => p.evaluate(async (seed)=>{
+    const request = req => new Promise((resolve,reject)=>{
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>reject(req.error);
+    });
+    const db=await request(indexedDB.open("vitrine"));
+    try {
+      if (seed) {
+        const base=await request(db.transaction("pieces").objectStore("pieces").get("test-page-2"));
+        const tx=db.transaction(["shelves","pieces"],"readwrite");
+        const store=tx.objectStore("pieces");
+        store.put({...base,id:"missing-blob",blob:null});
+        store.put({...base,id:"wrong-tags",tags:42});
+        store.put({...base,id:"orphan-page",shelfId:"unregistered",order:1690});
+        store.put({...base,id:"bad-order",order:"incorrect"});
+        store.put({...base,id:"bad-originals",originals:[null]});
+        tx.objectStore("shelves").add({id:"bad-shelf",name:null,createdAt:1});
+        await new Promise((resolve,reject)=>{
+          tx.oncomplete=resolve;
+          tx.onabort=()=>reject(tx.error);
+        });
+      }
+      const tx=db.transaction(["pieces","shelves"]);
+      const [pages,shelves]=await Promise.all(["pieces","shelves"].map(name=>request(tx.objectStore(name).getAll())));
+      return {shelves,pages:await Promise.all(pages.map(async ({blob,...metadata})=>({
+        ...metadata,content:blob&&Array.from(new Uint8Array(await blob.arrayBuffer())),
+      })))};
+    } finally {db.close()}
+  },seed);
+  const raw=await malformed(true);
+  for (const reload of [false,true]){
+    if(reload) await p.reload();
+    await button(p,"Cabinet backup").click();
+    await button(p,"Verify cabinet").click();
+    await waitMessage(p,/Checked 3 pages/);
+    const detail=await dialog.innerText();
+    for(const expected of ["missing-blob","wrong-tags","bad-order","bad-originals","Malformed shelf record","missing shelf"]){
+      assert.ok(detail.includes(expected),expected+" absent from "+detail);
+    }
+    await button(p,"Download backup").click();
+    await waitMessage(p,/Backup stopped/);
+    assert.deepEqual(await malformed(),raw);
+    await button(p,"Close").click();
+  }
+  assert.deepEqual(errors,[]);
+  console.log("PASS malformed shelves, metadata, orphan records and missing blobs detected before and after cold boot. Backup failed closed and raw data stayed intact.");
+
 } finally {
   try {
     await browser?.close();

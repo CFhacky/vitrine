@@ -28,14 +28,28 @@ Use + and - to zoom between 100% and 400%, 0 to reset and Shift with the arrow k
 
 Drop a CBZ or ZIP onto the library, or choose Files. Use one series per archive. The current limits are 256 MiB per book, 4,096 entries, 32 MiB and 48 megapixels per image. Studio lets you name a volume, add chapters, change order and save the assembly. Export a combined PDF with chapter bookmarks or use Save files to create a CBZ. In the reader, open Notebook to write and tag a note, jump to another page or export Markdown. Saved volumes and notes are included in the private cabinet backup.
 
+## Choose releases and folders
+
+Enter a chapter address and use Preview releases. From and To accept printed identifiers such as 12.1, 12.10, 12B, Prologue 1 or Extra 2. An empty From begins at the pasted release. Select just the chapters you want. The preview reads a source list, with up to 500 releases per batch. It does not fetch page images. The completed flag comes from import history and can be stale. Use Verify cabinet to check for missing pages.
+
+If a tab closes before discovery finishes, open Waiting imports and resume. An offline discovery pauses the queue. Requests persist only when the browser allows local storage. Use one tab for importing or restoring a collection.
+
+Use the folder picker for local image trees. Review names, layout and selected chapters before saving. Limits are 4,096 files, 256 MiB per selected batch and 32 MiB or 48 megapixels per image. Original files on disk stay unchanged.
+
+## Organize and repair
+
+Open a series to enter alternate title, author, artist, status, tags and notes. Name an arc by selecting chapters or a range. The same chapter can appear in multiple arcs without copying its pages. Search for an author or arc from the library. Series details are included in new backups.
+
+Run Verify cabinet before replacing damaged images. A replacement keeps the same page ID and retains the previous bytes for undo. Retained versions consume storage and are included in backups. Keep an independent backup on another drive. A malformed record may require manual recovery.
+
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and five Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and six Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
 ## Limits
 
-Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive. Chapter labels 12.1 and 12.10 stay distinct but have equal numeric range values.
+Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.
 
 This preview has no automatic migration, native installer, background daemon, ZIP64, full print layout, OCR or visual indexing. Live source compatibility, interrupted cross-database restoration and very large cabinets need further testing. Test copies before replacing a working installation.

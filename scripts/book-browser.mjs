@@ -1,7 +1,8 @@
 // Run from the repository root after npm ci: node scripts/book-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -136,6 +137,156 @@ try {
     assert.deepEqual(errors, []);
     console.log(
       "PASS Chrome CBZ import, ComicInfo, natural ordering, reload and byte-for-byte verification.",
+    );
+    // Select an actual directory in a local browser profile via the visible control.
+    const shelfDir = join(dir, "Stories");
+    const bookRows = async () =>
+      page.evaluate(async () => {
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open("vitrine");
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        try {
+          const items = await new Promise((resolve, reject) => {
+            const r = db.transaction("pieces").objectStore("pieces").getAll();
+            r.onsuccess = () => resolve(r.result);
+            r.onerror = () => reject(r.error);
+          });
+          return Promise.all(
+            items
+              .filter((item) => item.tags.includes("folder"))
+              .sort((a, b) => a.order - b.order)
+              .map(async (row) => ({
+                name: row.notes,
+                id: row.id,
+                digest: row.sourceDigest,
+                bytes: Array.from(new Uint8Array(await row.blob.arrayBuffer())),
+              })),
+          );
+        } finally {
+          db.close();
+        }
+      });
+    for (const label of ["Chapter 10", "Chapter 2"]) {
+      const destination = join(shelfDir, label);
+      await mkdir(destination, { recursive: true });
+      for (const n of [10, 1, 2])
+        await writeFile(join(destination, n + ".png"), bytes);
+    }
+    await writeFile(join(shelfDir, "notes.txt"), "ignored");
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    const selectFolder = async (directory = shelfDir) => {
+      if (!(await button("Folder").isVisible()))
+        await button("Add titles").click();
+      const [dialog] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        button("Folder").click(),
+      ]);
+      await dialog.setFiles(directory);
+      await page.getByRole("heading", { name: "Import a folder" }).waitFor();
+      await page.getByLabel("Series name").first().waitFor();
+    };
+    await page.reload();
+    await page.locator(".vt-volume").first().waitFor();
+    await selectFolder();
+    assert.equal(await page.getByLabel("Series name").inputValue(), "Stories");
+    assert.deepEqual(
+      await page
+        .getByRole("dialog")
+        .locator("input[aria-label^='Chapter label']")
+        .evaluateAll((nodes) => nodes.map((n) => n.value)),
+      ["Chapter 2", "Chapter 10"],
+    );
+    assert.match(
+      await page.getByRole("dialog").innerText(),
+      /1 files? ignored/,
+    );
+    await page.setViewportSize({ width: 320, height: 720 });
+    await button("Preview Stories/Chapter 2").click();
+    const preview = page.getByRole("dialog");
+    await preview.getByAltText("Preview of 1.png").waitFor();
+    assert.equal(
+      await preview.evaluate((e) => e.scrollWidth <= e.clientWidth),
+      true,
+    );
+    await preview.getByLabel("Page order").selectOption("2");
+    await preview.getByAltText("Preview of 10.png").waitFor();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await button("Cancel").click();
+    assert.deepEqual(await bookRows(), []);
+    await selectFolder();
+    await button("Import selected").click();
+    await page.getByText(/6 pages added/).waitFor();
+    await button("Done").click();
+    await page.reload();
+    await page.locator(".vt-volume").filter({ hasText: "Stories" }).click();
+    assert.deepEqual(
+      await page.locator(".vt-chapter .truncate").allTextContents(),
+      ["Chapter 2", "Chapter 10"],
+    );
+    const first = await bookRows();
+    assert.deepEqual(
+      first.map((row) => row.name),
+      [2, 10].flatMap((ch) =>
+        [1, 2, 10].map((n) => "Stories/Chapter " + ch + "/" + n + ".png"),
+      ),
+    );
+    for (const row of first) {
+      assert.deepEqual(row.bytes, Array.from(bytes));
+      assert.equal(
+        row.digest,
+        createHash("sha256").update(bytes).digest("hex"),
+      );
+    }
+    await selectFolder();
+    await button("Import selected").click();
+    await page.getByText(/0 pages added.*6 already saved/).waitFor();
+    await button("Done").click();
+    assert.deepEqual(await bookRows(), first);
+    await writeFile(join(shelfDir, "Chapter 2", "2.png"), "not a picture");
+    await selectFolder();
+    await button("Import selected").click();
+    await page
+      .getByRole("dialog")
+      .getByRole("alert")
+      .filter({ hasText: "Unrecognized image" })
+      .waitFor();
+    await button("Cancel").click();
+    assert.deepEqual(await bookRows(), first);
+    const multi = join(dir, "Library");
+    for (const name of ["Saga 10", "Saga 2"]) {
+      const target = join(multi, name, "Chapter 1");
+      await mkdir(target, { recursive: true });
+      await writeFile(join(target, "1.png"), bytes);
+    }
+    await selectFolder(multi);
+    const names = page.getByLabel("Series name");
+    assert.deepEqual(
+      await names.evaluateAll((inputs) => inputs.map((i) => i.value)),
+      ["Saga 2", "Saga 10"],
+    );
+    await names.first().fill("The Selected Saga");
+    await page.getByRole("checkbox", { name: /Saga 10/ }).uncheck();
+    await button("Import selected").click();
+    await page.getByText(/1 page added/).waitFor();
+    await button("Done").click();
+    await page.reload();
+    await page
+      .locator(".vt-volume")
+      .filter({ hasText: "The Selected Saga" })
+      .waitFor();
+    assert.equal(
+      await page.locator(".vt-volume").filter({ hasText: "Saga 10" }).count(),
+      0,
+    );
+    assert.equal((await bookRows()).length, 7);
+    console.log(
+      "PASS mobile file preview, natural series order, edited title and selective import.",
+    );
+    assert.deepEqual(errors, []);
+    console.log(
+      "PASS folder picker, chapter and page ordering, cancellation, byte-for-byte reload, duplicate reimport and invalid file rejection.",
     );
   }
 } finally {

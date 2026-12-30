@@ -100,6 +100,14 @@ async function writeJournal(
   });
 }
 
+// Restore spans two databases. The marker belongs only to the inserted row,
+// never to application state or backups. A subsequent normal put supersedes it.
+function withoutMarker<T extends object>(row: T & { _restoreId?: string }): T {
+  const copy = { ...row };
+  delete copy._restoreId;
+  return copy;
+}
+
 export async function readImportArchive(): Promise<ImportArchive> {
   const db = await openJournal();
   return new Promise((resolve, reject) => {
@@ -107,19 +115,22 @@ export async function readImportArchive(): Promise<ImportArchive> {
     const jobs = tx.objectStore("jobs").getAll();
     const held = tx.objectStore("quarantine").getAll();
     tx.oncomplete = () =>
-      resolve({ jobs: jobs.result, quarantine: held.result });
+      resolve({
+        jobs: jobs.result.map(withoutMarker),
+        quarantine: held.result.map(withoutMarker),
+      });
     tx.onabort = () => reject(tx.error);
   });
 }
 
 export function saveJobs(jobs: ChapterJob[]) {
   return writeJournal(["jobs"], (tx) => {
-    for (const job of jobs) tx.objectStore("jobs").put(job);
+    for (const job of jobs) tx.objectStore("jobs").put(withoutMarker(job));
   });
 }
 export function holdPage(page: HeldPage) {
   return writeJournal(["quarantine"], (tx) => {
-    tx.objectStore("quarantine").put(page);
+    tx.objectStore("quarantine").put(withoutMarker(page));
   });
 }
 export function releasePage(id: string) {
@@ -133,7 +144,52 @@ export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
     const held = tx.objectStore("quarantine");
     plans.clear();
     held.clear();
-    for (const job of jobs) plans.add(job);
-    for (const page of quarantine) held.add(page);
+    for (const job of jobs) plans.add(withoutMarker(job));
+    for (const page of quarantine) held.add(withoutMarker(page));
+  });
+}
+
+/** Check both stores inside the write transaction. If the separate cabinet
+ * commit fails, undo only our inserts, preserving intervening writes from
+ * other tabs (including edits to a restored job or held page). */
+export async function restoreEmptyJournal({ jobs, quarantine }: ImportArchive) {
+  const restoreId = crypto.randomUUID();
+  const stores = ["jobs", "quarantine"];
+  let occupied = false;
+  try {
+    await writeJournal(stores, (tx) => {
+      const plans = tx.objectStore("jobs");
+      const held = tx.objectStore("quarantine");
+      const jobCount = plans.count();
+      const heldCount = held.count();
+      heldCount.onsuccess = () => {
+        if (jobCount.result || heldCount.result) {
+          occupied = true;
+          tx.abort();
+          return;
+        }
+        try {
+          for (const job of jobs) plans.add({ ...job, _restoreId: restoreId });
+          for (const page of quarantine) held.add({ ...page, _restoreId: restoreId });
+        } catch {
+          tx.abort();
+        }
+      };
+    });
+  } catch (error) {
+    if (occupied) throw Error("Import journal changed. Restore requires an empty cabinet.");
+    throw error;
+  }
+
+  return () => writeJournal(stores, (tx) => {
+    for (const name of stores) {
+      const request = tx.objectStore(name).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        if (cursor.value._restoreId === restoreId) cursor.delete();
+        cursor.continue();
+      };
+    }
   });
 }

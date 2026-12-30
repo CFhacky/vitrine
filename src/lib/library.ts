@@ -184,7 +184,7 @@ export function canonicalPage(url: string): string {
 }
 
 function compareTokens(a: string, b: string): number {
-  const rank = (token: string) => token === "prologue" ? -1 : tokenNumber(token) ?? Infinity;
+  const rank = (token: string) => /^prologue(?:-\d+)?$/.test(token) ? -1 : tokenNumber(token) ?? Infinity;
   return rank(a) - rank(b) || a.localeCompare(b, "en", { numeric: true });
 }
 
@@ -201,11 +201,25 @@ export function chapterQueue(start: string, follow: readonly string[]): string[]
   return [...releases].sort(([a], [b]) => compareTokens(a, b)).map(([, url]) => url);
 }
 
-export function chaptersInRange(urls: readonly string[], from: number | null, to: number | null): string[] {
+/** Match the complete identifier, including distinct decimal and lettered editions. */
+export function parseRelease(value: string): string | null {
+  const text = value.trim();
+  if (!text) return null;
+  if (/^\d{1,5}(?:\.\d+)?(?:[-_]?[a-z]|[-_ ]+(?:extra|bonus|omake|special|revised)(?:[-_ ]+\d+)?)?$/i.test(text))
+    return tokenIn("chapter-" + text);
+  if (/^(?:special|extra|omake|bonus|one[-_ ]?shot|prologue|epilogue)(?:[-_ #]*\d+)?$/i.test(text))
+    return tokenIn(text);
+  throw new Error("Use a release such as 0, 12.10, 12B, Prologue or Extra 2.");
+}
+
+export function chaptersInRange(urls: readonly string[], from: number | string | null, to: number | string | null): string[] {
+  if (from === null && to === null) return [...urls];
+  if (from !== null && to !== null && compareTokens(String(from), String(to)) > 0)
+    throw new Error("From must come before or match To.");
   return urls.filter((url) => {
-    const number = chapterNumber(url);
-    if (number === null) return from === null && to === null;
-    return (from === null || number >= from) && (to === null || number <= to);
+    const token = tokenIn(pathOf(url));
+    return token !== null && (from === null || compareTokens(token, String(from)) >= 0)
+      && (to === null || compareTokens(token, String(to)) <= 0);
   });
 }
 

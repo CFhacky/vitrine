@@ -30,9 +30,10 @@ try {
   await writeFile(
     join(dir, "source.ts"),
     `
-    export const gatherPage = async ({data}) => ({
+    export const gatherPage = async ({data}) => data.url.includes("offline/") ? Promise.reject(new Error("Offline")) : data.url.includes("chapter-12.10/") ? new Promise(()=>{}) : ({
       pageUrl:data.url,host:"example.org",siteName:"Test",credit:"",title:"Ash Chapter 1",
-      images:Array.from({length:6},(_,i)=>({url:"https://example.org/ash/"+i+".png",alt:"Chapter 1 image "+(i+1),kind:"page"})),follow:[]
+      images:Array.from({length:6},(_,i)=>({url:"https://example.org/ash/"+i+".png",alt:"Chapter 1 image "+(i+1),kind:"page"})),follow:data.url.includes("chapter-12.1/") ?
+        ["12.10","12B","13"].map(x=>"https://example.org/comic/ash-chapter-"+x+"/") : []
     });
   `,
   );
@@ -181,6 +182,95 @@ try {
           (await page.locator("body").innerText()),
       );
     };
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    const offlineJobs = ["offline", "ash-chapter-2"].map((x) => ({
+      url: "https://example.org/comic/" + x + "/",
+      from: "",
+      to: "",
+    }));
+    await page.evaluate(
+      (jobs) =>
+        localStorage.setItem("vitrine-waiting-v1", JSON.stringify(jobs)),
+      offlineJobs,
+    );
+    await page.reload();
+    await button("Resume queue").click();
+    await page.waitForFunction(() =>
+      document.body.textContent.includes("Import failed"),
+    );
+    await button("Resume queue").waitFor();
+    assert.deepEqual(
+      await page.evaluate(() =>
+        JSON.parse(localStorage.getItem("vitrine-waiting-v1")),
+      ),
+      offlineJobs,
+    );
+    await page
+      .getByRole("button", { name: /^Remove item / })
+      .first()
+      .click();
+    await page.getByRole("button", { name: /^Remove item / }).click();
+    console.log(
+      "PASS offline discovery paused and preserved both queued jobs.",
+    );
+    const stalled = "https://example.org/comic/ash-chapter-12.10/";
+    await page
+      .locator("#page-url")
+      .fill("https://example.org/comic/ash-chapter-12.1/");
+    await page.locator("#from-chapter").fill("12.10");
+    await page.locator("#to-chapter").fill("13");
+    await button("Preview releases").click();
+    const preview = page.getByRole("region", { name: "Release preview" });
+    await preview.waitFor();
+    assert.equal(await preview.getByRole("checkbox").count(), 2);
+    await button("Select none").click();
+    assert.equal(await button("Import selected releases").isDisabled(), true);
+    await preview.getByRole("checkbox", { name: /12\.10/ }).check();
+    assert.equal(requests.length, 0);
+    await button("Import selected releases").click();
+    await button("Stop").waitFor();
+    await page.reload();
+    const recovered = page.getByRole("region", { name: "Waiting imports" });
+    await recovered.waitFor();
+    assert.deepEqual(
+      await page.evaluate(
+        () =>
+          JSON.parse(localStorage.getItem("vitrine-waiting-v1"))[0].selected,
+      ),
+      [stalled],
+    );
+    await page.getByRole("button", { name: /^Remove item / }).click();
+    console.log(
+      "PASS release selection and recovery preserved only 12.10, no images fetched.",
+    );
+    await page.locator("#page-url").fill(stalled);
+    await page.locator("#from-chapter").fill("12.10");
+    await page.locator("#to-chapter").fill("13A");
+    await button("Import").click();
+    await button("Stop").waitFor();
+    await page
+      .locator("#page-url")
+      .fill("https://example.org/comic/ash-chapter-13/");
+    await page.locator("#from-chapter").fill("13");
+    await page.locator("#to-chapter").fill("14");
+    await button("Queue").click();
+    await page.reload();
+    const interrupted = page.getByRole("region", { name: "Waiting imports" });
+    await interrupted.waitFor();
+    assert.match(
+      await interrupted.innerText(),
+      /ash-chapter-12\.10[\s\S]*12\.10 to 13A[\s\S]*ash-chapter-13[\s\S]*13 to 14/,
+    );
+    await page
+      .getByRole("button", { name: /^Remove item / })
+      .first()
+      .click();
+    await page.getByRole("button", { name: /^Remove item / }).click();
+    await page.locator("#from-chapter").fill("");
+    await page.locator("#to-chapter").fill("");
+    console.log(
+      "PASS interrupted discovery retained active and waiting ranges in order.",
+    );
     await page
       .locator("#page-url")
       .fill("https://example.org/comic/ash-chapter-1/");
@@ -252,7 +342,6 @@ try {
     const before = await readPages(missingUrl);
     await waitForCounts("complete", 5, 0);
     await page.reload();
-    const button = (name) => page.getByRole("button", { name, exact: true });
     const verify = async () => {
       await button("Cabinet backup").click();
       await button("Verify cabinet").click();
@@ -283,24 +372,47 @@ try {
     );
 
     await page.evaluate(() => {
-      localStorage.setItem("vitrine-waiting-v1",JSON.stringify([
-        {url:"https://example.org/comic/ash-chapter-1/",from:"1",to:"1"},
-        {url:"https://example.org/comic/ash-chapter-2/",from:"2",to:"3"},
-      ]));
+      localStorage.setItem(
+        "vitrine-waiting-v1",
+        JSON.stringify([
+          {
+            url: "https://example.org/comic/ash-chapter-1/",
+            from: "1",
+            to: "1",
+          },
+          {
+            url: "https://example.org/comic/ash-chapter-2/",
+            from: "2",
+            to: "3",
+          },
+        ]),
+      );
     });
     await page.reload();
-    await button("Move first").click();
+    await page.getByRole("button", { name: /^Move first,/ }).click();
     await page.reload();
-    const waiting = page.getByRole("region",{name:"Waiting imports"});
+    const waiting = page.getByRole("region", { name: "Waiting imports" });
     await waiting.waitFor();
-    assert.match(await waiting.innerText(),/ash-chapter-2[\s\S]*2 to 3[\s\S]*ash-chapter-1/);
-    await button("Remove").first().click();
+    assert.match(
+      await waiting.innerText(),
+      /ash-chapter-2[\s\S]*2 to 3[\s\S]*ash-chapter-1/,
+    );
+    await page
+      .getByRole("button", { name: /^Remove item / })
+      .first()
+      .click();
     await button("Resume queue").click();
-    await waiting.waitFor({state:"hidden"});
-    await page.waitForFunction(()=>localStorage.getItem("vitrine-waiting-v1")==="[]");
-    await page.waitForFunction(()=>document.body.textContent.includes("Import finished"));
-    assert.equal(requests.length,3);
-    console.log("PASS queued ranges, reorder, reload and resume without duplicate image requests.");
+    await waiting.waitFor({ state: "hidden" });
+    await page.waitForFunction(
+      () => localStorage.getItem("vitrine-waiting-v1") === "[]",
+    );
+    await page.waitForFunction(() =>
+      document.body.textContent.includes("Import finished"),
+    );
+    assert.equal(requests.length, 3);
+    console.log(
+      "PASS queued ranges, reorder, reload and resume without duplicate image requests.",
+    );
     assert.deepEqual(errors, []);
     await page.close();
     console.log(

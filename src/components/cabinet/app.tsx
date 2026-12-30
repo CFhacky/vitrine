@@ -3,6 +3,9 @@ import { pageDigest } from "@/lib/page-digest";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
 import { ReadView } from "./reader";
+import { ReleasePreview } from "./release-preview";
+import { FolderImport } from "./folder-import";
+import { SeriesDetails, useSeriesMetadata, filterSeries } from "./series-details";
 import { BackupPanel } from "./backup-panel";
 import { holdPage, readImportArchive, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -80,6 +83,7 @@ import {
   chapterQueue,
   chapterLabel,
   chaptersInRange,
+  parseRelease,
   newReleases,
   comicInfo,
   isCreditInsert,
@@ -155,14 +159,6 @@ function creditReason(width: number, height: number, light: number, strip: numbe
   if (ratio <= 0.58 && height >= 1200 && height <= 2200) return "vertical promo";
   if (brand >= 0.04 && height >= 400) return "brand banner";
   return "credit insert";
-}
-
-function parseOptionalChapter(value: string): number | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  if (!Number.isFinite(num) || num < 0) throw new Error("Enter a non-negative chapter number.");
-  return num;
 }
 
 function readStorageUrl(): string {
@@ -269,18 +265,14 @@ function buildCrawlFallback(first: GatherResult): string[] {
 
 function resolveImportQueue(
   first: GatherResult,
-  fromChapter: number | null = null,
-  toChapter: number | null = null,
+  fromChapter: string | null = null,
+  toChapter: string | null = null,
 ): string[] {
   const menu = chapterQueue(first.pageUrl, first.follow);
   const candidates = menu.length ? menu : buildCrawlFallback(first);
-  if (fromChapter !== null || toChapter !== null) {
-    return chaptersInRange(candidates, fromChapter ?? chapterNumber(first.pageUrl), toChapter)
-      .slice(0, MAX_CHAPTERS_PER_RUN);
-  }
-  // Begin at the actual release, including a selected extra or lettered part.
   const index = candidates.findIndex((url) => canonicalPage(url) === canonicalPage(first.pageUrl));
-  return candidates.slice(Math.max(0, index), Math.max(0, index) + MAX_CHAPTERS_PER_RUN);
+  const releases = fromChapter === null ? candidates.slice(Math.max(0, index)) : candidates;
+  return chaptersInRange(releases, fromChapter, toChapter).slice(0, MAX_CHAPTERS_PER_RUN);
 }
 
 function pieceMatchesQuery(piece: Piece, needle: string, shelfName: string): boolean {
@@ -322,6 +314,7 @@ export function CabinetApp() {
   const [keysOpen, setKeysOpen] = useState(false);
 
   // Import state
+  const [folderBusy, setFolderBusy] = useState(false);
   const [importing, setImporting] = useState(false);
   const [checkingSeries, setCheckingSeries] = useState<string | null>(null);
   const [importStatus, setImportStatus] = useState("");
@@ -332,24 +325,31 @@ export function CabinetApp() {
   const queueCount = waiting.length;
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
-  const activeUrl = useRef("");
+  const discovering = useRef<WaitingImport | null>(null);
   const pending = useRef<WaitingImport[]>([]);
   const paused = useRef(false);
   function changeQueue(rows: WaitingImport[]) {
     pending.current = rows;
     setWaiting(rows);
-    try { localStorage.setItem(WAITING_KEY, JSON.stringify(rows)); }
+    persistQueue(rows);
+  }
+  function persistQueue(rows: WaitingImport[]) {
+    // Keep the request until IndexedDB has committed its chapter jobs. A reload
+    // during discovery must restore the active range ahead of waiting imports.
+    const saved = discovering.current ? [discovering.current, ...rows] : rows;
+    try { localStorage.setItem(WAITING_KEY, JSON.stringify(saved)); }
     catch { toast.warning("Queue changes only apply in this tab. Storage unavailable."); }
   }
   function resumeNext() {
     if (busy.current || !pending.current.length) return;
     const [job,...rest] = pending.current;
+    discovering.current = job;
     changeQueue(rest);
     paused.current = false;
     setShowImports(true);
     setFromChapter(job.from);
     setToChapter(job.to);
-    void runImport(job.url, undefined, false, job);
+    void runImport(job.url, job.selected, false, job);
   }
   const busy = useRef(false);
 
@@ -468,14 +468,12 @@ export function CabinetApp() {
     () => buildLibrary(cabinet.pieces, cabinet.shelves, seen, UNSORTED_ID),
     [cabinet.pieces, cabinet.shelves, seen],
   );
+  const metadata = useSeriesMetadata();
   const seriesList = useMemo(() => {
     if (!query.trim()) return fullLibrary;
     const matches = new Set(filteredPieces.map(p => p.id));
-    return fullLibrary.map(series => ({
-      ...series,
-      chapters: series.chapters.filter(ch => ch.pieces.some(p => matches.has(p.id))),
-    })).filter(series => series.chapters.length);
-  }, [query, filteredPieces, fullLibrary]);
+    return filterSeries(fullLibrary, metadata.records, query, matches);
+  }, [query, filteredPieces, fullLibrary, metadata.records]);
   const readingOrder = useMemo(() => fullLibrary.flatMap(s => s.chapters), [fullLibrary]);
 
   const unsortedPieces = useMemo(
@@ -906,6 +904,19 @@ export function CabinetApp() {
       return;
     }
 
+    if (!explicitQueue?.length) {
+      try {
+        chaptersInRange([], parseRelease(range?.from ?? fromChapter), parseRelease(range?.to ?? toChapter));
+      } catch (error) {
+        toast.error(errorMessage(error, "Check the release range."));
+        if (range) {
+          discovering.current = null;
+          paused.current = true;
+          changeQueue([range,...pending.current]);
+        }
+        return;
+      }
+    }
     if (busy.current) {
       try {
         const updated = enqueue(pending.current, {url:next,from:fromChapter,to:toChapter});
@@ -916,11 +927,15 @@ export function CabinetApp() {
       return;
     }
 
+    if (!pending.current.length) paused.current = false;
     busy.current = true;
     stopImport.current = false;
     const abortController = new AbortController();
     importAbortRef.current = abortController;
-    activeUrl.current = next;
+    if ((!explicitQueue?.length || range?.selected) && /^https?:\/\//i.test(next)) {
+      discovering.current = range ?? {url: next, from: fromChapter, to: toChapter};
+      persistQueue(pending.current);
+    }
     if (next) setUrl(next);
     setImporting(true);
     setActiveChapters({});
@@ -943,10 +958,10 @@ export function CabinetApp() {
       if (explicitQueue && explicitQueue.length > 0) {
         queue = explicitQueue;
       } else {
+        const fromNum = parseRelease(range?.from ?? fromChapter);
+        const toNum = parseRelease(range?.to ?? toChapter);
         firstPage = await gatherPage({ data: { url: next } });
         if (stopImport.current || abortController.signal.aborted) return;
-        const fromNum = parseOptionalChapter(range?.from ?? fromChapter);
-        const toNum = parseOptionalChapter(range?.to ?? toChapter);
         queue = resolveImportQueue(firstPage, fromNum, toNum);
         if (queue.length === 0) {
           setImportStatus("Nothing in range");
@@ -999,6 +1014,10 @@ export function CabinetApp() {
         });
       }
       await saveJobs([...plans.values()]);
+      if (discovering.current) {
+        discovering.current = null;
+        persistQueue(pending.current);
+      }
       if (abortController.signal.aborted) return;
 
       const prefetched = new Map<string, Promise<GatherResult>>();
@@ -1164,6 +1183,12 @@ export function CabinetApp() {
       else toast.success(summary);
     } catch (error) {
       if (!stopImport.current) {
+        if (discovering.current) {
+          paused.current = true;
+          const interrupted = discovering.current;
+          discovering.current = null;
+          changeQueue([interrupted,...pending.current]);
+        }
         const msg = errorMessage(error, "Could not import that address.");
         setImportStatus("Import failed");
         setImportDetail(msg);
@@ -1178,7 +1203,12 @@ export function CabinetApp() {
       }
       importAbortRef.current = null;
       busy.current = false;
-      activeUrl.current = "";
+      if (discovering.current) {
+        const stopped = discovering.current;
+        discovering.current = null;
+        if (stopImport.current) changeQueue([stopped, ...pending.current]);
+        else persistQueue(pending.current);
+      }
       setActiveChapters({});
       setImporting(false);
       if (!paused.current && !stopImport.current) resumeNext();
@@ -1838,7 +1868,7 @@ export function CabinetApp() {
   const inspectorList = readingChapter ? readingPieces : expandedPieces;
   const inspectorIdx = openPiece ? inspectorList.findIndex((piece) => piece.id === openPiece.id) : -1;
 
-  const showImportPanel = showImports || importing || cabinet.pieces.length === 0;
+  const showImportPanel = showImports || folderBusy || importing || cabinet.pieces.length === 0;
   const browsing = !query.trim() && !edgeReviewShelfId;
   const detail = browsing ? seriesList.find((item) => item.shelfId === activeShelf) : undefined;
   const exportPieces = detail ? selectedPiecesForExport.filter((piece) => piece.shelfId === detail.shelfId) : selectedPiecesForExport;
@@ -1860,7 +1890,7 @@ export function CabinetApp() {
 
   function onSubmitImport(event: FormEvent) {
     event.preventDefault();
-    void runImport(url);
+    if (!folderBusy) void runImport(url);
   }
 
   return (
@@ -1886,6 +1916,7 @@ export function CabinetApp() {
         event.preventDefault();
         dragDepth.current = 0;
         setDragOver(false);
+        if (folderBusy) return;
         const files = [...event.dataTransfer.files];
         if (files.length > 0) {
           void importFiles(files);
@@ -1916,7 +1947,7 @@ export function CabinetApp() {
                 <RotateCcw size={18} />
               </button>
             )}
-            <BackupPanel disabled={importing || stitching} onRepair={(target: string) => {
+            <BackupPanel disabled={folderBusy || importing || stitching} onRepair={(target: string) => {
               if (busy.current || !/^https?:\/\//i.test(target)) return;
               setShowImports(true);
               void runImport(target, [target], true);
@@ -1925,7 +1956,7 @@ export function CabinetApp() {
               <Keyboard size={19}/>
             </button>
             <AppearancePicker />
-            {cabinet.pieces.length > 0 && !importing && (
+            {cabinet.pieces.length > 0 && !importing && !folderBusy && (
               <button type="button" className="vt-add" aria-expanded={showImports} aria-controls="vt-import"
                 onClick={() => { setShowImports(!showImports); setConfirmClearAll(false); }}>
                 {showImports ? <X size={16}/> : <Plus size={16}/>} {showImports ? "Close" : "Add titles"}
@@ -1938,7 +1969,7 @@ export function CabinetApp() {
         {!readingChapter ? (
           <section id="vt-import" hidden={!showImportPanel} className="flex flex-col gap-3 border border-line bg-surface p-4">
             {cabinet.pieces.length === 0 && <h2 className="vt-heading">Start your collection</h2>}
-            <form onSubmit={onSubmitImport} className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <form onSubmit={onSubmitImport} className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
               <label className="sr-only" htmlFor="page-url">
                 Chapter or gallery address
               </label>
@@ -1956,10 +1987,8 @@ export function CabinetApp() {
                 </label>
                 <input
                   id="from-chapter"
-                  type="number"
-                  min={0}
-                  step="any"
-                  inputMode="decimal"
+                  type="text"
+                  title="Release number or name, such as 12.10, 12B or Extra 2"
                   value={fromChapter}
                   onChange={(event) => setFromChapter(event.target.value)}
                   placeholder="From"
@@ -1971,10 +2000,8 @@ export function CabinetApp() {
                 </label>
                 <input
                   id="to-chapter"
-                  type="number"
-                  min={0}
-                  step="any"
-                  inputMode="decimal"
+                  type="text"
+                  title="Release number or name, such as 12.10, 12B or Extra 2"
                   value={toChapter}
                   onChange={(event) => setToChapter(event.target.value)}
                   placeholder="To"
@@ -1982,7 +2009,7 @@ export function CabinetApp() {
                 />
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button type="submit" className="min-w-28">
+                <Button type="submit" disabled={folderBusy} className="min-w-28">
                   {importing ? <Loader2 className="size-4 motion-safe:animate-spin" /> : null}
                   {importing ? "Queue" : "Import"}
                 </Button>
@@ -2000,11 +2027,11 @@ export function CabinetApp() {
                     Stop
                   </Button>
                 ) : null}
-                <Button type="button" tone="quiet" onClick={() => fileRef.current?.click()}>
+                <Button type="button" disabled={folderBusy || importing} tone="quiet" onClick={() => fileRef.current?.click()}>
                   <ImagePlus className="size-4" />
                   Files
                 </Button>
-                {!importing && (cabinet.pieces.length > 0 || failedChapters.length > 0 || Object.values(quarantined).some(rows => rows.length)) ? (
+                {!importing && !folderBusy && (cabinet.pieces.length > 0 || failedChapters.length > 0 || Object.values(quarantined).some(rows => rows.length)) ? (
                   confirmClearAll ? (
                     <>
                       <Button
@@ -2055,6 +2082,23 @@ export function CabinetApp() {
                 }}
               />
             </form>
+            <div className="flex flex-wrap items-start gap-2">
+              <FolderImport disabled={importing || stitching} onBusyChange={setFolderBusy} />
+              <ReleasePreview key={JSON.stringify([url,fromChapter,toChapter,importing])}
+                disabled={importing || folderBusy || stitching || !url.trim()}
+                discover={async () => {
+                  const from = parseRelease(fromChapter);
+                  const to = parseRelease(toChapter);
+                  const first = await gatherPage({data:{url:url.trim()}});
+                  const history = new Map((await readImportArchive()).jobs.map(j=>[canonicalPage(j.url),j.state]));
+                  return [...new Set(resolveImportQueue(first,from,to))].map(address=>({
+                    url:address, history:history.get(canonicalPage(address)),
+                  }));
+                }}
+                onImport={selected => void runImport(selected[0],selected,false,{
+                  url:selected[0], from:"", to:"", selected,
+                })} />
+            </div>
 
             <div className="flex flex-col gap-1 text-sm text-muted">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2082,19 +2126,19 @@ export function CabinetApp() {
           <section aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
-              {!importing && <Button onClick={resumeNext}>Resume queue</Button>}
+              {!importing && !folderBusy && <Button onClick={resumeNext}>Resume queue</Button>}
             </div>
             {waiting.map((job,i)=>(
               <div key={i} className="flex flex-wrap items-center gap-2 py-1">
                 <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
-                <span>{job.from || "Start"} to {job.to || "end"}</span>
-                {i>0 && <Button tone="quiet" onClick={()=>changeQueue([job,...waiting.filter((_,n)=>n!==i)])}>Move first</Button>}
-                <Button tone="quiet" onClick={()=>changeQueue(waiting.filter((_,n)=>n!==i))}>Remove</Button>
+                <span>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
+                {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>changeQueue([job,...waiting.filter((_,n)=>n!==i)])}>Move first</Button>}
+                <Button tone="quiet" aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>changeQueue(waiting.filter((_,n)=>n!==i))}>Remove</Button>
               </div>
             ))}
           </section>
         )}
-        {!readingChapter && !importing && failedChapters.length > 0 ? (
+        {!readingChapter && !importing && !folderBusy && failedChapters.length > 0 ? (
           <section aria-label="Incomplete imports" className="rounded-md border border-line bg-raised p-4">
             <h2 className="font-semibold">Incomplete imports ({failedChapters.length})</h2>
             {[...new Set(failedChapters.map(job => job.shelfId))].map(id => {
@@ -2117,7 +2161,7 @@ export function CabinetApp() {
             </ul>
           </section>
         ) : null}
-        {!readingChapter && !importing && Object.values(quarantined).some(rows => rows.length) ? (
+        {!readingChapter && !importing && !folderBusy && Object.values(quarantined).some(rows => rows.length) ? (
           <details className="rounded-md border border-line p-3">
             <summary className="cursor-pointer">Held for review ({Object.values(quarantined).flat().length})</summary>
             <div className="mt-2 grid max-h-96 grid-cols-2 gap-2 overflow-auto sm:grid-cols-4 md:grid-cols-6">
@@ -2202,7 +2246,7 @@ export function CabinetApp() {
                   <option value="unread">Unread pages</option>
                 </select>
               )}
-              {fullLibrary.length > 0 && <Studio series={fullLibrary} busy={makingPdf || importing}
+              {fullLibrary.length > 0 && <Studio series={fullLibrary} busy={makingPdf || importing || folderBusy}
                 onPdf={(chapters,title) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title})}
                 onSave={(chapters,title) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,title)}
               />}
@@ -2266,7 +2310,7 @@ export function CabinetApp() {
                     id="search"
                     value={query}
                     onChange={(event) => { setQuery(event.target.value); setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); setEdgeReviewShelfId(null); }}
-                    placeholder="Filter series or chapter"
+                    placeholder="Series, chapter, author or arc"
                     className="h-11 w-full rounded-md border border-line bg-surface pr-9 pl-9 text-sm text-fg placeholder:text-muted"
                   />
                   {query ? (
@@ -2323,7 +2367,7 @@ export function CabinetApp() {
                         {series.chapters.some(ch => /^https?:/i.test(ch.sourcePage)) ? <>
                         <Button
                           tone="quiet"
-                          disabled={importing || checkingSeries !== null}
+                          disabled={folderBusy || importing || checkingSeries !== null}
                           onClick={() => void checkSeriesUpdates(series, "new")}
                         >
                           <RefreshCw className={`size-4 ${checkingSeries === `${series.shelfId}:new` ? "motion-safe:animate-spin" : ""}`} />
@@ -2332,7 +2376,7 @@ export function CabinetApp() {
                         {series.gaps.length > 0 ? (
                           <Button
                             tone="quiet"
-                            disabled={importing || checkingSeries !== null}
+                            disabled={folderBusy || importing || checkingSeries !== null}
                             onClick={() => void checkSeriesUpdates(series, "missing")}
                           >
                             Fill {series.gaps.length} missing
@@ -2364,6 +2408,8 @@ export function CabinetApp() {
                       </div>
                     </div>
 
+                  <SeriesDetails series={fullLibrary.find(s => s.shelfId === series.shelfId) ?? series}
+                    metadata={metadata} onRead={ch => openChapterReader(ch, false)} />
                   <ul className="divide-y divide-line">
                     {series.chapters.map((item) => {
                       const checked = selectedChapters.has(item.key);

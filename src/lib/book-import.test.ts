@@ -124,3 +124,127 @@ test("flat book digest matches the original image, not the ZIP or filename", asy
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
   );
 });
+import {
+  folderSelection,
+  planFolder,
+  prepareFolder,
+  newPages,
+} from "./folder-import.ts";
+import type { Piece } from "./cabinet-store.ts";
+
+function fileAt(path: string, data: BlobPart = png) {
+  const file = new File([data], path.split("/").at(-1)!);
+  Object.defineProperty(file, "webkitRelativePath", { value: path });
+  return file;
+}
+
+test("folder previews series, chapters and pages in natural order before writing", async () => {
+  const files = [
+    fileAt("Comics/Saga 10/Chapter 1/1.png"),
+    fileAt("Comics/Saga 2/Chapter 10/3.png"),
+    fileAt("Comics/Saga 2/Chapter 2/10.png"),
+    fileAt("Comics/Saga 2/Chapter 2/2.png"),
+    fileAt("Comics/Saga 2/Chapter 2/1.png"),
+    fileAt("Comics/Saga 2/.thumbs/1.png"),
+    fileAt("Comics/Saga 2/Chapter 2/readme.txt", "Ignore"),
+  ];
+  const plan = await planFolder(files);
+  assert.equal(plan.layout, "library");
+  assert.deepEqual(
+    plan.series.map((s) => s.title),
+    ["Saga 2", "Saga 10"],
+  );
+  assert.equal(plan.ignored, 2);
+  assert.deepEqual(
+    plan.series[0].chapters.map((c) => c.label),
+    ["Chapter 2", "Chapter 10"],
+  );
+  assert.equal(folderSelection(plan).count, 5);
+  plan.series[1].chapters[0].selected = false;
+  const result = await prepareFolder(plan);
+  assert.equal(result.length, 1);
+  assert.deepEqual(
+    result[0].pages.map((p) => p.notes.split("/").at(-1)),
+    ["1.png", "2.png", "10.png", "3.png"],
+  );
+  assert.deepEqual(
+    Buffer.from(await result[0].pages[0].blob.arrayBuffer()),
+    png,
+  );
+  assert.equal(
+    result[0].pages[0].sourceDigest,
+    createHash("sha256").update(png).digest("hex"),
+  );
+});
+
+test("folder metadata, chapter labels and selection override automatic grouping", async () => {
+  const files = [
+    fileAt("Volumes/Volume 2/Chapter 1/1.png"),
+    fileAt("Volumes/Volume 1/Chapter 1/1.png"),
+    fileAt(
+      "Volumes/ComicInfo.xml",
+      "<ComicInfo><Series>Ink &amp; Stone</Series><Writer>J. Ellis</Writer></ComicInfo>",
+    ),
+  ];
+  const plan = await planFolder(files);
+  assert.equal(plan.layout, "series");
+  assert.equal(plan.series[0].title, "Ink & Stone");
+  assert.throws(() => folderSelection(plan), /different label/);
+  plan.series[0].chapters[1].label = "Chapter 1.5";
+  assert.equal((await prepareFolder(plan))[0].pages[1].artist, "J. Ellis");
+  assert.equal((await planFolder(files, "library")).series.length, 2);
+});
+
+test("same file in same folder is skipped, changed copies are flagged", async () => {
+  const [book] = await prepareFolder(
+    await planFolder([fileAt("Title/page 1.png")]),
+  );
+  const saved: Piece = {
+    ...book.pages[0],
+    id: "page",
+    shelfId: "s",
+    savedAt: 1,
+    order: 0,
+    bytes: png.length,
+  };
+  assert.equal(newPages(book, [saved]).length, 0);
+  assert.throws(
+    () => newPages(book, [{ ...saved, sourceDigest: "other" }]),
+    /changed/,
+  );
+  assert.throws(
+    () => newPages(book, [{ ...saved, title: "Chapter 1 Page 2" }]),
+    /changed/,
+  );
+});
+
+test("malformed, oversized, empty or cancelled folder imports produce no page batch", async () => {
+  await assert.rejects(
+    planFolder([fileAt("Root/../traversal.png")]),
+    /structure/,
+  );
+  await assert.rejects(
+    planFolder([fileAt("Root/a.png"), fileAt("Root/A.PNG")]),
+    /Duplicate/,
+  );
+  await assert.rejects(
+    planFolder([fileAt("Root/Only text.txt")]),
+    /No supported/,
+  );
+  const huge = fileAt("Root/1.png");
+  Object.defineProperty(huge, "size", { value: 33 * 1024 * 1024 });
+  const big = await planFolder([huge]);
+  assert.throws(() => folderSelection(big), /32 MiB/);
+  await assert.rejects(
+    prepareFolder(
+      await planFolder([fileAt("Root/1.png"), fileAt("Root/2.png", "bad")]),
+    ),
+    /Unrecognized/,
+  );
+  const stop = new AbortController();
+  const plan = await planFolder([fileAt("Root/1.png"), fileAt("Root/2.png")]);
+  await assert.rejects(
+    prepareFolder(plan, stop.signal, () => stop.abort()),
+    { name: "AbortError" },
+  );
+});

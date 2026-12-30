@@ -5,12 +5,15 @@ import { imageDimensions, sniffImageMime } from "./image-probe.ts";
 import { chapterLabel, seriesTitle } from "./library.ts";
 
 const MB = 1024 * 1024;
-const MAX_BOOK = 256 * MB;
-const MAX_IMAGE = 32 * MB;
+export const MAX_BOOK = 256 * MB;
+export const MAX_IMAGE = 32 * MB;
 const MAX_PIXELS = 48_000_000;
-const MAX_ENTRIES = 4096;
-const natural = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
-const picture = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
+export const MAX_ENTRIES = 4096;
+export const natural = new Intl.Collator("en", {
+  numeric: true,
+  sensitivity: "base",
+});
+export const picture = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
 
 export function isBookArchive(file: Pick<File, "name">) {
   return /\.(cbz|zip)$/i.test(file.name);
@@ -89,6 +92,42 @@ function checkSize(
     throw Error("Invalid or oversized image: " + name);
 }
 
+export async function validatePage(
+  bytes: Uint8Array<ArrayBuffer>,
+  name: string,
+) {
+  const mime = sniffImageMime(bytes);
+  if (!mime) throw Error("Unrecognized image: " + name);
+  const blob = new Blob([bytes], { type: mime });
+  let size = imageDimensions(bytes);
+  if (size) checkSize(size, name);
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(blob).catch(() => {
+      throw Error("Unreadable image: " + name);
+    });
+    size = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
+  }
+  if (!size) throw Error("Could not read dimensions: " + name);
+  checkSize(size, name);
+  return { mime, blob, size, sourceDigest: await pageDigest(blob) };
+}
+
+export async function readComicInfo(bytes: Uint8Array) {
+  if (bytes.byteLength > 256 * 1024)
+    throw Error("ComicInfo file exceeds 256 KiB.");
+  const { parse } = await import("node-html-parser");
+  const doc = parse(new TextDecoder().decode(bytes));
+  return {
+    series: doc.querySelector("series")?.text.trim() || "",
+    number: doc.querySelector("number")?.text.trim() || "",
+    artist:
+      doc.querySelector("penciller")?.text.trim() ||
+      doc.querySelector("writer")?.text.trim() ||
+      "",
+  };
+}
+
 export type BookPage = Omit<PieceInput, "shelfId">;
 type Book = { title: string; chapters: number; pages: BookPage[] };
 
@@ -163,16 +202,10 @@ export async function readBook(file: File): Promise<Book> {
       artist = "";
     if (info) {
       const bytes = await entryBytes(info, 256 * 1024, crc32);
-      const { parse } = await import("node-html-parser");
-      const doc = parse(new TextDecoder().decode(bytes));
-      const series = doc.querySelector("series")?.text.trim();
-      if (series) seriesNames.add(series);
-      if (metadata.has(folder) || folders.length === 1)
-        number = doc.querySelector("number")?.text.trim() ?? "";
-      artist =
-        doc.querySelector("penciller")?.text.trim() ??
-        doc.querySelector("writer")?.text.trim() ??
-        "";
+      const meta = await readComicInfo(bytes);
+      if (meta.series) seriesNames.add(meta.series);
+      if (metadata.has(folder) || folders.length === 1) number = meta.number;
+      artist = meta.artist;
     }
     if (seriesNames.size > 1)
       throw Error("This ZIP has multiple series. Import one series per book.");
@@ -205,24 +238,14 @@ export async function readBook(file: File): Promise<Book> {
     );
     for (const [index, entry] of list.entries()) {
       const bytes = await entryBytes(entry, MAX_IMAGE, crc32);
-      const mime = sniffImageMime(bytes);
-      if (!mime) throw Error("Unrecognized image: " + entry.name);
-      const blob = new Blob([bytes], { type: mime });
-      let size = imageDimensions(bytes);
-      if (size) checkSize(size, entry.name);
-      if (typeof createImageBitmap === "function") {
-        const bitmap = await createImageBitmap(blob).catch(() => {
-          throw Error("Unreadable image: " + entry.name);
-        });
-        size = { width: bitmap.width, height: bitmap.height };
-        bitmap.close();
-      }
-      if (!size) throw Error("Could not read dimensions: " + entry.name);
-      checkSize(size, entry.name);
+      const { mime, blob, size, sourceDigest } = await validatePage(
+        bytes,
+        entry.name,
+      );
       pages.push({
         title: label + " Page " + (index + 1),
         artist,
-        sourceDigest: await pageDigest(blob),
+        sourceDigest,
         notes: entry.name,
         sourcePage,
         imageUrl: sourcePage + "/" + encodeURIComponent(entry.name),
