@@ -247,6 +247,8 @@ For a recovery drill, disconnect the source and open the returned directory with
 
 ### Verify a detached desktop snapshot
 
+A newly created snapshot contains a standalone catalog. Verification can run on a read-only volume. The verifier rejects catalog paths or job keys over 128 KiB in SQLite storage, embedded null characters and invalid prior revisions. If verification fails, keep the source and the entire snapshot intact. Do not delete SQLite side files to make a check pass.
+
 Before opening the copy, keep the `catalogDigest` returned by `snapshot(parent)` somewhere separate. It identifies the exact catalog and its list of original image hashes. Move the whole folder together. With the source disconnected and all writers closed, run this command in the development checkout, supplying the folder and the saved digest.
 
 ```sh
@@ -256,6 +258,10 @@ node --experimental-strip-types scripts/verify-snapshot.mjs "path/to/snapshot" "
 Check for `"verified":true` and a zero exit status. The tool checks the closed catalog and each unique managed image, including earlier revisions. It prints counts only. `references` counts linked revisions and `queued` counts queued pages. Neither count means those external bytes were copied. A digest kept beside a modified catalog cannot prove who made it.
 
 If the check fails, retain both copies. An opened catalog may have SQLite recovery files. Leave them intact. Retry on a fresh detached snapshot with its own saved digest. This check never opens the source drive, repairs images or runs pending jobs.
+
+## Repeat storage checks
+
+To test an isolated Playwright profile across 25 launches, run `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --cycles=24`. The first 12 edits add tags to 24 sample pages. The next 12 change individual notes. Every restart checks the original images and the edits, then verifies a full and incremental backup together. For a separate repair test use `--repair-cycles=12`. Both commands use temporary profiles and remove them afterward.
 
 ## Check that a restored copy is independent
 

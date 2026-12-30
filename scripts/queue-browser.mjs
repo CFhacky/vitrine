@@ -329,7 +329,7 @@ async function checkQueueFocus(open, rows) {
       String(target) + " must be focused and visible",
     );
   };
-  await peer.locator("#to-chapter").focus();
+  await peer.locator("#from-chapter").press("Tab");
   await assertFocus(peer.locator("#to-chapter"));
   assert(await peer.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   const move = (tab) => queue(tab).getByRole("button", { name: /^Move first, item 2,/ });

@@ -80,10 +80,9 @@ async function withFileCleanup<T>(run: () => Promise<T>, cleanup: () => Promise<
 }
 
 function relativeFilename(name: unknown): name is string {
+  // Check segments without allocating a string for every separator.
   return (
-    typeof name === "string" &&
-    !isAbsolute(name) &&
-    name.split("/").every((p) => !!p && p !== ".." && p !== "." && !/[\\:\0]/.test(p))
+    typeof name === "string" && !isAbsolute(name) && !/[\\:\0]|(?:^|\/)\.{0,2}(?:\/|$)/.test(name)
   );
 }
 
@@ -293,6 +292,15 @@ function hasCopyQueue(db: DatabaseSync) {
   return true;
 }
 
+// These are fixed SQL expressions. Check byte lengths before scanning or
+// returning damaged TEXT. A native path of 32,767 UTF-16 units fits even
+// at three UTF-8 bytes per unit. Historical queue keys need not be UUIDs.
+const maxCatalogText = 128 * 1024;
+function checkedText(column: string, bytes = maxCatalogText) {
+  return `CASE WHEN octet_length(${column}) BETWEEN 1 AND ${bytes}
+    THEN CASE WHEN instr(${column}, char(0))=0 THEN ${column} END END`;
+}
+
 // References have no local bytes to probe. Check their metadata by the
 // same rules as managed revisions, including retired entries. Detect NUL
 // in SQLite before the driver can truncate it to a valid-looking prefix.
@@ -300,14 +308,13 @@ async function validateSnapshotHistory(db: DatabaseSync, signal?: AbortSignal) {
   let revisions = 0,
     references = 0;
   const rows = db.prepare(`
-    SELECT revision, name, digest, mode, bytes, width, height,
-      instr(name, char(0)) OR instr(digest, char(0)) OR instr(mode, char(0)) AS truncated
+    SELECT revision, ${checkedText("name")} AS name, ${checkedText("digest", 128)} AS digest,
+      ${checkedText("mode", 18)} AS mode, bytes, width, height
     FROM history ORDER BY revision
   `);
   for (const row of rows.iterate()) {
     const { revision, name, digest, mode, bytes, width, height } = row;
     if (
-      row.truncated ||
       typeof revision !== "number" ||
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
@@ -340,9 +347,11 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
   // node:sqlite may truncate text at NUL. Check the original SQL values
   // before accepting a shortened path, job key or checksum.
   const jobs = db.prepare(`
-    SELECT q.id, q.name, q.digest,
-      instr(q.id, char(0)) OR instr(q.name, char(0)) OR instr(q.digest, char(0)) AS truncated,
-      q.prior IS NULL OR q.name = h.name COLLATE BINARY AS validPrior
+    SELECT ${checkedText("q.id")} AS id, ${checkedText("q.name")} AS name,
+      ${checkedText("q.digest", 128)} AS digest,
+      CASE WHEN q.prior IS NULL THEN 1
+           WHEN octet_length(q.name) <= ${maxCatalogText} AND octet_length(h.name) <= ${maxCatalogText}
+           THEN q.name = h.name COLLATE BINARY END AS validPrior
     FROM copy_queue AS q LEFT JOIN history AS h ON h.revision = q.prior
     ORDER BY q.id COLLATE BINARY
   `);
@@ -358,7 +367,6 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
       !relativeFilename(row.name) ||
       typeof row.digest !== "string" ||
       !/^[a-f0-9]{64}$/.test(row.digest) ||
-      row.truncated ||
       !row.validPrior
     )
       throw Error("Invalid snapshot queue entry.");
@@ -373,7 +381,7 @@ function checkBinding(db: DatabaseSync, key?: string) {
   // Some node:sqlite versions return only the prefix before an embedded NUL.
   const binding = db
     .prepare(
-      "SELECT fingerprint FROM source_binding WHERE slot=1 AND length(fingerprint)=64 AND instr(fingerprint,char(0))=0",
+      `SELECT ${checkedText("fingerprint", 128)} AS fingerprint FROM source_binding WHERE slot=1`,
     )
     .get()?.fingerprint;
   if (typeof binding !== "string" || !/^[a-f0-9]{64}$/.test(binding))
