@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { build } from "vite";
 import { restoreLegacy } from "./legacy-backup.mjs";
+import { restoreQuota } from "./restore-quota.mjs";
 
 const entry = fileURLToPath(
   new URL("restore-fixture.ts", import.meta.url),
@@ -38,6 +39,7 @@ try {
     boundaries.map((boundary) => ({ mode, boundary })),
   );
 
+  cases.unshift({ mode: "quota", boundary: "cabinet" });
   cases.push({ mode: "legacy", boundary: "archive" });
   for (const { mode, boundary } of cases) {
     const errors = [];
@@ -73,6 +75,12 @@ try {
         content: output.find((item) => item.type === "chunk").code,
       });
       return tab;
+    }
+    if (mode === "quota") {
+      await restoreQuota(open, context, origin);
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
     }
     if (mode === "legacy") {
       await restoreLegacy(open);

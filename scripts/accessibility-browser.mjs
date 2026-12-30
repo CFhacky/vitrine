@@ -226,10 +226,12 @@ try {
       assert(returned, name + " did not cycle focus with " + key);
     }
   }
-  async function modal(name) {
+  async function modal(name, title) {
+    const dialog = p.getByRole("dialog", { name: title, exact: true });
     await button(p, name).focus();
     await p.keyboard.press("Enter");
-    await p.getByRole("dialog").waitFor();
+    await dialog.waitFor();
+    assert.equal(await p.getByRole("dialog").count(), 1, name + " exposes background dialogs");
     await audit(name);
     assert(
       await p.getByRole("dialog").evaluate((node) => {
@@ -255,7 +257,7 @@ try {
     });
     assert.equal(await p.evaluate(() => localStorage.getItem("vitrine-url")), null);
     await p.keyboard.press("Escape");
-    await p.getByRole("dialog").waitFor({ state: "hidden" });
+    await dialog.waitFor({ state: "hidden" });
     await p.waitForFunction(
       (trigger) => trigger === document.activeElement,
       await button(p, name).elementHandle(),
@@ -295,10 +297,15 @@ try {
   await focused("Arrange pages in Chapter 2");
   await button(p, "Remove Chapter 2").click();
   await focused("Arrange pages in Chapter 1");
+  await modal("Front and back", "Front and back matter");
+  await modal("Check pages", "Check volume pages");
+  await modal("Export history", "Export history");
   await button(p, "Arrange pages in Chapter 1").click();
   await button(p, "Page 3, original 3").click();
   await audit("Page order");
   await checkFocusCycle("Page order");
+  await modal("Crop", "Crop page");
+  await modal("Insert or replace", "Choose a library page");
   await button(p, "Apply order").click();
   p.once("dialog", (dialog) => dialog.accept());
   await button(p, "Close Studio").click();
@@ -324,9 +331,13 @@ try {
   await p.setViewportSize({ width: 1280, height: 844 });
   await audit("Reader desktop");
   await p.setViewportSize({ width: 320, height: 700 });
+  await modal("Reading settings", "Reading settings");
   await button(p, "Reading settings").click();
-  await audit("Settings");
-  await button(p, "Done").click();
+  await button(p, "Done").focus();
+  await p.keyboard.press("b");
+  await p.keyboard.press("Enter");
+  await p.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Reading settings");
+  assert.equal(await button(p, "Bookmark").getAttribute("aria-pressed"), "false");
   for (const name of ["Notebook", "Search page text", "Inspect"]) await modal(name);
   await p.keyboard.press("Escape");
   await button(p, "Resume").waitFor();

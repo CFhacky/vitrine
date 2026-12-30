@@ -1,0 +1,32 @@
+import { strict as assert } from "node:assert";
+import test from "node:test";
+import { checkedBlob, pageDigest } from "./page-digest.ts";
+
+test("verified copies read once and preserve original bytes and MIME type", async () => {
+  const bytes = new Uint8Array([0, 255, 127, 8]);
+  const digest = await pageDigest(new Blob([bytes]));
+  let reads = 0;
+  class Source extends Blob {
+    override async arrayBuffer() {
+      reads++;
+      return bytes.buffer;
+    }
+  }
+  const source = new Source([bytes], { type: "image/png" });
+  const copy = await checkedBlob(source, digest);
+  assert.notEqual(copy, source);
+  assert.equal(copy.type, source.type);
+  bytes.fill(0);
+  assert.equal(await pageDigest(copy), digest);
+  assert.equal(reads, 1);
+  await assert.rejects(checkedBlob(source, digest), /checksum/);
+});
+
+test("verified copies propagate unreadable source errors", async () => {
+  class Missing extends Blob {
+    override async arrayBuffer(): Promise<ArrayBuffer> {
+      throw new DOMException("Unreadable source", "NotFoundError");
+    }
+  }
+  await assert.rejects(checkedBlob(new Missing(), "0".repeat(64)), { name: "NotFoundError" });
+});

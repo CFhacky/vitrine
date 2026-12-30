@@ -66,7 +66,8 @@ try {
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
-    await context.route("**/*", async (route) => {
+    // WebKit routes local blob URLs too. Never abort the reader’s own images.
+    await context.route(/^(?!blob:)/, async (route) => {
       const url = new URL(route.request().url());
       if (
         url.origin !== origin ||

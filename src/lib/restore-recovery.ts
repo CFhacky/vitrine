@@ -148,6 +148,9 @@ export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) 
         await restoreEmptyCabinet(copy.shelves, copy.pages, id);
       } catch (error) {
         await recover(db);
+        if (error instanceof DOMException && error.name === "QuotaExceededError") {
+          throw Error("Restore rolled back. Free storage space or use a fresh browser profile, then retry with the same backup.", { cause: error });
+        }
         throw error;
       }
       // A successful commit is final, even if cleanup fails. The caller

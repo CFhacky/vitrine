@@ -1,3 +1,4 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import { MAX_READER_TRIM, validReaderTrim } from "@/lib/reader-trim";
 import { pageTargets } from "@/lib/page-targets";
 import { noteSources } from "@/lib/notebook";
@@ -66,7 +67,6 @@ export function ReadView({
   const [hidden, setHidden] = useState(false);
   const [settings, setSettings] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
-  const settingsButton = useRef<HTMLButtonElement>(null);
   const layout = useRef<HTMLSelectElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const scrollCursor = useRef<string | null>(null);
@@ -124,10 +124,6 @@ export function ReadView({
     else if (delta > 0) onNextChapter();
     else onPrevChapter();
   }
-  function dismissSettings() {
-    setSettings(false);
-    settingsButton.current?.focus({ preventScroll: true });
-  }
   function canTurnByTouch(node: HTMLDivElement) {
     return !settings && !scrolling && zoom === 100 && (window.visualViewport?.scale ?? 1) <= 1 &&
       node.scrollWidth <= node.clientWidth;
@@ -136,10 +132,6 @@ export function ReadView({
   useLayoutEffect(() => {
     stage.current?.focus({ preventScroll: true });
   }, [hidden]);
-
-  useLayoutEffect(() => {
-    if (settings) layout.current?.focus({ preventScroll: true });
-  }, [settings]);
 
   function toggle() {
     setSettings(false);
@@ -178,12 +170,6 @@ export function ReadView({
     const keyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
       const target = event.target;
-      if (settings && event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        dismissSettings();
-        return;
-      }
       if (target instanceof HTMLElement && target.matches("input,select,textarea")) {
         if (event.key === "Escape") stage.current?.focus({ preventScroll: true });
         event.stopPropagation();
@@ -242,6 +228,7 @@ export function ReadView({
   const display = group.length === 2 ? (group[0]+1) + "–" + (group[1]+1) : String(index + 1);
   return (
     <section className="vr" aria-label="Reader" data-hidden={hidden}>
+      <Dialog.Root open={settings} onOpenChange={setSettings}>
       {!hidden && <header className="vr-tools">
         <button onClick={onBack} aria-label="Library" title="Library"><ArrowLeft /></button>
         <h2>{seriesName && <small>{listPosition && "Read later · " + listPosition + " · "}{seriesName}</small>}{chapterLabel}
@@ -256,12 +243,16 @@ export function ReadView({
           onJump={jumpToPage}/>
         <TextSearch current={current} onJump={jumpToPage}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
-        <button ref={settingsButton} onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>
+        <Dialog.Trigger title="Reading settings" aria-label="Reading settings"><Settings2 /></Dialog.Trigger>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
       </header>}
-      {settings && <aside className="vr-options" aria-label="Reading settings">
-        <strong>This series</strong>
-        <div className="vr-mobile-zoom"><span>Zoom</span>{zoomButtons}</div>
+      <Dialog.Overlay className="absolute inset-0 z-10" />
+      <Dialog.Content className="vr-options"
+        onOpenAutoFocus={event => { event.preventDefault(); layout.current?.focus(); }}
+        onKeyDown={event => event.stopPropagation()}>
+        <Dialog.Title asChild><strong>Reading settings</strong></Dialog.Title>
+        <Dialog.Description>Changes apply to this series.</Dialog.Description>
+        <div className="vr-options-zoom"><span>Zoom</span>{zoomButtons}</div>
         <label>Layout <select ref={layout} aria-label="Layout" value={prefs.mode} onChange={e => change({ mode: e.target.value as Options["mode"] })}>
           <option value="single">Single page</option>
           <option value="spread">Facing pages</option>
@@ -298,8 +289,9 @@ export function ReadView({
         <p>Use + and - to zoom, 0 to reset and Shift with the arrow keys to pan.</p>
         <p>Tap the centre or press H to show or hide controls. Swipe or tap an edge to turn a page when it fits the screen. Drag to pan when zoomed.</p>
         <p>Use arrows to turn pages and [ or ] for chapters.</p>
-        <button onClick={dismissSettings}>Done</button>
-      </aside>}
+        <Dialog.Close>Done</Dialog.Close>
+      </Dialog.Content>
+      </Dialog.Root>
       <div ref={stage} className="vr-stage" role="region" tabIndex={0}
         aria-label={hidden ? "Reading area. Press Enter to show controls." : "Reading area"}
         aria-keyshortcuts="Enter H" onScroll={trackScroll}
@@ -319,7 +311,6 @@ export function ReadView({
           }
         }}
         onClick={event => {
-          if (settings) { dismissSettings(); return; }
           const bounds = event.currentTarget.getBoundingClientRect();
           const x = (event.clientX - bounds.left) / bounds.width;
           if (event.detail && !scrolling && (x < .24 || x > .76)) {

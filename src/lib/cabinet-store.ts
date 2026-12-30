@@ -2,7 +2,7 @@ import { attachments, deleteAndRetain, walkPages, withoutExistingSources } from 
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
-import { pageDigest } from "./page-digest";
+import { checkedBlob, pageDigest } from "./page-digest";
 import { sniffImageMime } from "./image-probe";
 import { useSyncExternalStore } from "react";
 import { sequencePieces } from "@/lib/order";
@@ -710,10 +710,15 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
 export async function savePageText(guard: Piece, pageText: PageText) {
   if (!validPageText(pageText) || pageText.digest !== guard.sourceDigest)
     throw Error("Text does not match the page.");
+  const source = pieceBlob(guard.id);
+  if (!source) throw Error("Page changed. Verify again before editing.");
+  const blob = await checkedBlob(source, pageText.digest);
   await changeImage(guard, row => {
     if (row.pageText?.digest === pageText.digest && row.pageText.source === "pdf")
       throw Error("This page already has PDF text.");
-    return {...row, pageText};
+    if (row.blob.size !== blob.size || row.blob.type !== blob.type)
+      throw Error("Page changed. Verify again before editing.");
+    return {...row, blob, pageText};
   });
 }
 

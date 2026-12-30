@@ -11,7 +11,7 @@ body:has(.vr) { overflow:hidden; }
 .vr input[type=range] { flex:1; height:40px; margin:0 .6rem; }
 .vr output { font-size:.9rem; font-variant-numeric:tabular-nums; }
 .vr footer[data-rtl=true], .vr-pages[data-rtl=true] { flex-direction:row-reverse; }
-.vr-options { position:absolute; z-index:1; top:calc(48px + env(safe-area-inset-top)); right:1rem; background:#242628; border:1px solid #414346; box-shadow:0 12px 36px #0006; padding:1rem; width:min(20rem, 100% - 2rem); max-height:calc(100% - 65px); overflow:auto; }
+.vr-options { position:absolute; z-index:11; top:calc(48px + env(safe-area-inset-top)); right:1rem; background:#242628; border:1px solid #414346; box-shadow:0 12px 36px #0006; padding:1rem; width:min(20rem, 100% - 2rem); max-height:calc(100% - 65px); overflow:auto; }
 .vr-options strong { font:1.5rem var(--font-display); }
 .vr-options label { display:flex; gap:8px; align-items:center; justify-content:space-between; margin:.65rem 0; }
 .vr-options select { background:#17181a; padding:.6rem; border:1px solid #5a5d61; }
@@ -56,11 +56,10 @@ body:has(.vr) { overflow:hidden; }
 .vr .vr-zoom button:nth-child(2) { min-width:54px; font-size:.9rem; font-variant-numeric:tabular-nums; }
 .vr .vr-zoom button:disabled { color:#878787; }
 .vr .vr-zoom button:enabled:hover { color:#ffb87f; }
-.vr-mobile-zoom { display:none; }
+.vr-options-zoom { display:flex; margin-top:.65rem; align-items:center; justify-content:space-between; }
 .vr-stage { overflow-anchor:none; }
 @media(max-width:700px) {
   .vr header .vr-zoom { display:none; }
-  .vr-mobile-zoom { display:flex; margin-top:.65rem; align-items:center; justify-content:space-between; }
 }
 
 .vn-unlinked { overflow-wrap:anywhere; border-block:1px solid var(--color-line); }

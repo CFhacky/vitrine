@@ -59,7 +59,8 @@ try {
       page.on("pageerror", (error) => errors.push(error.message));
       page.setDefaultTimeout(10000);
       // Serve only this build. The test never needs the live network.
-      await page.route("**/*", (route) => {
+      // WebKit routes local blob URLs too. Never abort the reader’s own images.
+      await page.route(/^(?!blob:)/, (route) => {
         const url = new URL(route.request().url());
         if (
           url.origin !== origin ||
@@ -349,6 +350,18 @@ try {
             .filter((row) => row.tags.includes("PDF render"))
             .sort((a, b) => a.order - b.order)
             .map(async (row) => {
+              // Check the stored bytes independently of download event handling.
+              for (const [blob, digest] of [
+                [row.blob, row.sourceDigest],
+                ...(row.pdfSource ? [[row.pdfSource.blob, row.pdfSource.digest]] : []),
+              ]) {
+                const bytes = await blob.arrayBuffer();
+                const hash = await crypto.subtle.digest("SHA-256", bytes);
+                const hex = Array.from(new Uint8Array(hash), (b) =>
+                  b.toString(16).padStart(2, "0"),
+                ).join("");
+                if (hex !== digest) throw Error("Stored PDF or page checksum mismatch");
+              }
               const image = await createImageBitmap(row.blob);
               const ctx = new OffscreenCanvas(1, 1).getContext("2d");
               ctx.drawImage(image, 0, 0);
@@ -488,6 +501,9 @@ try {
     await page.reload();
     await button("Cabinet backup").click();
     await page.getByText("Original PDFs (1)").click();
+    assert.deepEqual(await imported(), [
+      [600, 240, 0, 0, 255, 255, createHash("sha256").update(book.buffer).digest("hex")],
+    ]);
     const [retained] = await Promise.all([
       page.waitForEvent("download"),
       button("Save original PDF").click(),

@@ -62,7 +62,8 @@ try {
     });
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("**/*", (route) => {
+    // WebKit routes local blob URLs too. Never abort the reader’s own images.
+    await page.route(/^(?!blob:)/, (route) => {
       const url = new URL(route.request().url());
       if (
         url.origin !== origin ||

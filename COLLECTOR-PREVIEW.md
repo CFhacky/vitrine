@@ -129,3 +129,7 @@ PDF progress can be cancelled during page preparation. Wait for the current oper
 Use current desktop Chrome for the preview. Firefox has partial fixture coverage only. **Avoid WebKit for collection work.** Tests encountered unreadable stored images, failed highlights and a missing original-PDF download. Do not use a private browsing window for persistent storage. This preview does not migrate your old cabinet automatically.
 
 During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.
+
+If a restore reports that it rolled back after running out of space, keep your backup files. Free space or use an empty browser profile and verify the same files again. For an incremental restore, select the full backup first. Avoid clearing a profile that contains your only copy.
+
+Reading settings keeps keyboard focus inside the panel. Use Done or Escape to return to the settings button. Reader shortcuts resume after closing the panel.
