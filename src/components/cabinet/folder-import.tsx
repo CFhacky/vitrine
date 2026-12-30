@@ -1,7 +1,7 @@
 import { runLocalImport } from "@/lib/import-coordinator";
 import * as Dialog from "@radix-ui/react-dialog";
 import { FolderOpen, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { formatBytes } from "@/lib/format";
 import {
@@ -37,6 +37,10 @@ export function FolderImport({
   const [plan, setPlan] = useState<FolderPlan | null>(null);
   const [notice, setNotice] = useState("");
   const [issue, setIssue] = useState("");
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const actions = useRef<HTMLDivElement>(null);
+  const status = useRef<HTMLParagraphElement>(null);
+  const [stopping, setStopping] = useState(false);
   const [done, setDone] = useState(0);
   const busy = stage === "planning" || stage === "checking" || stage === "saving";
   const summary = useMemo(() => {
@@ -49,6 +53,21 @@ export function FolderImport({
   }, [plan]);
 
   useEffect(() => () => controller.current?.abort(), []);
+
+  // The active button is disabled or removed on every import transition.
+  const previous = useRef(stage);
+  useLayoutEffect(() => {
+    if (stage === "saving") status.current?.focus();
+    if (
+      stage === "checking" ||
+      stage === "done" ||
+      (stage === "preview" && (previous.current === "checking" || previous.current === "saving"))
+    ) {
+      const selector = stage === "preview" ? "button:last-child" : "button:first-child";
+      actions.current?.querySelector<HTMLButtonElement>(selector)?.focus();
+    }
+    previous.current = stage;
+  }, [stage]);
 
   async function preview(source: FolderFile[] | File, mode?: FolderPlan["layout"]) {
     controller.current?.abort();
@@ -114,6 +133,8 @@ export function FolderImport({
     const abort = new AbortController();
     controller.current = abort;
     setIssue("");
+    setNotice("");
+    setStopping(false);
     setDone(0);
     setStage("checking");
     setView("");
@@ -145,7 +166,8 @@ export function FolderImport({
         type="button"
         tone="quiet"
         disabled={disabled || busy}
-        onClick={() => {
+        onClick={(event) => {
+          opener.current = event.currentTarget;
           if (input.current && "webkitdirectory" in input.current) input.current.click();
           else toast.error("Folder selection is unavailable. Use Files to open a CBZ or ZIP.");
         }}
@@ -172,7 +194,10 @@ export function FolderImport({
         type="button"
         tone="quiet"
         disabled={disabled || busy}
-        onClick={() => archiveInput.current?.click()}
+        onClick={(event) => {
+          opener.current = event.currentTarget;
+          archiveInput.current?.click();
+        }}
       >
         Large ZIP
       </Button>
@@ -197,12 +222,19 @@ export function FolderImport({
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60" />
           <Dialog.Content
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              const target = opener.current;
+              if (target?.getClientRects().length) target.focus();
+              else
+                document.querySelector<HTMLButtonElement>('[aria-controls="vt-import"]')?.focus();
+            }}
             onKeyDown={(event) => event.stopPropagation()}
             onDrop={(event) => {
               event.stopPropagation();
               event.preventDefault();
             }}
-            className="fixed inset-x-3 top-1/2 z-50 mx-auto flex max-h-[92dvh] overflow-y-auto max-w-2xl -translate-y-1/2 flex-col gap-4 rounded-lg bg-surface p-4 text-fg shadow-xl sm:p-6"
+            className="fixed inset-x-[min(0.75rem,12px)] top-1/2 z-50 mx-auto flex max-h-[92dvh] overflow-y-auto max-w-2xl -translate-y-1/2 flex-col gap-4 rounded-lg bg-surface p-[min(1rem,16px)] text-fg shadow-xl wrap-anywhere sm:p-6"
           >
             <div className="flex items-start justify-between gap-2">
               <div>
@@ -233,7 +265,7 @@ export function FolderImport({
                   <span className="break-all">
                     {plan.root} · {plan.ignored} {plan.ignored === 1 ? "file" : "files"} ignored
                   </span>
-                  <label>
+                  <label className="min-w-0">
                     Group as{" "}
                     <select
                       disabled={busy}
@@ -241,7 +273,7 @@ export function FolderImport({
                       onChange={(event) =>
                         void preview(selection.current, event.target.value as FolderPlan["layout"])
                       }
-                      className="rounded border border-line bg-raised p-2"
+                      className="max-w-full rounded border border-line bg-raised p-2"
                     >
                       <option value="series">One series or metadata</option>
                       <option value="library">Series by subfolder</option>
@@ -288,7 +320,7 @@ export function FolderImport({
                           key={ch.path}
                           className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line py-2"
                         >
-                          <label className="flex min-w-32 flex-1 items-center gap-2">
+                          <label className="flex min-w-[min(100%,8rem)] flex-1 items-center gap-2">
                             <input
                               type="checkbox"
                               className="size-5 shrink-0"
@@ -357,7 +389,7 @@ export function FolderImport({
                         max={summary.count}
                         value={done}
                       />
-                      <span role="status">
+                      <span>
                         Checking {done} of {summary.count}
                       </span>
                     </>
@@ -370,13 +402,35 @@ export function FolderImport({
                 {issue}
               </p>
             )}
-            {(notice || stage === "saving") && (
-              <p role="status">{stage === "saving" ? "Saving originals…" : notice}</p>
-            )}
-            <div className="flex flex-wrap justify-end gap-2">
+            {/* Keep one live region. Announce milestones instead of every decoded page. */}
+            <p
+              role="status"
+              ref={status}
+              tabIndex={-1}
+              className={notice || stage === "saving" ? "" : "sr-only"}
+            >
+              {stage === "checking" && summary && typeof summary !== "string"
+                ? stopping
+                  ? "Cancelling import…"
+                  : "Checking images, " +
+                    Math.floor((done * 10) / summary.count) * 10 +
+                    "% complete"
+                : stage === "saving"
+                  ? "Saving originals…"
+                  : notice}
+            </p>
+            <div ref={actions} className="flex flex-wrap justify-end gap-2">
               {stage === "checking" ? (
-                <Button tone="quiet" onClick={() => controller.current?.abort()}>
-                  Cancel import
+                <Button
+                  tone="quiet"
+                  aria-disabled={stopping}
+                  onClick={() => {
+                    if (stopping) return;
+                    setStopping(true);
+                    controller.current?.abort();
+                  }}
+                >
+                  {stopping ? "Cancelling…" : "Cancel import"}
                 </Button>
               ) : (
                 <Dialog.Close asChild>

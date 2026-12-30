@@ -6,3 +6,4 @@ export { decodeBackup } from "../src/lib/backup";
 export { validateBackupPreferences } from "../src/lib/backup-preferences";
 export { buildLibrary } from "../src/lib/library";
 export { readProgress } from "../src/lib/progress";
+export { readNotes } from "../src/lib/notebook";

@@ -458,3 +458,77 @@ test("a linked object directory cannot publish a queued copy even when every fil
     db.close();
   }
 });
+
+for (const change of ["reference", "source root"]) {
+  test("v1 migration rolls back a " + change + " change at the write lock", async (t) => {
+    const { src, out, open } = await fixture(t);
+    const db = await open();
+    try {
+      await db.ingest(["a.png"], "copy");
+      await db.ingest(["b.png"], "reference");
+    } finally {
+      db.close();
+    }
+    const catalog = join(out, "catalog.sqlite");
+    const legacy = new DatabaseSync(catalog);
+    legacy.exec("DROP TABLE source_binding; PRAGMA user_version=1;");
+    legacy.close();
+    const execute = DatabaseSync.prototype.exec;
+    const moved = src + "-moved";
+    const reference = join(src, "b.png");
+    let injected = false;
+    try {
+      DatabaseSync.prototype.exec = function (sql) {
+        const result = execute.call(this, sql);
+        if (sql === "BEGIN IMMEDIATE" && !injected) {
+          injected = true;
+          if (change === "reference") writeFileSync(reference, Buffer.concat([png, png]));
+          else {
+            renameSync(src, moved);
+            symlinkSync(moved, src, "junction");
+          }
+        }
+        return result;
+      };
+      await assert.rejects(
+        open().then((library) => library.close()),
+        /source.*changed/i,
+      );
+      assert.ok(injected);
+    } finally {
+      DatabaseSync.prototype.exec = execute;
+    }
+    const view = new DatabaseSync(catalog, { readOnly: true });
+    try {
+      assert.equal(view.prepare("PRAGMA user_version").get()?.user_version, 1);
+      assert.equal(
+        view.prepare("SELECT 1 FROM sqlite_schema WHERE name='source_binding'").get(),
+        undefined,
+      );
+    } finally {
+      view.close();
+    }
+    const offline = await openLocalLibrary(out);
+    try {
+      assert.deepEqual(await offline.read(1), png);
+      await assert.rejects(offline.read(2), /unavailable/i);
+    } finally {
+      offline.close();
+    }
+    if (change === "reference") await writeFile(reference, png);
+    else {
+      await unlink(src);
+      await rename(moved, src);
+    }
+    const retried = await open();
+    try {
+      assert.deepEqual(await retried.read(2), png);
+      assert.deepEqual(
+        retried.list().map((row) => row.revision),
+        [1, 2],
+      );
+    } finally {
+      retried.close();
+    }
+  });
+}

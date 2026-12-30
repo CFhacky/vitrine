@@ -147,10 +147,13 @@ function checkBinding(db: DatabaseSync, key?: string) {
 // V1 did not store the root. Only migrate when all current files match their
 // recorded bytes. Earlier revisions may legitimately no longer exist there.
 async function verifyLegacySource(db: DatabaseSync, input: string) {
+  const scanned = new Map<string, Stats>();
   for (const { name, digest } of db.prepare(latestRows).all()) {
     try {
-      if (typeof name !== "string" || sha((await readRegular(input, name)).bytes) !== digest)
-        throw Error("Image mismatch.");
+      if (typeof name !== "string") throw Error("Invalid catalog entry.");
+      const { bytes, info } = await readRegular(input, name);
+      if (sha(bytes) !== digest) throw Error("Image mismatch.");
+      scanned.set(name, info);
     } catch (error) {
       throw Error(
         "Could not confirm the v1 source. Reconnect the original files or open without a source to read managed copies.",
@@ -158,9 +161,16 @@ async function verifyLegacySource(db: DatabaseSync, input: string) {
       );
     }
   }
+  return scanned;
 }
 
-function bindCatalog(db: DatabaseSync, key: string, version: number, snapshot: unknown) {
+function bindCatalog(
+  db: DatabaseSync,
+  key: string,
+  version: number,
+  snapshot: unknown,
+  recheckSource: () => void,
+) {
   db.exec("BEGIN IMMEDIATE");
   try {
     if (
@@ -182,6 +192,7 @@ function bindCatalog(db: DatabaseSync, key: string, version: number, snapshot: u
       fingerprint TEXT NOT NULL
     ) STRICT`);
     db.prepare("INSERT INTO source_binding VALUES(1,?)").run(key);
+    recheckSource();
     db.exec("PRAGMA user_version=2; COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
@@ -276,7 +287,7 @@ export async function openLocalLibrary(
     if (version === 2) checkBinding(db, key);
     const catalogFile = await lstat(catalog);
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
-    if (version === 1 && input) await verifyLegacySource(db, input);
+    const legacy = version === 1 && input ? await verifyLegacySource(db, input) : undefined;
     if (input && intent === "open") await mkdir(objects, { recursive: true, mode: 0o700 });
     const objectRoot = await lstat(objects, { bigint: true });
     if (!objectRoot.isDirectory() || (await realpath(objects)) !== objects)
@@ -292,7 +303,12 @@ export async function openLocalLibrary(
       if (version === 0) snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
       if (version !== 2) {
         await connectedSource();
-        bindCatalog(db, key, version, snapshot);
+        bindCatalog(db, key, version, snapshot, () => {
+          // The source can change while checking other files or waiting
+          // for SQLite. Roll back the binding before bumping user_version.
+          if (legacy) checkSourceSnapshot(input, legacy);
+        });
+        legacy?.clear();
       }
     }
     const latest = db.prepare("SELECT * FROM history WHERE name=? ORDER BY revision DESC LIMIT 1");

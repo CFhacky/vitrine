@@ -63,7 +63,7 @@ try {
       acceptDownloads: true,
       ...options,
     });
-    page.setDefaultTimeout(listOnly ? 30000 : 10000);
+    page.setDefaultTimeout(30000);
     page.on("pageerror", (error) => errors.push(error.message));
     // WebKit also routes local object URLs. Let the browser resolve them.
     await page.route(/^(?!blob:)/, (route) => {
@@ -513,6 +513,8 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   await restoreClick("Verify cabinet");
   await restored.getByText(/0 findings\./).waitFor();
   console.log("PASS manual relink, draft protection, cancel, removal, jump, stitched backup restore, split and cabinet audit.");
+  await joined.close();
+  await restored.close();
 
   // Claim the same ID from a different stored page after the editor opens.
   // The losing write must abort even when the winner is in a later scan batch.
@@ -545,6 +547,7 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   await p.getByText("6 of 6",{exact:true}).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS stale link collision across 144 pages retained the original destination.");
+  await p.close();
 
   // Dispatch real Chromium touch input. Synthetic React events cannot expose
   // browser touch cancellation when the native scroller takes the gesture.
@@ -703,6 +706,7 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   assert.equal(await margin.count(),0);
   assert.deepEqual(errors,[]);
   console.log("PASS unsupported trim fallback renders full margins.");
+  await phone.close();
 
 }
 

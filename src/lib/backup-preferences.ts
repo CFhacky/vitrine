@@ -7,7 +7,11 @@ import { STUDIO_KEY, readVolumes } from "./studio.ts";
 import { WAITING_KEY, readWaiting } from "./waiting-imports.ts";
 
 function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object") return false;
+  // The archive reviver also creates Blobs. A Blob with no enumerable
+  // properties must never pass as a dictionary of optional settings.
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function id(value: unknown) {
@@ -104,13 +108,31 @@ export function validateBackupPreferences(
   if (!record(values)) throw new Error("Invalid backup preferences.");
   for (const [key, raw] of Object.entries(values)) {
     if (raw === null) continue;
+    // Unknown extension names and reader shelf IDs may contain private
+    // text. Only a known setting name may appear in a validation error.
+    if (typeof raw !== "string") throw Error("Invalid backup preferences.");
     try {
-      if (typeof raw === "string" && validate(key, raw)) continue;
+      if (validate(key, raw)) continue;
     } catch {
       // Do not expose note contents or other raw data in parser errors.
     }
+    const setting = key.startsWith("vitrine-reader:") ? "vitrine-reader" : key;
     throw new Error(
-      "Invalid backup preference " + key + ". Restore cancelled.",
+      "Invalid backup preference " + setting + ". Restore cancelled.",
     );
   }
+}
+
+// A v1 writer may predate the notebook, Studio or individual reader options.
+// Apply explicit resets, but never infer a deletion from an omitted key.
+export function preferenceChanges(
+  values: Record<string, string | null>,
+  allowed: readonly string[],
+  storage: Pick<Storage, "getItem">,
+) {
+  validateBackupPreferences(values);
+  return [...new Set(allowed)]
+    .filter((key) => Object.hasOwn(values, key))
+    .map((key) => ({ key, before: storage.getItem(key), after: values[key] }))
+    .filter((change) => change.before !== change.after);
 }

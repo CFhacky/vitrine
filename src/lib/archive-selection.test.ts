@@ -3,7 +3,7 @@ import test from "node:test";
 import { crc32 } from "node:zlib";
 import JSZip from "jszip";
 import { archiveFiles } from "./archive-selection.ts";
-import { planFolder, prepareFolder, previewFolderPage } from "./folder-import.ts";
+import { newPages, planFolder, prepareFolder, previewFolderPage } from "./folder-import.ts";
 import { streamZip64 } from "./stream-archive.ts";
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -254,4 +254,37 @@ test("preview reports short reads, avoids hashing and recovers on the next page"
   const [book] = await prepareFolder(plan);
   assert.equal(book.pages[0].sourceDigest?.length, 64);
   assert.equal(hash.mock.callCount(), 2);
+});
+
+test("a later ZIP chapter cannot silently combine editions with the same filename", async () => {
+  async function later(name = "Batch.zip", path = "A Chapter 2", writer = "Indigo", extra = false) {
+    const zip = new JSZip();
+    zip.file("Chapter 1/1.png", "unselected");
+    zip.file(path + "/1.png", png);
+    zip.file(
+      "ComicInfo.xml",
+      `<ComicInfo><Series>Lake</Series><Writer>${writer}</Writer></ComicInfo>`,
+    );
+    if (extra) zip.file(path + "/2.png", png);
+    const file = new File([await zip.generateAsync({ type: "blob" })], name);
+    const plan = await planFolder(await archiveFiles(file));
+    for (const chapter of plan.series[0].chapters) chapter.selected = chapter.label === "Chapter 2";
+    const [book] = await prepareFolder(plan);
+    assert.equal(book.title, "Lake");
+    return book;
+  }
+  const original = await later();
+  const saved = [
+    { ...original.pages[0], id: "kept", shelfId: "s", savedAt: 1, order: 0, bytes: png.length },
+  ];
+  assert.equal(newPages(await later(), saved).length, 0);
+  assert.equal(newPages(await later("Other.zip"), saved).length, 1);
+  const renamed = await later("Batch.zip", "B Chapter 2", "Indigo", true);
+  const recredited = await later("Batch.zip", "A Chapter 2", "Ochre", true);
+  for (const edition of [renamed, recredited]) {
+    assert.throws(() => newPages(edition, saved), /another series name/);
+    assert.equal(newPages(edition, []).length, 2);
+  }
+  assert.equal(saved[0].artist, "Indigo");
+  assert.equal(saved[0].notes, "Batch/A Chapter 2/1.png");
 });

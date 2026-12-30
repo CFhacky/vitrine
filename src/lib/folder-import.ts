@@ -261,6 +261,13 @@ export function newPages(book: Prepared, existing: Piece[]) {
       !incoming ||
       incoming.sourceDigest !== piece.sourceDigest ||
       incoming.title !== piece.title ||
+      // Selective ZIP identities use the outer filename and page basename.
+      // Shared covers can match byte-for-byte across different editions.
+      // Compare the path and credit as stored by addPiecesBatch before
+      // appending any new pages to an existing chapter.
+      (incoming.tags.includes("archive") &&
+        (incoming.notes.trim().slice(0, 2000) !== piece.notes ||
+          incoming.artist.trim().slice(0, 120) !== piece.artist)) ||
       piece.originals?.length
     )
       throw Error("This chapter has changed. Enter another series name to preserve both editions.");

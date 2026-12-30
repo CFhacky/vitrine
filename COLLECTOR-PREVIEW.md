@@ -163,3 +163,9 @@ If a write is interrupted, inspect the destination before retrying. Only a compl
 The normal developer server binds to IPv4 loopback. The existing Windows launcher uses localhost on port 8080 and checks the response before opening a browser. This check can catch an unrelated server or redirect. It does not authenticate the server. The preview stays on its separate address and port. Changing from localhost to 127.0.0.1 changes the browser storage origin even on the same port.
 
 To test isolated samples, run `node --test scripts/start-check.test.mjs` and `VITRINE_BROWSER=chromium node scripts/privacy-browser.mjs` from a disposable checkout. The privacy check starts a temporary loopback server. For ZIP64 offset testing, use `VITRINE_BROWSER=chromium node scripts/book-browser.mjs --sparse` with Python 3 and a sparse filesystem. This checks selection past 4 GiB using zero padding. Use the separate `--large` case for physical writes on a test drive with 6 GiB free.
+
+### Earlier backups and repeated imports
+
+Restore an older backup into an empty cabinet in a disposable profile. Older archives may omit settings introduced later. Vitrine leaves those settings and notebooks in place. A setting explicitly cleared in the archive is also cleared on restore. Both the full backup and any incremental update must pass verification.
+
+When adding chapters from a ZIP, reuse the original filename and title for the same edition. A matching image with different chapter paths or credits may belong to another edition. If the preview reports a conflict, inspect the saved page notes and credits before choosing a separate series name. Manual edits can also cause this warning.

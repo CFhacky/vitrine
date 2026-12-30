@@ -307,15 +307,26 @@ try {
     assert.deepEqual(await bookRows(), []);
     await selectFolder();
     await pauseRead("1.png");
-    await button("Import selected").click();
+    await page.setViewportSize({ width: 320, height: 480 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    assert(await preview.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await button("Import selected").press("Enter");
     await page.waitForFunction(() => window.pendingRead);
-    await button("Cancel import").click();
+    const status = preview.getByRole("status");
+    assert.match(await status.innerText(), /Checking images/);
+    assert(await button("Cancel import").evaluate((el) => el === document.activeElement));
+    await page.keyboard.press("Space");
+    assert.equal(await status.innerText(), "Cancelling import…");
     assert.ok(await page.evaluate(() => window.pendingRead.signal.aborted));
     await page.evaluate(() => window.pendingRead.release());
     await preview.getByText("Cancelled before saving. Your cabinet is unchanged.").waitFor();
     assert.deepEqual(await bookRows(), []);
-    await button("Import selected").click();
+    assert(await button("Import selected").evaluate((el) => el === document.activeElement));
+    await page.keyboard.press("Enter");
     await page.getByText(/6 pages added/).waitFor();
+    assert(await button("Done").evaluate((el) => el === document.activeElement));
+    await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+    await page.setViewportSize({ width: 1280, height: 800 });
     console.log("PASS preview switching, short-read alert, cancellation without writes and retry.");
     await button("Done").click();
     await page.reload();
@@ -826,7 +837,7 @@ try {
     const selectZip = async () => {
       const [picker] = await Promise.all([
         page.waitForEvent("filechooser"),
-        button("Large ZIP").click(),
+        button("Large ZIP").press("Enter"),
       ]);
       await picker.setFiles(zipPath);
     };
@@ -836,19 +847,29 @@ try {
     await selectZip();
     await page.waitForFunction(() => window.pendingRead);
     await panel.getByText("Reading archive directory…").waitFor();
-    await button("Cancel").click();
+    await page.keyboard.press("Escape");
     await panel.waitFor({ state: "hidden" });
+    await page.waitForFunction((el) => document.activeElement === el, await button("Large ZIP").elementHandle());
     assert.deepEqual(await bookRows("archive"), []);
     const start = performance.now();
     await selectZip();
-    await panel.getByRole("checkbox").first().uncheck();
+    await page.setViewportSize({ width: 320, height: 480 });
+    await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    const firstChapter = panel.getByRole("checkbox").first();
+    await firstChapter.press("Space");
+    assert.equal(await firstChapter.isChecked(), false);
+    assert(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth));
     await page.evaluate(() => window.pendingRead.release());
     assert.equal(await panel.getByRole("alert").count(), 0);
     console.log("PASS ZIP directory cancellation and late error after reopening.");
-    await button("Preview Longbook/Chapter 2").click();
+    await button("Preview Longbook/Chapter 2").press("Enter");
     await panel.getByAltText("Preview of 2.png").waitFor();
-    await button("Import selected").click();
-    await button("Done").click();
+    assert(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await button("Import selected").press("Enter");
+    await button("Done").waitFor();
+    assert(await button("Done").evaluate((el) => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    await page.waitForFunction((el) => document.activeElement === el, await button("Large ZIP").elementHandle());
     await page.reload();
     const selected = await bookRows("archive");
     assert.equal(selected.length, 1);

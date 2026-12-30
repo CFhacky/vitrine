@@ -70,18 +70,47 @@ function archive() {
 
 export async function restoreLegacy(open) {
   const owner = await open();
-  await owner.evaluate(async (bytes) => {
-    const api = window.vitrine;
-    const copy = await api.decodeBackup(new Blob([new Uint8Array(bytes)]));
-    api.validateBackupPreferences(copy.preferences);
-    await api.restoreCabinetCopy(copy, [
-      ...Object.keys(copy.preferences),
+  // This archive predates notebooks. An empty cabinet can still have
+  // notes referring to removed pages, plus settings from a previous import.
+  const note = {
+    id: "removed-page",
+    series: "Earlier edition",
+    chapter: "12.10",
+    page: 3,
+    text: "Keep this observation.",
+    tags: ["archive"],
+    changed: "2026-12-30T00:00:00Z",
+  };
+  await owner.evaluate(
+    async ({ bytes, note }) => {
+      localStorage.setItem("vitrine-notebook-v1", JSON.stringify([note]));
+      localStorage.setItem("vitrine-reader:unsorted", '{"mode":"scroll"}');
+      localStorage.setItem("vitrine-theme", "mono");
+      localStorage.setItem("vitrine-progress", '{"seen":["removed-page"]}');
+      const api = window.vitrine;
+      window.copy = await api.decodeBackup(new Blob([new Uint8Array(bytes)]));
+      api.validateBackupPreferences(window.copy.preferences);
+    },
+    { bytes: Array.from(archive()), note },
+  );
+  const peer = await open();
+  const edited = {
+    ...note,
+    text: "Edited after preflight.\nStill here.",
+    changed: "2026-12-30T01:00:00Z",
+  };
+  const notebook = JSON.stringify([edited], null, 2);
+  await peer.evaluate((raw) => localStorage.setItem("vitrine-notebook-v1", raw), notebook);
+  await peer.close();
+  await owner.evaluate(async () => {
+    await window.vitrine.restoreCabinetCopy(window.copy, [
+      ...Object.keys(window.copy.preferences),
       "vitrine-waiting-v1",
       "vitrine-studio-v1",
       "vitrine-notebook-v1",
       "vitrine-series-meta-v1",
     ]);
-  }, Array.from(archive()));
+  });
   await owner.close();
   const tab = await open();
   const actual = await tab.evaluate(async () => {
@@ -99,6 +128,7 @@ export async function restoreLegacy(open) {
       resume: progress.page[chapter.key],
       bytes: Array.from(new Uint8Array(await pages[0].blob.arrayBuffer())),
       hasSourceDigest: pages[0].sourceDigest !== undefined,
+      notes: api.readNotes(localStorage),
       preferences: Object.fromEntries(Object.entries(localStorage)),
     };
   });
@@ -109,10 +139,15 @@ export async function restoreLegacy(open) {
     resume: "p",
     bytes: Array.from(png),
     hasSourceDigest: false,
-    preferences: Object.fromEntries(
-      Object.entries(preferences).filter(([, value]) => value !== null),
-    ),
+    notes: [edited],
+    preferences: {
+      ...Object.fromEntries(Object.entries(preferences).filter(([, value]) => value !== null)),
+      "vitrine-notebook-v1": notebook,
+    },
   });
+  console.log(
+    "PASS omitted notebook retained a concurrent edit, explicit null reset reader settings and present preferences replaced stale values.",
+  );
   console.log(
     "PASS 88e9b3d archive, original PNG, decimal chapter resume, bookmarks, covers and legacy preferences.",
   );

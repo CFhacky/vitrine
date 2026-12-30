@@ -1,3 +1,4 @@
+import { preferenceChanges } from "./backup-preferences";
 import { WAITING_KEY, readWaiting } from "./waiting-imports";
 import type { CabinetCopy } from "./backup";
 import { hasCabinetCommit, restoreEmptyCabinet, retireCabinetCommit } from "./cabinet-store";
@@ -142,13 +143,7 @@ export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) 
       if (prefKeys.includes(WAITING_KEY) && readWaiting(localStorage.getItem(WAITING_KEY)).length)
         throw Error("Restore requires an empty import queue. Use a fresh browser profile.");
       const id = crypto.randomUUID();
-      const changes = [...new Set(prefKeys)]
-        .map((key) => ({
-          key,
-          before: localStorage.getItem(key),
-          after: copy.preferences[key] ?? null,
-        }))
-        .filter((item) => item.before !== item.after);
+      const changes = preferenceChanges(copy.preferences, prefKeys, localStorage);
 
       // Persist the rollback ID before the journal can commit. Arm the
       // preference rollback only after the journal passed its own preflight.

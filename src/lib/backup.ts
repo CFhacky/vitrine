@@ -1,3 +1,4 @@
+import { validateBackupPreferences } from "./backup-preferences.ts";
 import { inspectRawRecords } from "./audit-storage.ts";
 import type { Piece, Shelf } from "./cabinet-store.ts";
 import type { ImportArchive } from "./import-journal.ts";
@@ -72,6 +73,7 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
     Array.isArray(data.preferences)
   )
     invalid();
+  validateBackupPreferences(data.preferences);
   const { jobs, quarantine } = data.journal;
   const urls = new Set<string>();
   for (const job of jobs) {

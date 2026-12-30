@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateBackupPreferences as check } from "./backup-preferences.ts";
+import { preferenceChanges, validateBackupPreferences as check } from "./backup-preferences.ts";
 import { emptyMetadata } from "./series-metadata.ts";
 
 test("preflight accepts current preferences without mutating them", () => {
@@ -96,7 +96,7 @@ test("bad app records identify the failing key without exposing raw content", ()
       () => check({ [key]: value }),
       (error: unknown) =>
         error instanceof Error &&
-        error.message.includes(key) &&
+        error.message.includes(key.split(":")[0]) &&
         !error.message.includes("private note"),
     );
 });
@@ -119,6 +119,44 @@ test("malformed legacy fingerprints and nested reader settings fail preflight", 
   ])
     assert.throws(
       () => check({ "vitrine-reader:s": JSON.stringify(value) }),
-      /vitrine-reader:s/,
+      /vitrine-reader/,
+    );
+});
+
+test("older backups leave absent notebooks and settings intact but apply explicit resets", () => {
+  const notebook = "vitrine-notebook-v1";
+  const reader = "vitrine-reader:s";
+  const theme = "vitrine-theme";
+  const allowed = [notebook, reader, theme, reader, "vitrine-studio-v1"];
+  const seen: string[] = [];
+  const storage = {
+    getItem(key: string) {
+      seen.push(key);
+      return key === theme ? "mono" : '{"mode":"spread"}';
+    },
+  };
+  const old = { [reader]: null, [theme]: "midnight", "vitrine-future": "untouched" };
+  assert.deepEqual(preferenceChanges(old, allowed, storage), [
+    { key: reader, before: '{"mode":"spread"}', after: null },
+    { key: theme, before: "mono", after: "midnight" },
+  ]);
+  assert.deepEqual(seen, [reader, theme]);
+  assert.deepEqual(preferenceChanges({}, allowed, storage), []);
+  assert.throws(() => preferenceChanges({ [notebook]: "bad" }, allowed, storage), /notebook/);
+  assert.deepEqual(seen, [reader, theme]);
+});
+
+test("private shelf IDs and unknown extension names stay out of errors", () => {
+  const secret = "private shelf\nname";
+  for (const values of [
+    { ["vitrine-reader:" + secret]: "{broken" },
+    { [secret]: { private: "data" } },
+  ])
+    assert.throws(
+      () => check(values as unknown as Record<string, string>),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message.includes("Invalid backup") &&
+        !error.message.includes("private"),
     );
 });

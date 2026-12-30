@@ -453,3 +453,58 @@ test("a PDF attached directly to a held page can be located without a visible re
   assert.equal(originals.get(digest)?.heldOnly, true);
   assert.equal(await originals.get(digest)?.source.blob.text(), "pdf");
 });
+
+test("full, incremental and base preflight reject damaged notes even with valid checksums", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  const damage = (copy: CabinetCopy) => {
+    copy.preferences["vitrine-notebook-v1"] = JSON.stringify([{ id: "j", text: "private text" }]);
+  };
+  const broken = structuredClone(source);
+  damage(broken);
+  const malformed = await rewrite(full, damage);
+  const error = { message: "Invalid backup preference vitrine-notebook-v1. Restore cancelled." };
+  await assert.rejects(encodeBackup(broken), error);
+  await assert.rejects(decodeBackup(malformed), error);
+  await assert.rejects(encodeBackup(source, malformed), error);
+  await assert.rejects(decodeBackup(await rewrite(delta, damage), full), error);
+  await assert.rejects(decodeBackup(delta, malformed), error);
+});
+
+test("an image reference cannot masquerade as empty preferences", async () => {
+  const full = await encodeBackup(source);
+  const malformed = await rewrite(full, (copy) => {
+    Object.assign(copy, { preferences: { imagePart: 0 } });
+  });
+  await assert.rejects(decodeBackup(malformed), /Invalid backup preferences/);
+});
+
+test("legacy partial settings and notes retain exact strings across a metadata-only delta", async () => {
+  const legacy = {
+    ...source,
+    preferences: {
+      "vitrine-progress": '{"seen":["old"]}',
+      "vitrine-reader:unsorted": '{"rtl":false}',
+      "vitrine-future": "opaque extension",
+      "vitrine-future-empty": null,
+    },
+  };
+  const full = await encodeBackup(legacy);
+  assert.deepEqual((await decodeBackup(full)).preferences, legacy.preferences);
+  const notes = ["old", "j"].map((id) => ({
+    id,
+    series: "Story",
+    chapter: "12.10",
+    page: 1,
+    tags: ["é"],
+    text: "Note\n" + id,
+    changed: "today",
+  }));
+  const preferences = {
+    ...legacy.preferences,
+    "vitrine-notebook-v1": JSON.stringify(notes, null, 2),
+    "vitrine-reader:unsorted": null,
+  };
+  const delta = await encodeBackup({ ...legacy, preferences }, full);
+  assert.deepEqual((await decodeBackup(delta, full)).preferences, preferences);
+});
