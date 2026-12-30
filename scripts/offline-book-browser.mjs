@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { build } from "vite";
 import { fileURLToPath } from "node:url";
 import { withOfflineFixture } from "./offline-fixture.mjs";
+import { checkOfflineOrientation } from "./offline-orientation.mjs";
 
 await withOfflineFixture(async (page, fixture) => {
   const bundle = await build({
@@ -119,6 +120,7 @@ await withOfflineFixture(async (page, fixture) => {
     { peak: 1, live: 0, decoded: 7 },
   ]);
   assert.deepEqual(await view(3), { error: "Offline renderer closed." });
+  await checkOfflineOrientation(page);
 });
 console.log(
   "PASS disconnected page pixels, reference gap, frame and ordinal validation, damage isolation, rapid turns, bitmap release, late read and decode cancellation, zero requests.",

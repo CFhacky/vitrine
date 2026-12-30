@@ -5,26 +5,7 @@ import assert from "node:assert/strict";
 export async function exerciseSeries(page, load, count) {
   assert(Number.isInteger(count) && count > 0 && count <= 500, "Choose 1–500 pages");
   const baseline = await load(true);
-  await page.evaluate(() => {
-    const live = new Set();
-    window.workerCounts = { started: 0, peak: 0, live: 0 };
-    // Count real browser workers without substituting fake OCR results.
-    window.Worker = class extends Worker {
-      constructor(...args) {
-        super(...args);
-        live.add(this);
-        const stats = window.workerCounts;
-        stats.started++;
-        stats.live = live.size;
-        stats.peak = Math.max(stats.peak, live.size);
-      }
-      terminate() {
-        super.terminate();
-        live.delete(this);
-        window.workerCounts.live = live.size;
-      }
-    };
-  });
+  await countWorkers(page);
   const expected = new Map();
   const times = [];
   for (let i = 0; i < count; i++) {
@@ -78,4 +59,27 @@ export async function exerciseSeries(page, load, count) {
   times.sort((a, b) => a - b);
   console.log(JSON.stringify({ count, workers, medianMs: times[Math.floor(count / 2)],
     p95Ms: times[Math.ceil(count * 0.95) - 1], maxMs: times.at(-1) }));
+}
+
+export async function countWorkers(page) {
+  await page.evaluate(() => {
+    const live = new Set();
+    window.workerCounts = { started: 0, peak: 0, live: 0 };
+    // Count real browser workers without substituting fake OCR results.
+    window.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        live.add(this);
+        const stats = window.workerCounts;
+        stats.started++;
+        stats.live = live.size;
+        stats.peak = Math.max(stats.peak, live.size);
+      }
+      terminate() {
+        super.terminate();
+        live.delete(this);
+        window.workerCounts.live = live.size;
+      }
+    };
+  });
 }

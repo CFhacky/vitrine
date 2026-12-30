@@ -16,6 +16,15 @@ import "./text-search.css";
 type Props = { current: Piece; onJump: (id: string) => void };
 const batch = 12;
 
+// An async message can grow below the fold long after the initiating
+// control received focus. Reveal the pair only while focus is still there.
+// At high zoom the control itself takes priority if both cannot fit.
+function revealFeedback(control: HTMLElement | null, message: HTMLElement | null) {
+  if (!control || control !== document.activeElement || !message?.textContent) return;
+  message.scrollIntoView({ block: "nearest" });
+  control.scrollIntoView({ block: "nearest" });
+}
+
 // Browser decoders and file readers can include private paths in exceptions.
 // Keep known recovery guidance and never put raw diagnostics in a live region.
 function recognitionMessage(error: unknown) {
@@ -113,7 +122,11 @@ function SearchPanel({ current, onJump }: Props) {
   const modelInput = useRef<HTMLInputElement>(null);
   const modelHint = useId();
   const modelStatus = useId();
+  const modelFeedback = useRef<HTMLParagraphElement>(null);
   const [model, setModel] = useState<{ file: File; label?: string; invalid?: boolean }>();
+  useLayoutEffect(() => {
+    revealFeedback(modelInput.current, modelFeedback.current);
+  }, [model]);
   async function selectModel(file?: File) {
     setFailure("");
     setStatus("");
@@ -132,6 +145,11 @@ function SearchPanel({ current, onJump }: Props) {
   const busy = phase !== "idle";
   const field = useRef<HTMLInputElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
+  const recognizeButton = useRef<HTMLButtonElement>(null);
+  const recognitionFeedback = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    revealFeedback(cancelButton.current ?? recognizeButton.current, recognitionFeedback.current);
+  }, [phase]);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
@@ -260,9 +278,9 @@ function SearchPanel({ current, onJump }: Props) {
               onChange={(event) => void selectModel(event.currentTarget.files?.[0])}
             />
           </label>
-          <p id={modelStatus} role="status">
+          <p id={modelStatus} ref={modelFeedback} role="status">
             {model && (model.invalid
-              ? "Unrecognized OCR model. Choose another file or use English."
+              ? "Unrecognized OCR model. Try another file."
               : model.label ? model.label + " model verified." : "Checking language file…")}
           </p>
           {model && (
@@ -301,15 +319,15 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         ) : (
           !source && (
-            <button type="button" className="vn-primary" disabled={!!model && !model.label} onClick={recognize}>
+            <button ref={recognizeButton} type="button" className="vn-primary" disabled={!!model && !model.label} onClick={recognize}>
               Recognize this page
             </button>
           )
         )}
       </div>
-      <div role="status" aria-atomic="true">
-        {status && <p>{status}</p>}
-        <p>
+      <div>
+        <div ref={recognitionFeedback} role="status" aria-atomic="true">{status}</div>
+        <p role="status" aria-atomic="true">
           {results
             ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
               " · "

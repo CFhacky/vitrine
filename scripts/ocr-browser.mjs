@@ -18,11 +18,11 @@ try {
   await writeFile(
     join(dir, "entry.ts"),
     `
-    import { bootCabinet, savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
+    import { bootCabinet, replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
     import { recognizePage } from "../src/lib/local-ocr";
     bootCabinet().then(() => {
-      window.test = {savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
+      window.test = {replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
     });
   `,
   );
@@ -264,6 +264,10 @@ try {
   if (process.env.VITRINE_OCR_PAGES) {
     const { exerciseSeries } = await import("./ocr-series.mjs");
     await exerciseSeries(page, load, Number(process.env.VITRINE_OCR_PAGES));
+  }
+  if (process.argv.includes("--interrupt-series")) {
+    const { exerciseInterruptions } = await import("./ocr-interruptions.mjs");
+    await exerciseInterruptions(page, load, Number(process.env.VITRINE_INTERRUPT_PAGES ?? 12));
   }
   assert.deepEqual(errors, []);
   console.log(
