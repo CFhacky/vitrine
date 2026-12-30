@@ -58,6 +58,8 @@ Drop a CBZ or ZIP onto the library, or choose Files. Use one series per archive.
 
 ## Choose releases and folders
 
+Ctrl+K or Command+K opens **Add titles** and focuses the address. Review the saved address before pressing Ctrl+Enter or Command+Enter. Closing **Add titles** prevents that shortcut from submitting a hidden draft.
+
 Enter a chapter address and use Preview releases. From and To accept printed identifiers such as 12.1, 12.10, 12B, Prologue 1 or Extra 2. An empty From begins at the pasted release. Select just the chapters you want. The preview reads a source list, with up to 500 releases per batch. It does not fetch page images. The completed flag comes from import history and can be stale. Use Verify cabinet to check for missing pages.
 
 If a tab closes before discovery finishes, open Waiting imports and resume. An offline discovery pauses the queue. Requests persist only when the browser allows local storage. Keep other tabs closed during a restore.
@@ -120,7 +122,7 @@ For 100 synthetic titles and five restarts use `node scripts/startup-browser.mjs
 
 ## Arrange and print a volume
 
-In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a position. Undo recent moves or return to library order. Apply the order and save the volume. Original files keep their library order. If the inventory changes, reopen the contact sheet to review it before exporting. PDF output defaults to the image dimensions. Choose A4, A5, A6, ISO B5, ISO B6, US Letter, Digest (5.5 × 8.5 inches) or Trade (6 × 9 inches), then set orientation and margins. Choose the binding edge and extra gutter for facing sheets. Check a printed sample at actual size. Check the estimated resolution before sending an export to a printer.
+In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a position. Undo recent moves or return to library order. Apply the order and save the volume. Original files keep their library order. If the inventory changes, reopen the contact sheet to review it before exporting. PDF output defaults to the image dimensions. Choose A4, A5, A6, US Letter, Digest (5.5 × 8.5 inches), Trade (6 × 9 inches), Comic (6⅝ × 10¼ inches) or one of four B sizes. Check the dimensions before selecting a B size. ISO B5 and B6 are 176 × 250 and 125 × 176 mm. JIS B5 and B6 are 182 × 257 and 128 × 182 mm. Existing ISO volumes keep their dimensions. Older previews may reject backups with newer presets. Set orientation and margins. Choose the binding edge and extra gutter for facing sheets. Check a printed sample at actual size. Check the estimated resolution before sending an export to a printer.
 
 ## Limits
 

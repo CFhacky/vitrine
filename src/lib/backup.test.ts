@@ -1136,3 +1136,122 @@ test("reused parts must match both digest and size in the verified full index be
   assert.equal(reads, 3);
   assert.equal(await restored.journal.quarantine[0].input.blob.text(), "review");
 });
+
+test("Stop interrupts a pending File-backed page during both encoding paths", async () => {
+  const full = await encodeBackup(source);
+  const previousReader = Object.getOwnPropertyDescriptor(globalThis, "FileReader");
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  try {
+    for (const detached of [false, true]) {
+      if (detached) Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+      assert.equal(detachStoredBlobs(), detached);
+      for (const base of [undefined, full]) {
+        const controller = new AbortController();
+        const reason = new Error("Cancel a stalled page");
+        const copy = structuredClone(source);
+        const file = new File(["joined"], "test.png", { type: "image/png" });
+        copy.pages[0].blob = file;
+        // The non-cancellable path must not be reached.
+        file.arrayBuffer = async () => { throw Error("Used arrayBuffer"); };
+        let stopped = 0;
+        class PendingReader {
+          onloadend?: () => void;
+          readAsArrayBuffer(part: Blob) {
+            assert.equal(part, file);
+            queueMicrotask(() => controller.abort(reason));
+          }
+          abort() {
+            stopped++;
+            this.onloadend?.();
+          }
+        }
+        Object.defineProperty(globalThis, "FileReader", { value: PendingReader, configurable: true });
+        await assert.rejects(encodeBackup(copy, base, { signal: controller.signal }), reason);
+        assert.equal(stopped, 1);
+      }
+    }
+  } finally {
+    for (const [name, descriptor] of [["FileReader", previousReader], ["window", previousWindow]] as const) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});
+
+test("a correctly checksummed part cannot silently lose its MIME type on Blob construction", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [[full, undefined], [delta, full]] as const) {
+    const length = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    const parsed = JSON.parse(await file.slice(68, 68 + length).text());
+    for (const type of ["image/png\n", "image/é", "image/\u0000png"]) {
+      parsed.images[0].type = type;
+      const broken = archive(Buffer.from(JSON.stringify(parsed)), file.slice(68 + length));
+      const events: BackupProgress[] = [];
+      await assert.rejects(
+        decodeBackup(broken, base, { onProgress: (event) => events.push(event) }),
+        /damaged/,
+      );
+      assert.deepEqual(events, []);
+    }
+  }
+});
+
+test("detached exports share verified identical bytes across separate stored wrappers", async () => {
+  const copy = structuredClone(source);
+  const image = new Uint8Array(65536).fill(23);
+  const digest = createHash("sha256").update(image).digest("hex");
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const NativeBlob = globalThis.Blob;
+  let reads = 0, owned = 0;
+  class Stored extends NativeBlob {
+    override async arrayBuffer() {
+      reads++;
+      return super.arrayBuffer();
+    }
+  }
+  copy.pages = Array.from({ length: 64 }, (_, order) => {
+    const mime = order % 2 ? "image/jpeg" : "image/png";
+    return {
+      ...metadata, mime, order, savedAt: 1, id: String(order), sourceDigest: digest,
+      bytes: image.length, blob: new Stored([image], { type: mime }),
+    };
+  });
+  copy.journal = { jobs: [], quarantine: [] };
+  const empty = await encodeBackup({ ...copy, pages: [] });
+  try {
+    Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+    assert.ok(detachStoredBlobs());
+    globalThis.Blob = new Proxy(NativeBlob, {
+      construct(ctor, args, target) {
+        for (const part of args[0] ?? []) if (part instanceof ArrayBuffer) owned += part.byteLength;
+        return Reflect.construct(ctor, args, target);
+      },
+    });
+    for (const base of [undefined, empty]) {
+      owned = reads = 0;
+      const file = await encodeBackup(copy, base);
+      assert.equal(reads, copy.pages.length);
+      assert.equal(owned, image.length);
+      const indexLength = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+      assert.equal(file.size - indexLength - 68, copy.pages.length * image.length);
+      owned = 0;
+      const result = await inspectBackup(file, base);
+      assert.equal(owned, image.length);
+      assert.deepEqual(result.integrity, { mismatched: 0, unverified: 0 });
+      assert.deepEqual(result.data.pages.map(p => p.blob.type), copy.pages.map(p => p.mime));
+      // A fully reused update must not retain another detached image.
+      if (!base) {
+        owned = reads = 0;
+        const delta = await encodeBackup(copy, file);
+        assert.equal(reads, copy.pages.length);
+        assert.equal(owned, 0);
+        assert.ok(delta.size < image.length);
+      }
+    }
+  } finally {
+    globalThis.Blob = NativeBlob;
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});

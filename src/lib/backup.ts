@@ -47,7 +47,7 @@ function track(options: BackupOptions, phase: BackupProgress["phase"], total: nu
 
 async function sum(blob: Blob | ArrayBuffer, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const input = blob instanceof Blob ? await readPart(blob) : blob;
+  const input = blob instanceof Blob ? await readPart(blob, blob, signal) : blob;
   signal?.throwIfAborted();
   const bytes = await crypto.subtle.digest("SHA-256", input);
   signal?.throwIfAborted();
@@ -207,22 +207,24 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
   // A WebKit download may still be reading after the user edits a page.
-  // Retain only emitted parts, using the same bytes already read for hashing.
-  const owned = detachStoredBlobs() ? new Map<Blob, Blob>() : undefined;
+  // IndexedDB can return distinct wrappers for identical pages. Read and
+  // hash each wrapper, retaining only one detached copy per emitted digest.
+  const owned = detachStoredBlobs() ? new Map<string, Blob>() : undefined;
   const report = track(options, "encode", parts.length);
   await report(0);
   for (const part of parts) {
     // Detachment reads the source before sum() can check a deferred stop.
     options.signal?.throwIfAborted();
     if (!part.size) throw Error("Cannot back up an empty image.");
-    const bytes = owned && !hashes.has(part) ? await readPart(part) : undefined;
+    const bytes = owned && !hashes.has(part) ? await readPart(part, part, options.signal) : undefined;
     const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
     hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };
     if (base?.byHash.get(hash)?.size === part.size) item.fromBase = true;
     else {
-      if (bytes) owned?.set(part, new Blob([bytes], { type: part.type }));
-      payload.push(owned?.get(part) ?? part);
+      // The manifest stores each occurrence's type and position separately.
+      if (owned && bytes && !owned.has(hash)) owned.set(hash, new Blob([bytes]));
+      payload.push(owned?.get(hash) ?? part);
     }
     images.push(item);
     await report(images.length);
@@ -340,7 +342,10 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
       !part ||
       !Number.isSafeInteger(part.size) ||
       part.size < 1 ||
+      // Blob silently replaces types outside printable ASCII with "".
+      // A legitimately empty type from an older writer must still round-trip.
       typeof part.type !== "string" ||
+      !/^[ -~]*$/.test(part.type) ||
       typeof part.hash !== "string" ||
       !/^[a-f0-9]{64}$/.test(part.hash)
     )

@@ -8,8 +8,22 @@ export const PAPERS = {
   B6: "ISO B6 · 125 × 176 mm",
   Digest: "Digest · 5½ × 8½ in",
   Trade: "Trade · 6 × 9 in",
+  JISB5: "JIS B5 · 182 × 257 mm",
+  JISB6: "JIS B6 · 128 × 182 mm",
+  Comic: "Comic · 6⅝ × 10¼ in",
   Letter: "US Letter · 8½ × 11 in",
 };
+
+// Keep the ISO keys and their rounded PDF dimensions unchanged in saved
+// volumes. JIS trim sizes are different even when the B number matches.
+const sheets = {
+  ...PageSizes,
+  Digest: [5.5 * 72, 8.5 * 72],
+  Trade: [6 * 72, 9 * 72],
+  JISB5: [(182 * 72) / 25.4, (257 * 72) / 25.4],
+  JISB6: [(128 * 72) / 25.4, (182 * 72) / 25.4],
+  Comic: [6.625 * 72, 10.25 * 72],
+} as const;
 
 export const GUTTERS = [5, 10, 15] as const;
 export const MARGINS_MM = [0, 5, 10, 15, 20, 25] as const;
@@ -46,9 +60,7 @@ export function printPlacement(width: number, height: number, print?: PrintPrese
   if (!isPrintPreset(print)) throw Error("Invalid PDF print settings.");
   const landscape =
     print.orientation === "landscape" || (print.orientation === "auto" && width > height);
-  const [short, long] = print.paper === "Digest"
-    ? [5.5 * 72, 8.5 * 72]
-    : print.paper === "Trade" ? [6 * 72, 9 * 72] : PageSizes[print.paper];
+  const [short, long] = sheets[print.paper];
   const [sheetWidth, sheetHeight] = landscape ? [long, short] : [short, long];
   const margin = (print.marginMm * 72) / 25.4;
   // Duplex spreads reserve the binding edge on alternating sides. Index

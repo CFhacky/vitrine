@@ -286,7 +286,7 @@ try {
   await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   const paperPreset = p.getByLabel("PDF paper");
   await paperPreset.selectOption("B6");
-  for (const key of ["B6", "Digest", "Trade"]) {
+  for (const key of ["B6", "Digest", "Trade", "JISB5", "JISB6", "Comic"]) {
     if (key !== "B6") await paperPreset.press("ArrowDown");
     assert.equal(await paperPreset.inputValue(), key);
     const label = await paperPreset.evaluate((el) => el.selectedOptions[0].text);

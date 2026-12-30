@@ -110,6 +110,46 @@ export function detectBalloons({ data, width, height }) {
     const occupied = vertical ? rows : columns;
     const length = Math.max(iw, ih);
     const thickness = Math.min(iw, ih);
+    // Grilles and paired panel lights can have narrow gaps. A rectangular
+    // grid fills the Cartesian product of its two projections. Require
+    // repeated broad bars and near-solid coverage so outlined glyphs and
+    // tightly tracked punctuation survive even at identical spacing.
+    function bands(axis, start, end) {
+      let pixels = 0;
+      let runs = 0;
+      let narrowest = Infinity;
+      let run = 0;
+      let previous = start;
+      let pitch = 0;
+      let regular = true;
+      for (let i = start; i <= end; i++) {
+        if (axis[i]) {
+          pixels++;
+          if (!run) {
+            if (runs === 1) pitch = i - previous;
+            if (runs > 1 && Math.abs(i - previous - pitch) > 1) regular = false;
+            previous = i;
+            runs++;
+          }
+          run++;
+        } else if (run) {
+          narrowest = Math.min(narrowest, run);
+          run = 0;
+        }
+      }
+      return { pixels, runs, regular, narrowest: Math.min(narrowest, run) };
+    }
+    const across = bands(columns, l, r);
+    const down = bands(rows, t, b);
+    if (
+      across.regular &&
+      down.regular &&
+      across.runs * down.runs >= 6 &&
+      Math.min(across.narrowest, down.narrowest) >= 8 &&
+      ink >= 0.98 * across.pixels * down.pixels
+    )
+      continue;
+
     let gap = 0,
       breaks = 0,
       blank = 0;

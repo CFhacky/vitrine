@@ -2179,10 +2179,21 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     if (command.id === "search" || command.id === "find" || command.id === "address") {
       const field = document.getElementById(command.id === "address" ? "page-url" : "search");
       if (!field) return false;
-      field.focus();
+      if (command.id === "address" && field.closest("[hidden]")) {
+        // Focus only after Add titles becomes visible. Leave an intervening
+        // pointer or keyboard focus move alone.
+        const opener = document.activeElement;
+        setShowImports(true);
+        requestAnimationFrame(() => {
+          if (document.activeElement === opener) field.focus();
+        });
+      } else field.focus();
       return true;
     }
     if (command.id === "gather") {
+      // The last address persists across launches. A shortcut in another
+      // field must not submit it while Add titles is collapsed.
+      if (!showImportPanel || folderBusy) return false;
       void runImport();
       return true;
     }

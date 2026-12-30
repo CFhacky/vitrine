@@ -23,7 +23,8 @@ const runSlider = process.argv.includes("--page-slider");
 const runHistory = process.argv.includes("--history-focus");
 const runCover = process.argv.includes("--cover-focus");
 const runAppearance = process.argv.includes("--appearance");
-const full = !runAppearance && !runCover && !runHistory && !runList && !runNotes && !largeHistory && !forced && !runContinuous && !runSlider;
+const runImportKeys = process.argv.includes("--import-keys");
+const full = !runImportKeys && !runAppearance && !runCover && !runHistory && !runList && !runNotes && !largeHistory && !forced && !runContinuous && !runSlider;
 let browser;
 try {
   await writeFile(
@@ -47,7 +48,10 @@ try {
   await writeFile(
     join(dir, "source.ts"),
     `
-    export const gatherPage = async () => { throw new Error("Offline library test"); };
+    export const gatherPage = async ({ data }) => {
+      window.discoveries?.push(data.url);
+      throw new Error("Offline library test");
+    };
   `,
   );
   await build({
@@ -185,6 +189,7 @@ try {
     }
   }, sample);
   const fixture = { freshCabinet, button, seed, errors };
+  if (full || runImportKeys) await checkImportKeys(fixture);
   if (full || runAppearance) await checkAppearance(fixture);
   if (full || runCover) await checkCoverFocus(fixture);
   if (full || runHistory) await checkHistoryFocus(fixture);
@@ -201,6 +206,43 @@ try {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// The last address survives a reload even when Add titles is collapsed.
+// Record the real discovery boundary without making a network request.
+async function checkImportKeys({ freshCabinet, seed, button, errors }) {
+  for (const modifier of ["Control", "Meta"]) {
+    const p = await freshCabinet();
+    await seed(p);
+    await p.getByLabel("Chapter or gallery address").fill("https://example.invalid/old");
+    await p.waitForFunction(() => localStorage.getItem("vitrine-url") === "https://example.invalid/old");
+    await p.reload();
+    await button(p, "Add titles").waitFor();
+    const address = p.locator("#page-url");
+    assert(await address.isHidden());
+    assert.equal(await address.inputValue(), "https://example.invalid/old");
+    await p.evaluate(() => {
+      window.discoveries = [];
+      window.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") window.claimed = event.defaultPrevented;
+      });
+    });
+    const filter = p.getByLabel("Filter chapters");
+    await filter.fill("Orchard");
+    await filter.press(modifier + "+Enter");
+    await p.waitForFunction(() => window.claimed === false || window.discoveries.length);
+    assert.deepEqual(await p.evaluate(() => window.discoveries), [], modifier + "+Enter sent a hidden address");
+    assert(await address.isHidden());
+    await filter.press(modifier + "+k");
+    await p.locator("#page-url:focus").waitFor();
+    await address.fill("https://example.invalid/chosen");
+    await address.press(modifier + "+Enter");
+    await p.waitForFunction(() => window.discoveries.length);
+    assert.deepEqual(await p.evaluate(() => window.discoveries), ["https://example.invalid/chosen"]);
+    await p.close();
+    console.log("PASS " + modifier + "+Enter ignores a hidden draft and submits the chosen visible address.");
+  }
+  assert.deepEqual(errors, []);
 }
 
 // A transparent native select only shows an icon. Keyboard users must
@@ -232,6 +274,19 @@ async function checkAppearance({ freshCabinet, seed, button, errors }) {
   await p.reload();
   await picker.waitFor();
   assert.equal(await picker.inputValue(), "mono");
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const address = p.getByLabel("Chapter or gallery address");
+  assert(await address.isHidden());
+  await picker.press("Control+k");
+  assert(await address.isVisible(), "Address shortcut left Add titles closed");
+  await p.locator("#page-url:focus").waitFor({ timeout: 5000 });
+  await address.fill("https://example.invalid/title");
+  await button(p, "Close").press("Enter");
+  assert(await address.isHidden());
+  await p.getByLabel("Smart collection").press("Meta+k");
+  await p.locator("#page-url:focus").waitFor({ timeout: 5000 });
+  assert.equal(await address.inputValue(), "https://example.invalid/title");
+  assert.deepEqual(await p.evaluate(() => JSON.parse(localStorage.getItem("vitrine-waiting-v1") ?? "[]")), []);
   await p.close();
   assert.deepEqual(errors, []);
   console.log("PASS visible appearance choices, keyboard order and reload at 320×240 with 200% text.");

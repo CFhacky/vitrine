@@ -99,6 +99,19 @@ export async function checkCabinetWraps(page) {
     }), name + " should show the complete selection at 200% text");
   };
   await print("PDF paper").focus();
+  // Synthetic 240 × 360 pages with a 10 mm margin. Check actual dimensions
+  // and the independently calculated limiting resolution for each trim.
+  for (const [paper, label, ppi] of [
+    ["JISB5", "JIS B5 · 182 × 257 mm", 38],
+    ["JISB6", "JIS B6 · 128 × 182 mm", 56],
+    ["Comic", "Comic · 6⅝ × 10¼ in", 41],
+  ]) {
+    await checkChoice("PDF paper", paper);
+    const estimate = await page.getByRole("region", { name: "PDF settings" }).locator("p").innerText();
+    assert.equal(estimate, label + ". Each page fits without cropping. Lowest estimated resolution " + ppi + " ppi.");
+    assert(await page.locator(".vs-window").evaluate(el => el.scrollWidth <= el.clientWidth));
+    console.log("PASS 320×240 at 200% text:", estimate);
+  }
   await checkChoice("PDF paper", "B5");
   await page.keyboard.press("Tab"); // Minimum margin
   await page.keyboard.press("Tab");
