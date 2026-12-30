@@ -6,13 +6,19 @@ export type PdfPage = { chapter?: string; bytes: Uint8Array; mime: string };
 export type PdfOptions = { title?: string; print?: PrintPreset; maxWidth?: number; jpegQuality?: number };
 export type JpegConverter = (bytes: Uint8Array, mime: string, options?: PdfOptions) => Promise<Uint8Array>;
 
+// Blob snapshots its input. Keep the exact range of a pdf-lib or image
+// view without allocating an extra full copy ahead of the constructor.
+function blobBytes(bytes: Uint8Array) {
+  return bytes.buffer instanceof ArrayBuffer
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
+}
+
 async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptions): Promise<Uint8Array> {
   if (typeof createImageBitmap !== "function" || typeof document === "undefined") {
     throw new Error(`Unsupported PDF image format: ${mime}`);
   }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const bitmap = await createImageBitmap(new Blob([copy], { type: mime || "image/webp" }));
+  const bitmap = await createImageBitmap(new Blob([blobBytes(bytes)], { type: mime || "image/webp" }));
   const canvas = document.createElement("canvas");
   try {
     const maxWidth = options?.maxWidth && options.maxWidth > 0 ? options.maxWidth : 0;
@@ -108,6 +114,6 @@ export async function chapterPdf(
     doc.catalog.set(PDFName.of("Outlines"),root);
   }
   const saved = await doc.save();
-  return new Blob([saved.slice()], { type: "application/pdf" });
+  return new Blob([blobBytes(saved)], { type: "application/pdf" });
 }
 

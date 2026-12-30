@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { crc32 } from "node:zlib";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cbzDownloadName, cbzStored, pictureFileName, writeDirectory, zipStored } from "./export-set.ts";
@@ -81,4 +83,52 @@ test("an in-progress folder file aborts on disk failure without reporting comple
   const files=Array.from({length:12},(_,i)=>({name:String(i),blob:new Blob(["file"])}));
   await assert.rejects(writeDirectory(directory,files,()=>assert.fail()),/Disk full/);
   assert.equal(aborted,4);
+});
+
+test("multi-part CRC reads stay bounded and produce the same classic ZIP bytes", async () => {
+  const unit = 1024 * 1024;
+  const bytes = new Uint8Array(2 * unit + 17);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = ((i * 13) ^ (i >>> 12)) & 255;
+  const reads: number[] = [];
+  const stop = new AbortController();
+  let cancelling = false;
+  class Probe extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      return new Probe([super.slice(start, end, type)], { type });
+    }
+    override async arrayBuffer() {
+      reads.push(this.size);
+      const data = await super.arrayBuffer();
+      if (cancelling) stop.abort();
+      return data;
+    }
+  }
+  const files = [
+    { name: "A/一.pdf", blob: new Probe([bytes], { type: "application/pdf" }) },
+    { name: "empty", blob: new Blob([]) },
+  ];
+  const archive = await zipStored(files);
+  assert.deepEqual(reads, [unit, unit, 17]);
+  const zip = Buffer.from(await archive.arrayBuffer());
+  assert.equal(zip.readUInt32LE(14), crc32(bytes));
+  // Captured from the original whole-file implementation, including its
+  // UTF-8 filename, empty entry, central directory and zero timestamps.
+  assert.equal(createHash("sha256").update(zip).digest("hex"),
+    "bbfe89055bd0134df5d807694b3ec0fb1d9c9ef4738b091faea303be2e610d39");
+  reads.length = 0;
+  cancelling = true;
+  await assert.rejects(zipStored(files, stop.signal, () => assert.fail()), { name: "AbortError" });
+  assert.deepEqual(reads, [unit]);
+});
+
+test("classic ZIP refuses a short read before reporting the entry complete", async () => {
+  class ShortRead extends Blob {
+    override async arrayBuffer() {
+      return new ArrayBuffer(0);
+    }
+  }
+  await assert.rejects(
+    zipStored([{ name: "part.pdf", blob: new ShortRead(["missing"]) }], undefined, () => assert.fail()),
+    /Incomplete file read/,
+  );
 });

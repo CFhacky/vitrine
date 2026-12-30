@@ -92,3 +92,13 @@ test("an encoding failure closes the PDF source iterator before reading further 
   assert.equal(closed,true);
   assert.equal(loaded,1);
 });
+
+test("PDF output uses the exact encoded range without an intermediate slice", async (t) => {
+  const backing = new Uint8Array([255, 37, 80, 68, 70, 255]);
+  const encoded = backing.subarray(1, 5);
+  t.mock.method(encoded, "slice", () => assert.fail("unexpected full PDF copy"));
+  t.mock.method(PDFDocument.prototype, "save", async () => encoded);
+  const output = await chapterPdf([]);
+  backing.fill(0);
+  assert.equal(await output.text(), "%PDF");
+});

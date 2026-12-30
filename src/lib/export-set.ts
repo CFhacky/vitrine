@@ -27,15 +27,6 @@ export function pictureFileName(title: string, index: number, mime: string, used
   return name;
 }
 
-function crc32(bytes: Uint8Array): number {
-  let crc = ~0;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
-  return ~crc >>> 0;
-}
-
 function u16(value: number): Uint8Array {
   const bytes = new Uint8Array(2);
   new DataView(bytes.buffer).setUint16(0, value, true);
@@ -78,6 +69,10 @@ export async function zipStored(
   // Eager callers can reject oversized output before reading any image.
   // Rendered images have no encoded size until their turn in the plan.
   if (Array.isArray(files)) files.forEach(account);
+  // Reuse the importer’s JSZip CRC implementation. Feed it the previous
+  // checksum so a large PDF never needs a second whole-file read buffer.
+  const { default: crc32 } = await import("jszip/lib/crc32.js");
+  const chunkSize = 1024 * 1024;
   const entries = Array.isArray(files) ? files : checkedArchive(files,signal);
   const locals: BlobPart[] = [];
   const centrals: Uint8Array[] = [];
@@ -85,10 +80,17 @@ export async function zipStored(
   for await (const file of entries) {
     signal.throwIfAborted();
     if (!Array.isArray(files)) account(file);
-    const data = new Uint8Array(await file.blob.arrayBuffer());
-    signal.throwIfAborted();
+    const { size, type } = file.blob;
+    let crc = 0;
+    for (let start = 0; start < size; start += chunkSize) {
+      const end = Math.min(start + chunkSize, size);
+      const part = size <= chunkSize ? file.blob : file.blob.slice(start, end, type);
+      const bytes = new Uint8Array(await part.arrayBuffer());
+      signal.throwIfAborted();
+      if (bytes.length !== end - start) throw Error("Incomplete file read while preparing ZIP.");
+      crc = crc32(bytes, crc);
+    }
     const name = encoder.encode(file.name);
-    const crc = crc32(data);
     const local = join([
       u32(0x04034b50),
       u16(20),
@@ -97,8 +99,8 @@ export async function zipStored(
       u16(0),
       u16(0),
       u32(crc),
-      u32(data.length),
-      u32(data.length),
+      u32(size),
+      u32(size),
       u16(name.length),
       u16(0),
       name,
@@ -112,8 +114,8 @@ export async function zipStored(
       u16(0),
       u16(0),
       u32(crc),
-      u32(data.length),
-      u32(data.length),
+      u32(size),
+      u32(size),
       u16(name.length),
       u16(0),
       u16(0),
@@ -123,7 +125,7 @@ export async function zipStored(
       u32(offset),
       name,
     ]);
-    offset += local.length + data.length;
+    offset += local.length + size;
     locals.push(new Uint8Array(local), file.blob);
     centrals.push(central);
     progress?.(centrals.length, files.length);

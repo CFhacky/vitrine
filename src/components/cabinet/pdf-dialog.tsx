@@ -1,7 +1,7 @@
 import { useModalFocus } from "./use-modal-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Loader2, X } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/cabinet/button";
 
 export type PdfMode = "combined" | "per-chapter" | "chunk-10";
@@ -33,6 +33,18 @@ export function PdfExportDialog({
   onExport: (mode: PdfMode, quality: PdfQuality) => void;
 }) {
   const handoffFocus = useModalFocus();
+  const origin = useRef<"studio" | "selection" | null>(null);
+  useLayoutEffect(() => {
+    if (progress) {
+      origin.current = open ? "selection" : "studio";
+      return;
+    }
+    if (origin.current === "studio")
+      document.querySelector<HTMLButtonElement>('button[aria-label="Studio"]')?.focus();
+    else if (origin.current === "selection" && open)
+      document.querySelector<HTMLButtonElement>("[data-pdf-submit]")?.focus();
+    origin.current = null;
+  }, [progress, open]);
   const [mode, setMode] = useState<PdfMode>("combined");
   const [quality, setQuality] = useState<PdfQuality>("original");
 
@@ -50,9 +62,9 @@ export function PdfExportDialog({
           </Dialog.Description>
           <progress aria-label="PDF pages prepared" value={progress.done} max={progress.total} className="w-full" />
           {progress.ready && (
-            <Button autoFocus onClick={progress.ready.choose}>Choose where to save</Button>
+            <Button className="h-auto shrink-0 py-2" autoFocus onClick={progress.ready.choose}>Choose where to save</Button>
           )}
-          <Button tone={progress.ready ? "quiet" : "primary"} disabled={!progress.cancel} onClick={progress.cancel}>Cancel PDF export</Button>
+          <Button className="h-auto shrink-0 py-2" tone={progress.ready ? "quiet" : "primary"} disabled={!progress.cancel} onClick={progress.cancel}>Cancel PDF export</Button>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -136,7 +148,7 @@ export function PdfExportDialog({
             <Button tone="quiet" disabled={busy} onClick={onClose}>
               Cancel
             </Button>
-            <Button disabled={busy || chapterCount === 0} onClick={() => onExport(mode, quality)}>
+            <Button data-pdf-submit="" disabled={busy || chapterCount === 0} onClick={() => onExport(mode, quality)}>
               {busy ? <Loader2 className="size-4 motion-safe:animate-spin" /> : null}
               {busy ? "Generating…" : "Export PDF"}
             </Button>
