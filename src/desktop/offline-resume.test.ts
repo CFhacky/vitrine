@@ -371,3 +371,18 @@ test("cancelling during decode cannot move the offline bookmark after a complete
   book.remember(2);
   assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
 });
+
+test("the last saved ordinal cannot validate a superseded bookmark", async (t) => {
+  const { writer, open, marker } = await fixture(t);
+  const reader = await open();
+  await reader.read(2);
+  reader.remember(2);
+  assert.deepEqual(reader.resume(), { status: "ready", ordinal: 2 });
+  const prior = await readFile(marker);
+  // Same bytes and same name, but the live revision is no longer managed.
+  await writer.ingest(["10.png"], "reference");
+  assert.deepEqual(reader.resume(), { status: "unavailable" });
+  await reader.read(1);
+  assert.throws(() => reader.remember(1), /Could not save/);
+  assert.deepEqual(await readFile(marker), prior);
+});

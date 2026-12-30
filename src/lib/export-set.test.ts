@@ -144,3 +144,111 @@ test("classic ZIP refuses a short read before reporting the entry complete", asy
     /Incomplete file read/,
   );
 });
+
+test("Stop aborts a stalled folder writer without closing, reporting or starting another file", async () => {
+  const controller = new AbortController();
+  const log: string[] = [];
+  const plan = {
+    length: 2,
+    async *produce() {
+      for (const name of ["first", "second"]) {
+        log.push(name);
+        yield { name, blob: new Blob([name]) };
+      }
+    },
+  };
+  const directory = {
+    async getFileHandle() {
+      return {
+        async createWritable() {
+          return {
+            async write() {
+              queueMicrotask(() => controller.abort());
+              await new Promise<void>(() => {});
+            },
+            async abort() { log.push("abort"); },
+            async close() { log.push("close"); },
+          };
+        },
+      };
+    },
+  };
+  await assert.rejects(
+    writeDirectory(directory, plan, () => assert.fail(), controller.signal),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(log, ["first", "abort"]);
+});
+
+test("Stop during a folder lookup never opens a writable", async () => {
+  const controller = new AbortController();
+  const directory = {
+    async getFileHandle() {
+      controller.abort();
+      return { async createWritable() { return assert.fail("opened after Stop"); } };
+    },
+  };
+  await assert.rejects(
+    writeDirectory(directory, [{ name: "page", blob: new Blob(["one"]) }], undefined, controller.signal),
+    { name: "AbortError" },
+  );
+});
+
+test("a failed folder write stops stalled siblings and reports the original error", async () => {
+  const failure = new Error("Drive unavailable");
+  const opened: string[] = [];
+  const aborted: string[] = [];
+  const directory = {
+    async getFileHandle(name: string) {
+      opened.push(name);
+      return {
+        async createWritable() {
+          return {
+            async write() {
+              if (name === "2") throw failure;
+              await new Promise<void>(() => {});
+            },
+            async abort(reason: unknown) {
+              assert.equal(reason, failure);
+              aborted.push(name);
+            },
+            async close() { assert.fail(); },
+          };
+        },
+      };
+    },
+  };
+  const files = Array.from({length: 8}, (_, i) => ({name: String(i), blob: new Blob(["page"])}));
+  await assert.rejects(writeDirectory(directory, files, () => assert.fail()), failure);
+  assert.deepEqual(opened, ["0", "1", "2", "3"]);
+  assert.deepEqual(aborted.sort(), opened);
+});
+
+test("folder cancellation returns even when a native stream defers abort until the write finishes", async () => {
+  const controller = new AbortController();
+  const log: string[] = [];
+  let release!: () => void;
+  const stalled = new Promise<void>((resolve) => { release = resolve; });
+  const stream = new WritableStream<Blob>({
+    write() {
+      log.push("write");
+      controller.abort();
+      return stalled;
+    },
+    abort() { log.push("abort"); },
+    close() { log.push("close"); },
+  });
+  const writer = stream.getWriter();
+  const directory = { async getFileHandle() { return { async createWritable() { return writer; } }; } };
+  try {
+    await assert.rejects(
+      writeDirectory(directory, [{ name: "page", blob: new Blob(["one"]) }], () => assert.fail(), controller.signal),
+      { name: "AbortError" },
+    );
+    assert.deepEqual(log, ["write"]);
+  } finally {
+    release();
+  }
+  await assert.rejects(writer.closed, { name: "AbortError" });
+  assert.deepEqual(log, ["write", "abort"]);
+});

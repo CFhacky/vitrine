@@ -12,6 +12,7 @@ export function detectBalloons({ data, width, height }) {
     data.length !== size * 4
   )
     throw Error("Invalid benchmark image");
+  if (Math.min(width, height) < 24) return [];
   const tone = new Uint8Array(size);
   for (let i = 0; i < size; i++) {
     const luma = (data[4 * i] * 77 + data[4 * i + 1] * 150 + data[4 * i + 2] * 29) >> 8;
@@ -23,6 +24,8 @@ export function detectBalloons({ data, width, height }) {
     right = new Int32Array(height);
   const top = new Int32Array(width),
     bottom = new Int32Array(width);
+  const columns = new Uint8Array(width),
+    rows = new Uint8Array(height);
   const results = [];
   for (let start = 0; start < size; start++) {
     if (!tone[start] || seen[start]) continue;
@@ -70,6 +73,8 @@ export function detectBalloons({ data, width, height }) {
       top[x] = Math.min(top[x], y);
       bottom[x] = Math.max(bottom[x], y);
     }
+    columns.fill(0, x0, x1 + 1);
+    rows.fill(0, y0, y1 + 1);
     let ink = 0,
       l = x1,
       r = x0,
@@ -82,6 +87,7 @@ export function detectBalloons({ data, width, height }) {
         r = Math.max(r, x);
         t = Math.min(t, y);
         b = Math.max(b, y);
+        columns[x] = rows[y] = 1;
         ink++;
       }
     }
@@ -98,7 +104,59 @@ export function detectBalloons({ data, width, height }) {
       ih > h * 0.95
     )
       continue;
-    const pad = Math.max(6, Math.ceil(Math.min(iw, ih) * 0.4));
+    // A row of windows can look like a line of lettering. Check for
+    // repeated gaps wider than the line is thick that dominate its length.
+    const vertical = ih > iw;
+    const occupied = vertical ? rows : columns;
+    const length = Math.max(iw, ih);
+    const thickness = Math.min(iw, ih);
+    let gap = 0,
+      breaks = 0,
+      blank = 0;
+    for (let i = vertical ? t : l, end = i + length; i < end; i++) {
+      if (!occupied[i]) gap++;
+      else {
+        if (gap > thickness) {
+          breaks++;
+          blank += gap;
+        }
+        gap = 0;
+      }
+    }
+    if (breaks >= 2 && blank * 2 > length) {
+      // Spacing alone would discard emphasis such as S O S. Require
+      // three separate blocks with a solid square of contrasting ink.
+      // Flood fill is done. Reuse its queue for consecutive ink lengths.
+      const streaks = queue;
+      const side = Math.max(6, Math.ceil(thickness / 4));
+      let blocks = 0;
+      let found = false;
+      streaks.fill(0, 0, thickness);
+      for (let i = vertical ? t : l, end = i + length; i < end; i++) {
+        if (!occupied[i]) {
+          found = false;
+          if (occupied[i - 1]) streaks.fill(0, 0, thickness);
+          continue;
+        }
+        if (found) continue;
+        let span = 0;
+        for (let j = 0; j < thickness; j++) {
+          const x = vertical ? l + j : i,
+            y = vertical ? i : t + j;
+          const inside =
+            x >= left[y] + 4 && x <= right[y] - 4 && y >= top[x] + 4 && y <= bottom[x] - 4;
+          streaks[j] = inside && tone[y * width + x] !== color ? streaks[j] + 1 : 0;
+          span = streaks[j] >= side ? span + 1 : 0;
+          if (span >= side) {
+            found = true;
+            blocks++;
+            break;
+          }
+        }
+      }
+      if (blocks >= 3) continue;
+    }
+    const pad = Math.max(6, Math.ceil(thickness * 0.4));
     const box = [x0, y0, x1 + 1, y1 + 1];
     const crop = [
       Math.max(x0, l - pad),
@@ -106,7 +164,7 @@ export function detectBalloons({ data, width, height }) {
       Math.min(x1 + 1, r + 1 + pad),
       Math.min(y1 + 1, b + 1 + pad),
     ];
-    results.push({ box, crop, vertical: ih > iw, negative: color === 2 });
+    results.push({ box, crop, vertical, negative: color === 2 });
   }
   // Read top to bottom. Use right-to-left order for vertical columns in
   // the same row, and left-to-right for horizontal lettering.

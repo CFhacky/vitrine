@@ -377,9 +377,27 @@ try {
     await p.getByText(/Access denied.*browser permissions/).waitFor();
     assert.doesNotMatch(await p.getByRole("dialog").innerText(), /private-fixture/);
     await p.evaluate(() => {
-      const read = Blob.prototype.arrayBuffer;
-      Blob.prototype.arrayBuffer = async function () {
-        Blob.prototype.arrayBuffer = read;
+      const read = FileReader.prototype.readAsArrayBuffer;
+      FileReader.prototype.readAsArrayBuffer = function (blob) {
+        FileReader.prototype.readAsArrayBuffer = read;
+        window.finishZipRead = () => new Promise(resolve => {
+          this.addEventListener("loadend", () => resolve(), { once: true });
+          read.call(this, blob);
+        });
+      };
+    });
+    await button(p, "Pack CBZ").click();
+    await p.waitForFunction(() => !!window.finishZipRead);
+    await button(p, "Cancel packing").click();
+    await p.getByText("Packing cancelled.", { exact: true }).waitFor();
+    await p.evaluate(() => window.finishZipRead());
+    assert.equal(await p.getByRole("link", { name: "Save CBZ" }).count(), 0);
+    assert.deepEqual((await snapshot(p)).exports, []);
+    console.log("PASS cancelled a stalled CBZ read before release with no download or history.");
+    await p.evaluate(() => {
+      const read = FileReader.prototype.readAsArrayBuffer;
+      FileReader.prototype.readAsArrayBuffer = function () {
+        FileReader.prototype.readAsArrayBuffer = read;
         throw new Error("private-fixture/page.png");
       };
     });

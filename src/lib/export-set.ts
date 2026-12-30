@@ -1,4 +1,5 @@
 import { ExportIssue } from "./export-issue.ts";
+import { readBlob } from "./read-part.ts";
 import { checkedArchive, type ArchiveFiles } from "./stream-archive.ts";
 export type NamedFile = { name: string; blob: Blob };
 
@@ -86,7 +87,7 @@ export async function zipStored(
     for (let start = 0; start < size; start += chunkSize) {
       const end = Math.min(start + chunkSize, size);
       const part = size <= chunkSize ? file.blob : file.blob.slice(start, end, type);
-      const bytes = new Uint8Array(await part.arrayBuffer());
+      const bytes = new Uint8Array(await readBlob(part, signal));
       signal.throwIfAborted();
       if (bytes.length !== end - start) throw new ExportIssue("Incomplete file read while preparing ZIP.");
       crc = crc32(bytes, crc);
@@ -194,7 +195,7 @@ export async function pickDirectory(): Promise<Directory> {
   return pick({ mode: "readwrite" });
 }
 
-async function placeFile(directory: Directory, name: string): Promise<{ createWritable(): Promise<Writable> }> {
+async function placeFile(directory: Directory, name: string, signal: AbortSignal): Promise<{ createWritable(): Promise<Writable> }> {
   const parts = name.split("/").filter(Boolean);
   const file = parts.pop() || "picture.jpg";
   let folder = directory;
@@ -203,6 +204,7 @@ async function placeFile(directory: Directory, name: string): Promise<{ createWr
       const openFolder = folder.getDirectoryHandle;
       if (!openFolder) break;
       folder = await openFolder.call(folder, part, { create: true });
+      signal.throwIfAborted();
     }
     return folder.getFileHandle(file, { create: true });
   }
@@ -213,20 +215,37 @@ export async function writeDirectory(
   directory: Directory,
   files: ArchiveFiles,
   onProgress?: (done: number, total: number) => void,
-  signal: AbortSignal = new AbortController().signal,
+  parent: AbortSignal = new AbortController().signal,
 ): Promise<void> {
+  const failure = new AbortController();
+  const signal = AbortSignal.any([parent, failure.signal]);
   let done = 0;
   const write = async (file: NamedFile) => {
     signal.throwIfAborted();
-    const handle = await placeFile(directory,file.name);
+    const handle = await placeFile(directory,file.name,signal);
+    signal.throwIfAborted();
     const writable = await handle.createWritable();
     try {
       signal.throwIfAborted();
-      await writable.write(file.blob);
+      // Wake a pending write so the error path can abort its temporary file.
+      // Never race close: once commit starts it may already have succeeded.
+      let stop!: () => void;
+      const cancelled = new Promise<never>((_, reject) => {
+        stop = () => reject(signal.reason);
+        signal.addEventListener("abort", stop, { once: true });
+      });
+      try {
+        await Promise.race([cancelled, writable.write(file.blob)]);
+      } finally {
+        signal.removeEventListener("abort", stop);
+      }
       signal.throwIfAborted();
       await writable.close();
-    } catch(error) {
-      await writable.abort?.(error).catch(()=>{});
+    } catch (error) {
+      failure.abort(error);
+      // WritableStream may defer abort settlement behind the same blocked
+      // write. Request it now, never close this writer or wait on that queue.
+      void writable.abort?.(error).catch(() => {});
       throw error;
     }
     onProgress?.(++done,files.length);
@@ -236,17 +255,17 @@ export async function writeDirectory(
     return;
   }
   let cursor = 0;
-  let failed = false;
   const worker = async () => {
     try {
-      while (!failed && cursor < files.length) await write(files[cursor++]);
+      while (!signal.aborted && cursor < files.length) await write(files[cursor++]);
     } catch (error) {
-      failed = true;
-      throw error;
+      // A removed drive can reject one write while the other three stall.
+      // Wake every writer and retain the first reason through cleanup.
+      failure.abort(error);
     }
   };
-  const results = await Promise.allSettled(Array.from({ length: Math.min(4,files.length) }, () => worker()));
-  for (const result of results) if (result.status === "rejected") throw result.reason;
+  await Promise.all(Array.from({ length: Math.min(4, files.length) }, () => worker()));
+  signal.throwIfAborted();
 }
 
 export async function deliverSet(

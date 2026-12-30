@@ -56,6 +56,7 @@ export function OfflineReaderView({
   const active = useRef<Reader | null>(null);
   // Keep requested position independent of the editable page-number field.
   const cursor = useRef(1);
+  const fieldRevision = useRef(0);
   const confirmation = useRef(0);
   const [saveFailed, setSaveFailed] = useState(false);
   const [closed, setClosed] = useState(false);
@@ -73,6 +74,7 @@ export function OfflineReaderView({
     async (action: number | "next" | "previous" | "retry") => {
       const reader = active.current;
       if (!reader) return;
+      const atRequest = fieldRevision.current;
       if (typeof action === "number") cursor.current = action;
       const result = await (typeof action === "number"
         ? reader.goTo(action)
@@ -87,7 +89,8 @@ export function OfflineReaderView({
         return;
       }
       setLoading(false);
-      setOrdinal(String(result.ordinal));
+      // A slow read can finish while the next destination is being typed.
+      if (fieldRevision.current === atRequest) setOrdinal(String(result.ordinal));
       setPosition("Chapter " + result.chapter + " · Page " + result.page);
       if (
         result.status !== "unavailable" &&
@@ -368,7 +371,10 @@ export function OfflineReaderView({
                 max={pages.length}
                 required
                 value={ordinal}
-                onChange={(event) => setOrdinal(event.target.value)}
+                onChange={(event) => {
+                  fieldRevision.current++;
+                  setOrdinal(event.target.value);
+                }}
                 style={{
                   ...control,
                   width: "6em",
@@ -395,7 +401,10 @@ export function OfflineReaderView({
               ref={retry}
               style={control}
               aria-describedby={statusId}
-              onClick={() => navigate("retry")}
+              aria-disabled={loading}
+              onClick={() => {
+                if (!loading) void navigate("retry");
+              }}
             >
               Retry page
             </button>

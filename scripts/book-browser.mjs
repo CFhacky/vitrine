@@ -196,7 +196,7 @@ try {
         .locator(".vr-stage img")
         .first()
         .evaluate((img) => img.decode());
-      const reading = await target.evaluate(async () => {
+      const readPages = async () => {
         const c = window.cabinet;
         const pages = c
           .getCabinetSnapshot()
@@ -212,7 +212,8 @@ try {
             Array.from(new Uint8Array(await c.pieceBlob(p.id).arrayBuffer())),
           ]),
         );
-      });
+      };
+      const reading = await target.evaluate(readPages);
       assert.deepEqual(
         reading,
         names.map((name, index) => [
@@ -225,6 +226,14 @@ try {
         ]),
       );
       await action("Library").click();
+      // A visible edit distinguishes the incremental restore from its base.
+      await target.evaluate(() => {
+        const c = window.cabinet;
+        return c.tagPieces(
+          c.getCabinetSnapshot().pieces.map((p) => p.id),
+          "Proofed",
+        );
+      });
       await action("Cabinet backup").click();
       await picker.setInputFiles(detached);
       const [download] = await Promise.all([
@@ -232,8 +241,10 @@ try {
         action("Download incremental backup").click(),
       ]);
       const { decodeBackup } = await import("../src/lib/backup.ts");
-      const delta = await readFile(await download.path());
+      const update = join(dir, "edited.vitrine-delta");
+      await download.saveAs(update);
       await download.delete();
+      const delta = await readFile(update);
       // Four-byte index length and 64-byte checksum, with no image payload.
       assert.equal(delta.length, 68 + delta.readUInt32BE(0));
       const updated = await decodeBackup(new Blob([delta]), new Blob([await readFile(detached)]));
@@ -253,8 +264,37 @@ try {
         ),
         reading,
       );
-      await target.close();
+      // Only the two exported files travel to the next browser profile.
+      await target.context().close();
+      await rm(source + ".away", { recursive: true });
+      await rm(nativeRoot, { recursive: true });
+      const fresh = await freshPage();
+      const click = (name) => fresh.getByRole("button", { name, exact: true }).click();
+      await click("Cabinet backup");
+      assert.equal(await fresh.evaluate(() => localStorage.getItem("vitrine-notebook-v1")), null);
+      await fresh.locator("input[accept='.vitrine']").setInputFiles(detached);
+      await fresh.getByText(/Verified 6 pages and 0 hidden images/).waitFor();
+      await fresh.locator("input[accept='.vitrine-delta']").setInputFiles(update);
+      await fresh.getByRole("status").filter({ hasText: "Verified incremental backup." }).waitFor();
+      await rm(detached);
+      await rm(update);
+      await click("Restore into empty cabinet");
+      await fresh.locator(".vt-volume").filter({ hasText: title }).waitFor();
+      await fresh.reload();
+      await fresh.locator(".vt-volume").filter({ hasText: title }).waitFor();
+      assert.deepEqual(await fresh.evaluate(readPages), reading);
+      assert.equal(await fresh.evaluate(() => localStorage.getItem("vitrine-notebook-v1")), "[ ]");
+      assert.equal(
+        await fresh.evaluate(() =>
+          window.cabinet.getCabinetSnapshot().pieces.every((p) => p.tags.includes("Proofed")),
+        ),
+        true,
+      );
+      await fresh.context().close();
       assert.deepEqual(errors, []);
+      console.log(
+        "PASS second profile restored all six pages and tags after removal of both files.",
+      );
       console.log(
         "PASS CLI stage, resume, v1 upgrade, offline transfer, rename after verification, six ordered titles and hashes, reader decode and metadata-only incremental backup with notebook preserved.",
         { bytes: receipt.bytes, deltaBytes: delta.length },

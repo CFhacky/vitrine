@@ -1,4 +1,6 @@
 // VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --repair-cycles=8
+// Add --round-trip to batch-tag 24 distinct pages and restore the edited
+// cabinet from a full and incremental pair before each restart.
 // Two replacements followed by two Undo operations. Check every persisted
 // byte against an independent inventory before and after each restart.
 import { PDFDocument } from "pdf-lib";
@@ -11,7 +13,7 @@ export async function checkStorage(tab, cycle, count) {
     pdf = Array.from(await document.save());
   }
   const result = await tab.evaluate(
-    async ({ cycle, count, pdf }) => {
+    async ({ cycle, count, pdf, roundTrip }) => {
       const api = window.vitrine;
       await api.bootCabinet();
       async function digest(blob) {
@@ -35,9 +37,10 @@ export async function checkStorage(tab, cycle, count) {
         const original = new Blob([new Uint8Array(pdf)], { type: "application/pdf" });
         const pdfSource = { blob: original, digest: await digest(original), name: "original.pdf" };
         const sourceDigest = await digest(blob);
-        const [page] = await api.addPiecesBatch([
+        const inputs = [
           {
             blob,
+            order: 0,
             pdfSource,
             sourceDigest,
             mime: blob.type,
@@ -52,17 +55,40 @@ export async function checkStorage(tab, cycle, count) {
             imageUrl: "",
             host: "",
           },
-        ]);
+        ];
+        if (roundTrip) {
+          for (let order = 1; order < 24; order++) {
+            const blob = await image(100 + order);
+            inputs.push({
+              ...inputs[0],
+              order,
+              title: "Plate " + order,
+              blob,
+              pdfSource: undefined,
+              sourceDigest: await digest(blob),
+            });
+          }
+          if (new Set(inputs.map((row) => row.sourceDigest)).size !== 24)
+            throw Error("Duplicate fixture images");
+        }
+        const [page, ...others] = await api.addPiecesBatch(inputs);
         localStorage.setItem(
           "repair",
-          JSON.stringify({ id: page.id, pdf: pdfSource.digest, images: [sourceDigest] }),
+          JSON.stringify({
+            id: page.id,
+            pdf: pdfSource.digest,
+            images: [sourceDigest],
+            others: others.map((row) => [row.id, row.sourceDigest]),
+          }),
         );
       }
       const expected = JSON.parse(localStorage.getItem("repair"));
-      async function check(stage) {
+      const tagLimit = 12;
+      async function check(stage, tags) {
         const { pages, issues } = await api.readRawCabinet();
+        pages.sort((a, b) => a.order - b.order);
         const page = pages[0];
-        if (issues.length || pages.length !== 1 || page.id !== expected.id)
+        if (issues.length || pages.length !== (roundTrip ? 24 : 1) || page.id !== expected.id)
           throw Error(stage + " lost inventory");
         async function checkBlob(part, hash, label) {
           try {
@@ -82,10 +108,36 @@ export async function checkStorage(tab, cycle, count) {
         if (history.length !== expected.images.length - 1) throw Error(stage + " lost history");
         for (const [i, part] of history.entries())
           await checkBlob(part, expected.images[i], "history " + i);
+        if (roundTrip) {
+          const visible = await createImageBitmap(api.pieceBlob(page.id));
+          if (visible.width !== 512 || visible.height !== 512)
+            throw Error(stage + " invalid image dimensions");
+          visible.close();
+          for (const [i, row] of pages.entries()) {
+            if (
+              row.order !== i ||
+              row.tags.length !== Math.min(tags, tagLimit) ||
+              row.tags.some((tag, index) => tag !== "run-" + index)
+            )
+              throw Error(stage + " lost page order or tags at " + i);
+            if (!i) continue;
+            const [id, hash] = expected.others[i - 1];
+            if (row.id !== id) throw Error(stage + " changed identity at " + i);
+            await checkBlob(row, hash, "plate " + i);
+          }
+        }
         return page;
       }
-      const page = await check("start " + cycle);
+      async function backup(base) {
+        const { pages, shelves } = await api.readRawCabinet();
+        const journal = await api.readImportArchive();
+        return api.encodeBackup({ pages, shelves, journal, preferences: {} }, base);
+      }
+      const page = await check("start " + cycle, cycle);
+      const result = { pages: expected.others.length + 1 };
       if (cycle < count) {
+        const full = roundTrip && (await backup());
+        let payload = 0;
         if (cycle % 4 < 2) {
           const blob = await image(cycle + 2);
           await api.replaceDamagedImage(
@@ -94,16 +146,33 @@ export async function checkStorage(tab, cycle, count) {
             new File([blob], "replacement.png", { type: blob.type }),
           );
           expected.images.push(await digest(blob));
+          payload = blob.size;
         } else {
           await api.undoImageReplacement(page);
           expected.images.pop();
         }
-        await check("end " + cycle);
+        if (roundTrip) {
+          const ids = [page.id, ...expected.others.map(([id]) => id)];
+          if (cycle < tagLimit) await api.tagPieces(ids, "run-" + cycle);
+          const delta = await backup(full);
+          const index = new DataView(await delta.slice(0, 4).arrayBuffer()).getUint32(0);
+          if (delta.size !== 68 + index + payload)
+            throw Error("Delta should contain just the new repair or no payload after Undo");
+          const copy = await api.decodeBackup(delta, full);
+          // The original cabinet lives only in this synthetic profile. Verify
+          // the decoded pair is independent of every prior IndexedDB Blob.
+          await api.clearAllPieces();
+          await api.restoreCabinetCopy(copy, []);
+          await api.refreshForImport();
+          result.full = full.size;
+          result.delta = delta.size;
+        }
+        await check("end " + cycle, cycle + 1);
         localStorage.setItem("repair", JSON.stringify(expected));
       }
-      return { history: expected.images.length - 1 };
+      return { ...result, history: expected.images.length - 1 };
     },
-    { cycle, count, pdf },
+    { cycle, count, pdf, roundTrip: process.argv.includes("--round-trip") },
   );
   console.log("PASS repair cycle", cycle, result);
 }

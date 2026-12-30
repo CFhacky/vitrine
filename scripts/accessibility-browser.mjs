@@ -112,7 +112,10 @@ async function run() {
       const unresolved = outcome.incomplete
         .filter((rule) => rule.id === "color-contrast")
         .flatMap((rule) => rule.nodes)
-        .filter((node) => foreground?.contains(node.element))
+        .filter((node) =>
+          foreground?.contains(node.element) ||
+          (node.element.closest(".vr") && !node.element.closest('[aria-hidden="true"], [inert]')),
+        )
         .map((node) => node.target);
 
       // Axe skips placeholder text. Composite its actual CSS color (including
@@ -136,12 +139,13 @@ async function run() {
       const boundaries = [];
       const controls = (foreground ?? document).querySelectorAll(
         "#search, #page-url, #from-chapter, #to-chapter, .vr-options select, " +
+        ".vs-window :is(select, input:not([type=checkbox])), " +
         ".vn-sheet textarea, .vn-sheet input:is([type=search], [type=text], :not([type]))",
       );
       for (const field of controls) {
         if (!field.getClientRects().length || field.disabled) continue;
         const style = getComputedStyle(field);
-        const panel = field.closest("#vt-import, .vn-sheet, .vr-options, body");
+        const panel = field.closest("#vt-import, .vn-sheet, .vr-options, .vs-window, body");
         const outside = solid(getComputedStyle(panel).backgroundColor);
         const inside = solid(style.backgroundColor);
         const edge = solid(style.borderTopColor);
@@ -161,7 +165,22 @@ async function run() {
         const fg = luminance();
         placeholders.push({ hint: field.placeholder, ratio: ratio(bg, fg) });
       }
+      // Axe cannot resolve these backgrounds under a backdrop. Measure
+      // the visible labels against their opaque toolbar before opening it.
+      const toolbarText = [];
+      if (!foreground) {
+        for (const el of document.querySelectorAll(
+          '.vr-tools h2, .vr-tools small, .vr-tools output, .vr-tools button[aria-keyshortcuts="0"]',
+        )) {
+          if (!el.getClientRects().length) continue;
+          const panel = el.closest(".vr-zoom, .vr-tools");
+          const bg = solid(getComputedStyle(panel).backgroundColor);
+          toolbarText.push([el.tagName, ratio(bg, solid(getComputedStyle(el).color))]);
+        }
+      }
       return {
+        toolbarText,
+        readerModal: Boolean(foreground && document.querySelector(".vr")),
         unresolved,
         boundaries,
         placeholders,
@@ -176,7 +195,16 @@ async function run() {
         })),
       };
     });
-    assert.deepEqual(result.unresolved, [], screen + " foreground dialog contrast");
+    assert.deepEqual(result.unresolved, [], screen + " foreground contrast");
+    for (const [tag, contrast] of result.toolbarText)
+      assert(contrast >= 4.5, screen + " toolbar " + tag + " contrast " + contrast);
+    // Keyboard trapping alone cannot detect a background control exposed
+    // to assistive technology by an aria-live descendant.
+    if (result.readerModal) {
+      const tools = p.locator(".vr-tools");
+      for (const role of ["button", "slider", "status"])
+        assert.equal(await tools.getByRole(role).count(), 0, screen + " exposes reader " + role);
+    }
     for (const { name, contrast } of result.boundaries)
       assert(contrast >= 3, screen + " field boundary “" + name + "” contrast " + contrast);
     for (const { hint, ratio } of result.placeholders)
@@ -382,7 +410,8 @@ async function run() {
       requestAnimationFrame(() => requestAnimationFrame(resolve)),
     ));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), name + " overflows");
-    await checkDialogWrap(p, first, last);
+    const endItem = name === "Keys" ? last.locator("kbd").last() : undefined;
+    await checkDialogWrap(p, first, last, endItem);
     await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
     await p.setViewportSize(viewport);
   }
@@ -530,6 +559,16 @@ async function run() {
   await p.waitForFunction(() => document.activeElement?.classList.contains("vr-stage"));
   await p.setViewportSize({ width: 1280, height: 844 });
   await audit("Reader desktop");
+  // Both the header and settings have zoom controls on a wide screen.
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  await button(p, "Reading settings").press("Enter");
+  const options = p.getByRole("dialog", { name: "Reading settings" });
+  await options.waitFor();
+  await audit("Reading settings at 200% text");
+  assert.equal(await p.getByRole("group", { name: "Page zoom" }).count(), 1);
+  await p.keyboard.press("Escape");
+  await options.waitFor({ state: "hidden" });
+  await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
   // Narrowing the viewport hides the toolbar zoom buttons. Continue
   // through settings without the keyboard user having to find them again.
   await button(p, "Zoom in").press("Enter");
@@ -537,19 +576,18 @@ async function run() {
   await p.locator(".vr header .vr-zoom").waitFor({ state: "detached" });
   await focused("Reading settings");
   await p.keyboard.press("Enter");
-  const compactSettings = p.getByRole("dialog", { name: "Reading settings" });
-  await button(compactSettings, "Reset zoom · 125%").press("Enter");
+  await button(options, "Reset zoom · 125%").press("Enter");
   await p.setViewportSize({ width: 1280, height: 844 });
   await p.locator(".vr header .vr-zoom").waitFor();
   await focused("Reset zoom · 100%");
   await p.keyboard.press("Escape");
-  await compactSettings.waitFor({ state: "hidden" });
+  await options.waitFor({ state: "hidden" });
   await p.setViewportSize({ width: 320, height: 700 });
   console.log("PASS reader keyboard zoom across compact and wide toolbars.");
   await modal("Reading settings", "Reading settings");
   await button(p, "Reading settings").press("Enter");
-  const options = p.getByRole("dialog", { name: "Reading settings" });
   await button(options, "Zoom in").press("Enter");
+  assert.equal(await options.getByRole("status").innerText(), "Zoom 125%");
   const zoomOut = button(options, "Zoom out");
   await zoomOut.press("Enter");
   assert(await zoomOut.isDisabled());

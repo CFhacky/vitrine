@@ -239,7 +239,10 @@ export function ReadView({
       <button type="button" aria-label="Zoom out" aria-keyshortcuts="-" title="Zoom out (-)"
         aria-disabled={zoom === 100} onClick={zoom === 100 ? undefined : () => magnify(zoom - 25)}><Minus /></button>
       <button type="button" aria-label={"Reset zoom · " + zoom + "%"} aria-keyshortcuts="0" title="Reset zoom (0)"
-        onClick={() => magnify(100)}><span aria-live="polite">{zoom}%</span></button>
+        onClick={() => magnify(100)}>{zoom}%</button>
+      {/* Native output and role=status announce changes politely. Explicit
+          aria-live would exempt the background controls from modal hiding. */}
+      <span className="sr-only" role="status">Zoom {zoom}%</span>
       <button type="button" aria-label="Zoom in" aria-keyshortcuts="= Plus" title="Zoom in (+)"
         aria-disabled={zoom === 400} onClick={zoom === 400 ? undefined : () => magnify(zoom + 25)}><Plus /></button>
     </div>
@@ -357,7 +360,7 @@ export function ReadView({
           {prefs.rtl ? <ChevronRight /> : <ChevronLeft />}
         </button>
         <input type="range" min={1} max={pieces.length} value={index + 1} dir={prefs.rtl ? "rtl" : "ltr"} aria-label="Page" onChange={e => jump(Number(e.target.value)-1)} />
-        <output aria-live="polite">{display} of {pieces.length}</output>
+        <output>{display} of {pieces.length}</output>
         <button aria-label="Next page" title={groupIndex === groups.length-1 ? "Next chapter" : "Next page"} onClick={() => advance(1)}>
           {prefs.rtl ? <ChevronLeft /> : <ChevronRight />}
         </button>

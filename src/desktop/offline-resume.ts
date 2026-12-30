@@ -106,9 +106,17 @@ export async function openResumableBook(directory: string) {
     if (!/^[1-9][0-9]{0,15} [0-9a-f]{64}$/.test(value)) throw Error("Invalid marker.");
     return markerState(value, file);
   }
+  // The previous position is normally the one we just published. Reuse
+  // that ordinal in this pinned book, but always recheck its live revision.
+  let position: { value: string; ordinal: number } | undefined;
   function resolveMarker(value: string) {
-    const ordinal = book.ordinalForRevision(Number.parseInt(value, 10));
-    return ordinal && markerFor(ordinal) === value ? ordinal : null;
+    const ordinal =
+      position?.value === value
+        ? position.ordinal
+        : book.ordinalForRevision(Number.parseInt(value, 10));
+    if (!ordinal || markerFor(ordinal) !== value) return null;
+    if (position?.value !== value) position = { value, ordinal };
+    return ordinal;
   }
 
   // Remember what this session observed. A second window may advance
@@ -161,6 +169,7 @@ export async function openResumableBook(directory: string) {
         const prior = currentMarker();
         if (prior?.value === marker) {
           observed = prior;
+          position = { value: marker, ordinal };
           return;
         }
         // A well-formed marker can belong to another catalog or a newer
@@ -194,6 +203,7 @@ export async function openResumableBook(directory: string) {
             const replacement = markerState(marker, fstatSync(fd, { bigint: true }));
             renameSync(temp, path);
             observed = replacement;
+            position = { value: marker, ordinal };
             published = true;
           });
         } finally {
