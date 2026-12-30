@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ScanText, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
 import { recognizePage } from "@/lib/local-ocr";
@@ -19,6 +19,12 @@ function SearchPanel({ current, onJump }: Props) {
   const [query, setQuery] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
   const [limit, setLimit] = useState(batch);
+  // The last batch removes the pagination button. Continue from the first
+  // new result without stealing focus when typing or changing scope.
+  const firstNew = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (limit > batch) firstNew.current?.focus();
+  }, [limit]);
   const [throughOnly, setThroughOnly] = useState(false);
   const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
@@ -165,7 +171,7 @@ function SearchPanel({ current, onJump }: Props) {
       )}
       {results && (
         <ol aria-label="Search results">
-          {results.slice(0, limit).map(({ id, label, source, hit }) => {
+          {results.slice(0, limit).map(({ id, label, source, hit }, position) => {
             const expanded = preview === id;
             return (
               <li key={id}>
@@ -181,6 +187,7 @@ function SearchPanel({ current, onJump }: Props) {
                 <div className="vn-row">
                   <button
                     type="button"
+                    ref={position === limit - batch ? firstNew : undefined}
                     aria-expanded={expanded}
                     aria-label={(expanded ? "Hide" : "Preview") + " highlights on " + label}
                     onClick={() => setPreview(expanded ? null : id)}

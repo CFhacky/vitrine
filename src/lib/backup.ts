@@ -116,7 +116,7 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
 // The base index binds metadata and every ordered image digest.
 
 export async function encodeBackup(data: CabinetCopy, full?: Blob) {
-  const base = full ? await unpack(full) : undefined;
+  const base = full ? await verifyBase(full, new Set()) : undefined;
   const parts: Blob[] = [];
   const json = JSON.stringify(data, (_, value) =>
     value instanceof Blob ? { imagePart: parts.push(value) - 1 } : value,
@@ -126,7 +126,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob) {
   const hashes = new Map<Blob, string>();
   for (const part of parts) {
     if (!part.size) throw Error("Cannot back up an empty image.");
-    const hash = await sum(part);
+    const hash = hashes.get(part) ?? (await sum(part));
     hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };
     if (base?.byHash.get(hash)?.size === part.size) item.fromBase = true;
@@ -150,34 +150,56 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob) {
   });
 }
 export async function decodeBackup(file: Blob, full?: Blob): Promise<CabinetCopy> {
-  const base = full ? await unpack(full) : undefined;
-  return (await unpack(file, base)).data;
+  return (await inspectBackup(file, full)).data;
 }
 
 export async function inspectBackup(file: Blob, full?: Blob) {
-  const base = full ? await unpack(full) : undefined;
-  const { data, integrity } = await unpack(file, base);
+  const index = await readIndex(file, !!full);
+  const needed = new Set<string>();
+  if (full) {
+    for (const part of index.images) if (part?.fromBase === true) needed.add(part.hash);
+  }
+  const base = full ? await verifyBase(full, needed) : undefined;
+  const { data, integrity } = await unpack(file, index, base);
   return { data, integrity };
 }
 
-async function unpack(file: Blob, base?: FullBackup) {
-  function invalid(): never {
-    throw Error("Invalid, damaged or unsupported Vitrine backup.");
-  }
+function invalid(): never {
+  throw Error("Invalid, damaged or unsupported Vitrine backup.");
+}
+
+async function readIndex(file: Blob, delta: boolean) {
   if (file.size < 68) invalid();
   const len = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
   if (len > 64 * 1024 * 1024 || len + 68 > file.size) invalid();
-  let offset = len + 68;
-  const index = new Blob([await file.slice(68, offset).arrayBuffer()]);
+  const offset = len + 68;
+  const index = await file.slice(68, offset).arrayBuffer();
   const digest = await sum(index);
   if (digest !== (await file.slice(4, 68).text())) invalid();
-  const { format, images, json, base: required } = JSON.parse(await index.text());
+  const { format, images, json, base: required } = JSON.parse(new TextDecoder().decode(index));
   if (
-    format !== (base ? "vitrine-delta-1" : "vitrine-1") ||
+    format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
     !Array.isArray(images) ||
     typeof json !== "string"
   )
     invalid();
+  return { offset, digest, images: images as Part[], json, required };
+}
+
+type Index = Awaited<ReturnType<typeof readIndex>>;
+
+// A base is always verified in full, including records and deleted pages.
+// Only the selected delta's references need detached bytes. Encoding needs
+// just the digest and part sizes; discard the base metadata after validation.
+async function verifyBase(file: Blob, retain: Set<string>): Promise<FullBackup> {
+  const index = await readIndex(file, false);
+  const { byHash } = await unpack(file, index, undefined, retain);
+  return { digest: index.digest, byHash };
+}
+
+async function unpack(file: Blob, index: Index, base?: FullBackup, retain?: Set<string>) {
+  let { offset } = index;
+  const { required, images, json } = index;
   if (base && required !== base.digest)
     throw Error(
       "This incremental backup needs a different full backup. Verify the matching full file first.",
@@ -202,13 +224,19 @@ async function unpack(file: Blob, base?: FullBackup) {
       if (size > file.size - offset) invalid();
       // A File slice can still depend on a removable drive. Only pass the
       // exact bytes we checked to IndexedDB, never a reference to the file.
-      const bytes = await file.slice(offset, offset + size).arrayBuffer();
+      const slice = file.slice(offset, offset + size, type);
+      const bytes = await slice.arrayBuffer();
       if (bytes.byteLength !== size || (await sum(bytes)) !== hash) invalid();
-      part = new Blob([bytes], { type });
+      // Never skip verification of a repeated payload. Share immutable bytes
+      // only after checking this occurrence, preserving its own MIME type.
+      const previous = byHash.get(hash);
+      if (retain && !retain.has(hash)) part = slice;
+      else if (previous?.size === size) part = previous.slice(0, size, type);
+      else part = new Blob([bytes], { type });
       offset += size;
     }
     blobs.push(part);
-    byHash.set(hash, part);
+    if (!byHash.has(hash)) byHash.set(hash, part);
     hashes.set(part, hash);
   }
   if (offset !== file.size) invalid();
@@ -218,5 +246,5 @@ async function unpack(file: Blob, base?: FullBackup) {
     return blobs[v.imagePart] ?? invalid();
   });
   const integrity = validateRecords(data, hashes);
-  return { data, digest, byHash, integrity };
+  return { data, byHash, integrity };
 }

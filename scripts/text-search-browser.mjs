@@ -210,8 +210,15 @@ try {
   await query.fill("blue");
   const hits = panel.getByRole("listitem");
   assert.equal(await hits.count(), 12);
-  await button(panel, "Show more pages").click();
+  const more = button(panel, "Show more pages");
+  await more.focus();
+  await p.keyboard.press("Enter");
   assert.equal(await hits.count(), 16);
+  const firstNew = hits.nth(12).getByRole("button", { name: /^Preview highlights/ });
+  assert(
+    await firstNew.evaluate((node) => node === document.activeElement),
+    "Keyboard pagination left focus outside the new results",
+  );
   await query.fill("RED   FOX");
   assert.equal(await hits.count(), 1);
   assert.equal(await panel.locator("mark").textContent(), "Red fox");
@@ -282,7 +289,10 @@ try {
   });
   await p.setViewportSize({ width: 320, height: 700 });
   await search.click();
-  await panel.getByLabel("Only pages read in this series through here").check();
+  const scope = panel.getByRole("checkbox", { name: "Only pages read in this series through here" });
+  await scope.focus();
+  await p.keyboard.press("Space");
+  assert(await scope.isChecked());
   await query.fill("blue");
   assert.equal(await hits.count(), 1);
   await query.fill("red fox");

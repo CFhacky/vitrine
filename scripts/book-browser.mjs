@@ -478,6 +478,43 @@ try {
       control("Save original PDF").click(),
     ]);
     assert.deepEqual(await readFile(await restoredPDF.path()), book.buffer);
+    // After preflight, queue a real deletion from a second connection just
+    // before the transfer's write transaction. Only the owner may survive.
+    const race = await restored.evaluate(async () => {
+      const { getCabinetSnapshot, removePieces } = window.cabinet;
+      const pages = getCabinetSnapshot().pieces.filter((p) => p.tags.includes("PDF render"));
+      const owner = pages.find((p) => p.pdfSource);
+      const recipient = pages.find((p) => !p.pdfSource);
+      const other = await new Promise((resolve, reject) => {
+        const open = indexedDB.open("vitrine");
+        open.onsuccess = () => resolve(open.result);
+        open.onerror = () => reject(open.error);
+      });
+      let committed = false;
+      const begin = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = function (stores, mode, ...options) {
+        if (this.name === "vitrine" && stores === "pieces" && mode === "readwrite") {
+          IDBDatabase.prototype.transaction = begin;
+          const tx = other.transaction("pieces", "readwrite");
+          tx.objectStore("pieces").delete(recipient.id);
+          tx.oncomplete = () => { committed = true; };
+        }
+        return begin.call(this, stores, mode, ...options);
+      };
+      try {
+        await removePieces([owner.id]);
+        return { committed, rejected: false };
+      } catch {
+        return { committed, rejected: true };
+      } finally {
+        IDBDatabase.prototype.transaction = begin;
+        other.close();
+      }
+    });
+    assert.deepEqual(race, { committed: true, rejected: true });
+    await restored.reload();
+    assert.deepEqual(await imported(restored), [(await imported())[0]]);
+    console.log("PASS concurrent removal of PDF recipient retained the original owner after reload.");
     await restored.close();
     console.log(
       "PASS fresh-profile restore retained PDF pixels, text coordinates and exact original PDF bytes.",

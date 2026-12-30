@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
+import { crc32 } from "node:zlib";
 import JSZip from "jszip";
 import { archiveFiles } from "./archive-selection.ts";
 import { planFolder, prepareFolder } from "./folder-import.ts";
@@ -73,4 +74,105 @@ test("reject unsafe, duplicate and truncated ZIP directories before selecting ch
     archiveFiles(new File([new Uint8Array(bytes.subarray(0, -2))], "broken.zip")),
     /intact/,
   );
+});
+
+test("refuse directory counts that silently omit a page", async () => {
+  const zip = new JSZip();
+  zip.file("1.png", png);
+  zip.file("2.png", png);
+  const bytes = await zip.generateAsync({ type: "nodebuffer" });
+  const trailer = bytes.length - 22;
+  bytes.writeUInt16LE(1, trailer + 8);
+  bytes.writeUInt16LE(1, trailer + 10);
+  await assert.rejects(
+    archiveFiles(new File([new Uint8Array(bytes)], "partial.cbz")),
+    /ambiguous/i,
+  );
+});
+
+test("check the local filename and streamed descriptor only when a page is selected", async () => {
+  const zip = new JSZip();
+  zip.file("1.png", png);
+  zip.file("2.png", png);
+  for (const field of ["filename", "descriptor"]) {
+    const bytes = await zip.generateAsync({ type: "nodebuffer", streamFiles: true });
+    const offset =
+      field === "filename"
+        ? bytes.indexOf("2.png")
+        : bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 7, 8])) + 4;
+    assert.ok(offset > 4);
+    bytes[offset] ^= 1;
+    const [first, last] = await archiveFiles(new File([new Uint8Array(bytes)], "streamed.cbz"));
+    // Preview followed by a second read for the import must remain possible.
+    for (let i = 0; i < 2; i++) assert.deepEqual(Buffer.from(await first.arrayBuffer()), png);
+    await assert.rejects(last.arrayBuffer(), /ambiguous/i, field);
+  }
+});
+
+test("read streamed ZIP64 Unicode pages by their original order after a preview", async () => {
+  const names = ["章/é 1.png", "章/水 2.png"];
+  const chunks: BlobPart[] = [];
+  await streamZip64(
+    {
+      length: names.length,
+      async *produce() {
+        for (const name of names) yield { name, blob: new Blob([png]) };
+      },
+    },
+    async () =>
+      new WritableStream({
+        write(chunk) {
+          chunks.push(new Uint8Array(chunk));
+        },
+      }),
+    new AbortController().signal,
+  );
+  const files = await archiveFiles(new File(chunks, "本.cbz"));
+  assert.deepEqual(
+    files.map((f) => f.webkitRelativePath),
+    names.map((path) => "本/" + path),
+  );
+  for (const f of [files[1], ...files]) {
+    assert.deepEqual(Buffer.from(await f.arrayBuffer()), png);
+  }
+});
+
+test("reject overlapping selections in either order without rejecting a repeat preview", async () => {
+  const zip = new JSZip();
+  zip.file("1.png", png);
+  zip.file("2.png", png);
+  const bytes = await zip.generateAsync({ type: "nodebuffer", compression: "STORE" });
+  // Extend the first stored payload through the second local record. Both
+  // names, sizes and CRCs still agree with their respective directory entries.
+  const directory = bytes.readUInt32LE(bytes.length - 6);
+  const first = bytes.subarray(30 + bytes.readUInt16LE(26) + bytes.readUInt16LE(28), directory);
+  assert.ok(first.length > png.length * 2);
+  for (const offset of [14, directory + 16]) {
+    bytes.writeUInt32LE(crc32(first), offset);
+    bytes.writeUInt32LE(first.length, offset + 4);
+    bytes.writeUInt32LE(first.length, offset + 8);
+  }
+  for (const index of [0, 1]) {
+    const files = await archiveFiles(new File([new Uint8Array(bytes)], "overlap.cbz"));
+    const expected = index === 0 ? first : png;
+    for (let read = 0; read < 2; read++)
+      assert.deepEqual(Buffer.from(await files[index].arrayBuffer()), expected);
+    await assert.rejects(files[1 - index].arrayBuffer(), /overlap/i);
+  }
+});
+
+test("accept Python zipfile streamed ZIP64 Unicode names and data descriptors", async () => {
+  // Generated with Python zipfile on a non-seekable BytesIO. Write the
+  // fixture PNG above to ZipInfo("章/é.png") with ZIP_DEFLATED and
+  // archive.open(info, "w", force_zip64=True). No Python needed to run.
+  const zip = Buffer.from(
+    "UEsDBC0ACAgIAAAAIQAAAAAA//////////8KABQA56ugL8OpLnBuZwEAEAAAAAAAAAAAAAAAAAAAAAAA" +
+      "6wzwc+flkuJiYGDg9fRwCQLSjCDMwQIkt8rwMAEpbk8Xx5CKW8kpP/gZGFkZGdUlHqcBhRk8Xf1c1jkl" +
+      "NAEAUEsHCDMzCnE/AAAAAAAAAEQAAAAAAAAAUEsBAi0DLQAICAgAAAAhADMzCnE/AAAARAAAAAoAAAAA" +
+      "AAAAAAAAAIABAAAAAOeroC/DqS5wbmdQSwUGAAAAAAEAAQA4AAAAkwAAAAAA",
+    "base64",
+  );
+  const files = await archiveFiles(new File([new Uint8Array(zip)], "Book.cbz"));
+  assert.deepEqual(files.map((file) => file.webkitRelativePath), ["Book/章/é.png"]);
+  assert.deepEqual(Buffer.from(await files[0].arrayBuffer()), png);
 });

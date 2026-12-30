@@ -246,3 +246,82 @@ test("report original mismatches independently of transport integrity, including
   assert.equal(await result.data.pages[0].originals![0].blob.text(), "original");
   assert.equal(await result.data.journal.quarantine[0].input.blob.text(), "review");
 });
+
+test("shared immutable inputs are hashed once while encoded duplicates are all checked", async () => {
+  let reads = 0;
+  class Counted extends Blob {
+    override async arrayBuffer() {
+      reads++;
+      return super.arrayBuffer();
+    }
+  }
+  const copy = structuredClone(source);
+  const blob = new Counted(["joined"], { type: "image/png" });
+  copy.pages[0].blob = blob;
+  copy.pages[0].originals![0].blob = blob;
+  copy.journal.quarantine[0].input.blob = blob;
+  const full = await encodeBackup(copy);
+  assert.equal(reads, 1);
+  const encoded = new DataView(await full.slice(0, 4).arrayBuffer()).getUint32(0);
+  assert.equal(full.size - 68 - encoded, 3 * blob.size);
+  const restored = await decodeBackup(full);
+  assert.equal(await restored.pages[0].originals![0].blob.text(), "joined");
+  assert.equal(await restored.journal.quarantine[0].input.blob.text(), "joined");
+  await assert.rejects(decodeBackup(new Blob([full.slice(0, -1), "!"])), /Invalid/);
+  const delta = await encodeBackup(copy, full);
+  assert.equal(reads, 2);
+  assert.deepEqual((await inspectBackup(delta, full)).integrity, { mismatched: 0, unverified: 3 });
+});
+
+test("delta must still verify discarded bytes of a base, even for a complete deletion", async () => {
+  const full = await encodeBackup(source);
+  const empty = { ...source, pages: [], journal: { jobs: [], quarantine: [] } };
+  const delta = await encodeBackup(empty, full);
+  const corrupt = new Blob([full.slice(0, -1), "!"]);
+  for (const operation of [
+    () => inspectBackup(delta, corrupt),
+    () => encodeBackup(empty, corrupt),
+    () => decodeBackup(delta, corrupt),
+  ])
+    await assert.rejects(operation(), /Invalid/);
+});
+
+test("identical payloads with different MIME types retain their own type after full and delta restore", async () => {
+  const copy = structuredClone(source);
+  copy.pages[0].blob = new Blob(["joined"], { type: "image/png" });
+  copy.pages[0].originals![0].blob = new Blob(["joined"], { type: "image/jpeg" });
+  const full = await encodeBackup(copy);
+  const delta = await encodeBackup(copy, full);
+  for (const restored of [await decodeBackup(full), await decodeBackup(delta, full)]) {
+    assert.equal(restored.pages[0].blob.type, "image/png");
+    assert.equal(restored.pages[0].originals![0].blob.type, "image/jpeg");
+    assert.equal(await restored.pages[0].originals![0].blob.text(), "joined");
+  }
+});
+
+test("restored delta never depends on media containing the base or the delta", async () => {
+  let online = true;
+  class Removable extends Blob {
+    override slice(start?: number, end?: number, type?: string): Blob {
+      return new Removable([super.slice(start, end, type)], { type });
+    }
+    override async arrayBuffer() {
+      if (!online) throw Error("Media removed");
+      return super.arrayBuffer();
+    }
+  }
+  const full = new Removable([await encodeBackup(source)]);
+  const copy = structuredClone(source);
+  copy.pages[0].blob = new Blob(["edited"]);
+  const delta = new Removable([await encodeBackup(copy, full)]);
+  const restored = await decodeBackup(delta, full);
+  online = false;
+  await assert.rejects(full.slice().arrayBuffer(), /removed/);
+  for (const [blob, expected] of [
+    [restored.pages[0].blob, "edited"],
+    [restored.pages[0].originals![0].blob, "original"],
+    [restored.journal.quarantine[0].input.blob, "review"],
+  ] as const) {
+    assert.equal(new TextDecoder().decode(await blob.arrayBuffer()), expected);
+  }
+});

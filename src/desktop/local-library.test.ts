@@ -405,3 +405,22 @@ for (const mode of ["copy", "reference"] as const) {
     },
   );
 }
+
+test("a vanished managed object blocks publication and a rescan repairs the missing bytes", async (t) => {
+  const { out, open } = await fixture(t);
+  const db = await open();
+  try {
+    await db.ingest(["a.png"], "copy");
+    const path = join(out, "objects", String(db.list()[0].digest));
+    await assert.rejects(
+      db.ingest(["b.png"], "copy", undefined, () => renameSync(path, path + ".lost")),
+      /stored object changed/i,
+    );
+    assert.equal(db.list().length, 1);
+    assert.equal(await db.ingest(["a.png", "b.png"], "copy"), 1);
+    assert.deepEqual(await db.read(1), png);
+    assert.deepEqual(await db.read(2), png);
+  } finally {
+    db.close();
+  }
+});

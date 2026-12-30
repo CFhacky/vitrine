@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -12,6 +12,8 @@ import { build } from "vite";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".notebook-test-"));
 const origin = "https://vitrine.test";
+// Use --read-later for the portable subset. Full touch emulation requires Chromium.
+const listOnly = process.argv.includes("--read-later");
 let browser;
 try {
   await writeFile(
@@ -53,10 +55,7 @@ try {
       },
     },
   });
-  browser = await chromium.launch({
-    channel: process.env.VITRINE_BROWSER || "chrome",
-    headless: true,
-  });
+  browser = await launchFixtureBrowser();
   const errors = [];
   async function freshCabinet(options = {}) {
     const page = await browser.newPage({
@@ -64,9 +63,10 @@ try {
       acceptDownloads: true,
       ...options,
     });
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(listOnly ? 30000 : 10000);
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("**/*", (route) => {
+    // WebKit also routes local object URLs. Let the browser resolve them.
+    await page.route(/^(?!blob:)/, (route) => {
       const url = new URL(route.request().url());
       if (
         url.origin !== origin ||
@@ -92,7 +92,6 @@ try {
   }
   const button = (page, name) =>
     page.getByRole("button", { name, exact: true });
-  const p = await freshCabinet();
   const seed = (page, pairs = false) => page.evaluate(async (pairs) => {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
@@ -158,6 +157,19 @@ try {
       db.close();
     }
   }, pairs);
+  const fixture = { freshCabinet, button, seed, errors };
+  if (!listOnly) await checkNotebook(fixture);
+  await checkReadLater(fixture);
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function checkNotebook({ freshCabinet, button, seed, errors }) {
+  const p = await freshCabinet();
   await seed(p);
   await p.reload();
   await p.locator(".vt-volume").first().waitFor();
@@ -260,7 +272,13 @@ try {
     await select.selectOption(collection);
     assert.equal(await p.locator(".vt-volume").count(),count);
   }
-  await button(p,"Show all series").click();
+  await button(p,"Show all series").press("Enter");
+  assert.ok(await select.evaluate(el=>el===document.activeElement));
+  const filter = p.getByLabel("Filter chapters");
+  await filter.fill("No titles match this query");
+  await p.getByText("No titles or pages match this search.").waitFor();
+  await button(p,"Clear search").press("Space");
+  assert.ok(await filter.evaluate(el=>el===document.activeElement));
   assert.equal(await p.locator(".vt-volume").count(),3);
   await button(p,"Reading history").click();
   const recent = p.getByRole("region",{name:"Reading history"}).getByRole("button");
@@ -668,6 +686,9 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS unsupported trim fallback renders full margins.");
 
+}
+
+async function checkReadLater({ freshCabinet, button, seed, errors }) {
   const queued = await freshCabinet();
   await seed(queued);
   await queued.reload();
@@ -684,54 +705,104 @@ try {
   await books.selectOption("s1");
   await listClick("Add chapter");
   await listDialog.getByText("Added Chapter 1.").waitFor();
-  await listClick("Move Ash & Iron · Chapter 1 up");
+  const assertListFocus = async (control) => {
+    assert.ok(await control.evaluate(el=>el===document.activeElement),
+      "Lost reading list focus to "+await queued.evaluate(()=>document.activeElement?.outerHTML.slice(0,120)));
+  };
+  const moveUp = button(queued, "Move Ash & Iron · Chapter 1 up");
+  const moveDown = button(queued, "Move Ash & Iron · Chapter 1 down");
+  await moveUp.press("Enter");
   await listDialog.getByText("Moved to position 1.").waitFor();
+  await assertListFocus(moveDown);
+  await queued.keyboard.press("Space");
+  await listDialog.getByText("Moved to position 2.").waitFor();
+  await assertListFocus(moveUp);
+  await queued.keyboard.press("Enter");
+  await listDialog.getByText("Moved to position 1.").waitFor();
+  await assertListFocus(moveDown);
   assert.ok(await listDialog.evaluate(el=>el.scrollWidth <= el.clientWidth));
   await queued.reload();
   await listClick("Read later");
   const first = listDialog.locator(".vl-open").first();
   assert.match(await first.textContent(),/Ash & Iron/);
+  // A heading can change even when an offline page fails to load. Check
+  // the solid centre of each seeded series after the browser decodes it.
+  async function expectPage(title, colour) {
+    const pixel = await queued.locator(".vr-pages").getByAltText(title, { exact: true }).evaluate(async img => {
+      await img.decode();
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, 120, 180, 1, 1, 0, 0, 1, 1);
+      return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+    });
+    assert.deepEqual(pixel, colour);
+  }
   await queued.context().setOffline(true);
   await first.click();
   await queued.locator(".vr h2").filter({hasText:"Read later · 1 of 2"}).waitFor();
+  await expectPage("Chapter 1 image 1", [181, 48, 29, 255]);
   await queued.keyboard.press("End");
   await listClick("Next page");
   await queued.locator(".vr h2").filter({hasText:/Read later · 2 of 2.*The Blue Orchard.*Chapter 2/}).waitFor();
+  await expectPage("Chapter 2 image 1", [31, 97, 130, 255]);
   await queued.keyboard.press("[");
   await queued.getByText("6 of 6",{exact:true}).waitFor();
+  await expectPage("Chapter 1 image 6", [181, 48, 29, 255]);
   await listClick("Library");
   await queued.context().setOffline(false);
   await listClick("Read later");
-  await listClick("Remove The Blue Orchard · Chapter 2");
+  await button(queued, "Remove The Blue Orchard · Chapter 2").press("Enter");
   await listDialog.getByText("Removed from the list. Files kept.").waitFor();
   assert.equal(await listDialog.locator(".vl-open").count(),1);
+  await assertListFocus(first);
   await listClick("Close reading list");
   await listClick("List view");
   await button(queued,"Select Chapter 3").first().click();
   await button(queued,"Select Chapter 4").first().click();
   await listClick("Read later");
-  await listClick("Add selected chapters (2)");
+  await button(queued,"Add selected chapters (2)").press("Space");
   await listDialog.getByText("Added selected chapters.").waitFor();
+  await assertListFocus(listDialog.locator(".vl-open").nth(1));
   assert.equal(await listDialog.locator(".vl-open").count(),3);
   await queued.evaluate(()=>{
     const state=JSON.parse(localStorage.getItem("vitrine-progress"));
     state.readLater.reverse();
     localStorage.setItem("vitrine-progress",JSON.stringify(state));
   });
-  await listClick("Remove Ash & Iron · Chapter 1");
+  await button(queued, "Remove Ash & Iron · Chapter 1").press("Enter");
   await listDialog.getByText(/list changed in another tab/).waitFor();
+  await assertListFocus(button(queued, "Remove Ash & Iron · Chapter 1"));
   await listClick("Close reading list");
   await listClick("Read later");
   assert.match(await first.textContent(),/Chapter 4/);
   assert.equal(await listDialog.locator(".vl-open").count(),3);
+  const rowMove = listDialog.locator("li").first().getByRole("button",{name:/ down$/});
+  await rowMove.press("Enter");
+  await listDialog.getByText("Moved to position 2.").waitFor();
+  await assertListFocus(listDialog.locator("li").nth(1).getByRole("button",{name:/ down$/}));
+  // Hold a real save lock while focus moves away. Completing the queued
+  // write must not steal focus back from the picker.
+  await queued.evaluate(()=>new Promise(resolve=>{
+    void navigator.locks.request("vitrine-read-later",()=>new Promise(release=>{
+      window.releaseQueue = release;
+      resolve();
+    }));
+  }));
+  const removeFirst = listDialog.locator("li").first().getByRole("button",{name:/^Remove /});
+  await removeFirst.press("Enter");
+  await listDialog.getByText("Saving…").waitFor();
+  await books.focus();
+  await queued.evaluate(()=>window.releaseQueue());
+  await listDialog.getByText("Removed from the list. Files kept.").waitFor();
+  await assertListFocus(books);
+  await removeFirst.press("Enter");
+  await listDialog.locator("li").nth(1).waitFor({state:"detached"});
+  await assertListFocus(first);
+  await removeFirst.press("Enter");
+  await listDialog.locator("li").first().waitFor({state:"detached"});
+  await assertListFocus(books);
   await listClick("Close reading list");
   assert.deepEqual(errors,[]);
-  console.log("PASS offline Read later, cross-series order, back navigation, restart, removal and batch selection.");
-
-} finally {
-  try {
-    await browser?.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  console.log("PASS Read later keyboard focus across reorders, removal, batch addition, stale edits and delayed writes at 320 px.");
+  console.log("PASS offline Read later, decoded cross-series pixels, back navigation, restart, removal and batch selection.");
 }

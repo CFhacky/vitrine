@@ -1,5 +1,4 @@
-import { setTimeout as delay } from "node:timers/promises";
-import { hostScheduler } from "./host-scheduler.ts";
+import { hostScheduler, requestWithRetries } from "./host-scheduler.ts";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import http from "node:http";
 import https from "node:https";
@@ -211,28 +210,9 @@ export async function fetchPublic(
     const url = parsePublicUrl(current);
     if (seen.has(url.href)) throw new Error("That address redirected in a loop.");
     seen.add(url.href);
-    let step: Step | null = null;
-    let lastError: Error | null = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (options.signal?.aborted) throw new Error("Request aborted.");
-      try {
-        const got = await schedule(bareHost(url.hostname), options.signal, () => sendOnce(url, options));
-        if (got.kind === "done" && (got.status === 429 || got.status >= 500) && attempt < 2) {
-          await delay(500 * (attempt + 1), undefined, { signal: options.signal });
-          continue;
-        }
-        step = got;
-        lastError = null;
-        break;
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error("That site could not be reached.");
-        if (options.signal?.aborted) throw lastError;
-        const transient = /took too long|could not be reached|connection dropped/i.test(lastError.message);
-        if (!transient || attempt === 2) throw lastError;
-        await delay(400 * (attempt + 1), undefined, { signal: options.signal });
-      }
-    }
-    if (!step) throw lastError ?? new Error("That site could not be reached.");
+    const step = await requestWithRetries(schedule, bareHost(url.hostname), options.signal, () =>
+      sendOnce(url, options),
+    );
     if (step.kind === "redirect") {
       current = new URL(step.location, url).href;
       continue;

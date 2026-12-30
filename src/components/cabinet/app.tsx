@@ -254,11 +254,23 @@ function triggerBlobDownload(blob: Blob, fileName: string) {
 }
 
 async function savePdfBlob(blob: Blob, fileName: string) {
+  let selected = false;
   try {
-    const handle = await fileSave(blob, { fileName, extensions: [".pdf"], mimeTypes: ["application/pdf"] });
+    const handle = await fileSave(
+      blob,
+      { fileName, extensions: [".pdf"], mimeTypes: ["application/pdf"] },
+      null,
+      false,
+      () => { selected = true; },
+    );
     return handle ? "written" as const : "requested" as const;
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    // The picker callback runs before createWritable. Once the user chose
+    // a destination, never redirect a failed write into Downloads.
+    if (selected) {
+      throw new Error("Could not save the PDF to the chosen file. Check permissions and free space, then retry.");
+    }
+    if (error instanceof DOMException && (error.name === "AbortError" || error.name === "NotAllowedError")) throw error;
     triggerBlobDownload(blob, fileName);
     return "requested" as const;
   }
@@ -1631,7 +1643,9 @@ function ReadyCabinet() {
         setPdfProgress({done:total,total});
         const outcome = await savePdfBlob(pdf, fileName);
         recordExport({title:volume?.title ?? fileName, format:"PDF", count:total, outcome});
-        toast.success(`Requested save of ${total} pages to ${fileName}.`);
+        toast.success(outcome === "written"
+          ? `Saved ${total} PDF pages to the chosen file.`
+          : `Requested download of ${fileName} (${total} pages).`);
       } else {
         const chunkSize = mode === "per-chapter" ? 1 : 10;
         const files: NamedFile[] = [];
@@ -2486,7 +2500,13 @@ function ReadyCabinet() {
                     <button
                       type="button"
                       aria-label="Clear search"
-                      onClick={() => { setQuery(""); setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); }}
+                      onClick={() => {
+                        setQuery("");
+                        setSelectedChapters(new Set());
+                        setPickedPages(new Set());
+                        setExpandedChapter(null);
+                        document.getElementById("search")?.focus();
+                      }}
                       className="absolute top-1/2 right-2 flex size-7 -translate-y-1/2 items-center justify-center text-muted hover:text-fg"
                     >
                       <X className="size-4" />

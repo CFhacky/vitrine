@@ -53,7 +53,7 @@ export async function watchFolder(
       if (!signal.aborted) report({ saved, missing, failed });
     } while (pending && !signal.aborted);
   }
-  function rescan() {
+  function rescan(): Promise<void> | undefined {
     if (signal.aborted) return;
     pending = true;
     running ??= reconcile()
@@ -62,7 +62,9 @@ export async function watchFolder(
       })
       .finally(() => {
         running = undefined;
-        if (pending && !signal.aborted) rescan();
+        // A caller may queue work between the last report and this cleanup.
+        // Keep their promise pending until the follow-up scan completes.
+        if (pending && !signal.aborted) return rescan();
       });
     return running;
   }
@@ -73,16 +75,17 @@ export async function watchFolder(
       timer = setTimeout(rescan, 150);
     });
     watcher.on("error", onError);
+    let closing: Promise<void> | undefined;
     void rescan();
     return {
       rescan,
-      async close() {
-        if (signal.aborted) return;
+      close() {
+        if (closing) return closing;
         controller.abort();
         clearTimeout(timer);
         watcher.close();
-        await running;
-        db.close();
+        closing = (running ?? Promise.resolve()).finally(() => db.close());
+        return closing;
       },
     };
   } catch (error) {

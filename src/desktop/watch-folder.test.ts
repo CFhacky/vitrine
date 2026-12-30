@@ -1,4 +1,5 @@
-import { test } from "node:test";
+import { writeFileSync } from "node:fs";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { mkdtemp, mkdir, writeFile, rm, rename, unlink } from "node:fs/promises";
@@ -7,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { openLocalLibrary } from "./local-library.ts";
 import { watchFolder, type ScanResult } from "./watch-folder.ts";
 
-test("watched input reconciles a rename and missed changes across restart, retaining missing originals", async (t) => {
+async function fixture(t: TestContext, onReport?: () => void) {
   const root = await mkdtemp(join(tmpdir(), "vitrine-watch-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const output = join(root, "out"),
@@ -25,9 +26,17 @@ test("watched input reconciles a rename and missed changes across restart, retai
       output,
       source,
       "copy",
-      (r) => reports.push(r),
+      (r) => {
+        reports.push(r);
+        onReport?.();
+      },
       (e) => errors.push(e),
     );
+  return { output, source, bytes, reports, errors, open };
+}
+
+test("watched input reconciles a rename and missed changes across restart, retaining missing originals", async (t) => {
+  const { output, source, bytes, reports, errors, open } = await fixture(t);
   const active = await open();
   try {
     await active.rescan();
@@ -67,4 +76,42 @@ test("watched input reconciles a rename and missed changes across restart, retai
   } finally {
     db.close();
   }
+});
+
+test("a rescan requested at handoff waits for its own report", { timeout: 10000 }, async (t) => {
+  let ready!: () => void;
+  const first = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const { source, bytes, reports, errors, open } = await fixture(t, ready);
+  const watcher = await open();
+  try {
+    await first;
+    // Stay in the report's microtask turn, before the previous scan's
+    // cleanup. The new request must not resolve with the previous scan.
+    writeFileSync(join(source, "a.png"), bytes);
+    await watcher.rescan();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(
+      reports.slice(0, 2).map((r) => r.saved),
+      [0, 1],
+    );
+  } finally {
+    await watcher.close();
+  }
+});
+
+test("all concurrent closes wait until the in-flight scan has stopped", async (t) => {
+  const { reports, errors, open } = await fixture(t);
+  const watcher = await open();
+  let complete = false;
+  const first = watcher.close().then(() => {
+    complete = true;
+  });
+  await watcher.close();
+  assert.ok(complete);
+  await first;
+  assert.equal(watcher.rescan(), undefined);
+  assert.deepEqual(reports, []);
+  assert.deepEqual(errors, []);
 });
