@@ -1,8 +1,9 @@
 import { PDFDocument, PDFHexString, PDFName, type PDFImage } from "pdf-lib";
+import { printPlacement, type PrintPreset } from "./print-layout.ts";
 import { sniffImageMime } from "./image-probe.ts";
 
 export type PdfPage = { chapter?: string; bytes: Uint8Array; mime: string };
-export type PdfOptions = { title?: string; maxWidth?: number; jpegQuality?: number };
+export type PdfOptions = { title?: string; print?: PrintPreset; maxWidth?: number; jpegQuality?: number };
 export type JpegConverter = (bytes: Uint8Array, mime: string, options?: PdfOptions) => Promise<Uint8Array>;
 
 async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptions): Promise<Uint8Array> {
@@ -68,7 +69,7 @@ async function embedPageImage(
   return doc.embedJpg(jpg);
 }
 
-/** One image per page, page sized to the image. Public: Hopding/pdf-lib. */
+/** One image per page, page sized to the image unless a print preset is given. Public: Hopding/pdf-lib. */
 export async function chapterPdf(
   pages: PdfPage[],
   convertToJpeg: JpegConverter = browserToJpeg,
@@ -77,8 +78,9 @@ export async function chapterPdf(
   const doc = await PDFDocument.create();
   for (const page of pages) {
     const image = await embedPageImage(doc, page, convertToJpeg, options);
-    const sheet = doc.addPage([image.width, image.height]);
-    sheet.drawImage(image, { x: 0, y: 0, width: image.width, height: image.height });
+    const { sheetWidth, sheetHeight, draw } = printPlacement(image.width, image.height, options?.print);
+    const sheet = doc.addPage([sheetWidth, sheetHeight]);
+    sheet.drawImage(image, draw);
   }
   if (options?.title) doc.setTitle(options.title);
   const entries = pages.flatMap((page,index) => page.chapter ? [{index,label:page.chapter}] : []);

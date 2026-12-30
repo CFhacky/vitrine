@@ -1,3 +1,4 @@
+import { WAITING_KEY, readWaiting } from "./waiting-imports";
 import type { CabinetCopy } from "./backup";
 import { hasCabinetCommit, restoreEmptyCabinet, retireCabinetCommit } from "./cabinet-store";
 import { restoreEmptyJournal, undoJournalRestore } from "./import-journal";
@@ -94,19 +95,31 @@ async function recover(db: IDBDatabase) {
   return committed ? ("committed" as const) : ("rolled-back" as const);
 }
 
-export function recoverInterruptedRestore() {
-  // Wait for a live restoring tab before reading either database.
-  return navigator.locks
-    ? navigator.locks.request(LOCK, () => planStore(recover))
-    : planStore(recover);
+export async function recoverInterruptedRestore() {
+  // Opening another window may share the importer's lock. Only a pending
+  // rollback needs exclusivity. Recheck after reacquiring it.
+  if (!navigator.locks) return planStore(recover);
+  const pending = await navigator.locks.request(LOCK, { mode: "shared" }, () => planStore(loadPlan));
+  return pending ? navigator.locks.request(LOCK, () => planStore(recover)) : "none" as const;
+}
+
+export async function withImportAccess<T>(task: () => Promise<T>, exclusive = false) {
+  if (!navigator.locks) throw Error("Imports need a secure browser context with Web Locks.");
+  return navigator.locks.request(LOCK, { mode: exclusive ? "exclusive" : "shared", ifAvailable: true }, async lock => {
+    if (!lock) throw Error("Another tab is importing, restoring or clearing the cabinet. Try again shortly.");
+    if (await planStore(loadPlan)) throw Error("Reload to finish an interrupted restore before importing.");
+    return task();
+  });
 }
 
 export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) {
   if (!navigator.locks) throw Error("Restore needs a secure browser context with Web Locks.");
   await navigator.locks.request(LOCK, { ifAvailable: true }, async (lock) => {
-    if (!lock) throw Error("Another tab is restoring or checking the cabinet. Try again shortly.");
+    if (!lock) throw Error("Another tab is importing, restoring or checking the cabinet. Try again shortly.");
     await planStore(async (db) => {
       if (await loadPlan(db)) throw Error("Reload the cabinet to finish an interrupted restore.");
+      if (prefKeys.includes(WAITING_KEY) && readWaiting(localStorage.getItem(WAITING_KEY)).length)
+        throw Error("Restore requires an empty import queue. Use a fresh browser profile.");
       const id = crypto.randomUUID();
       const changes = [...new Set(prefKeys)]
         .map((key) => ({

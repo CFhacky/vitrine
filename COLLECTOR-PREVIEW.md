@@ -20,7 +20,7 @@ Open the database icon and select **Verify cabinet**. The check reconciles visib
 
 ## Waiting imports and reading
 
-Queue another chapter URL while a download runs. Each waiting entry keeps its own range. Move an entry first or remove it from the waiting list. Stop leaves waiting items paused. After reopening, select Resume queue to continue. A waiting entry leaves this list when it starts. Interrupting discovery before the source inventory is saved may require entering the active address again.
+Queue a URL or selected releases while another tab is importing in the same browser profile. Wait for the entry to appear before closing the tab. Each request keeps its range. You can move or remove waiting entries. One tab downloads at a time. Stop pauses the queue. If the owner closes during discovery, choose **Resume queue** in another tab. After an interruption check **Incomplete imports** for journaled chapters too. Use a secure context with Web Locks and allow site storage. Restore requires an empty queue and no active imports.
 
 Use + and - to zoom between 100% and 400%, 0 to reset and Shift with the arrow keys to pan. Smaller screens also expose zoom in Reading settings.
 
@@ -32,7 +32,7 @@ Drop a CBZ or ZIP onto the library, or choose Files. Use one series per archive.
 
 Enter a chapter address and use Preview releases. From and To accept printed identifiers such as 12.1, 12.10, 12B, Prologue 1 or Extra 2. An empty From begins at the pasted release. Select just the chapters you want. The preview reads a source list, with up to 500 releases per batch. It does not fetch page images. The completed flag comes from import history and can be stale. Use Verify cabinet to check for missing pages.
 
-If a tab closes before discovery finishes, open Waiting imports and resume. An offline discovery pauses the queue. Requests persist only when the browser allows local storage. Use one tab for importing or restoring a collection.
+If a tab closes before discovery finishes, open Waiting imports and resume. An offline discovery pauses the queue. Requests persist only when the browser allows local storage. Keep other tabs closed during a restore.
 
 Use the folder picker for local image trees. Review names, layout and selected chapters before saving. Limits are 4,096 files, 256 MiB per selected batch and 32 MiB or 48 megapixels per image. Original files on disk stay unchanged.
 
@@ -52,7 +52,7 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and nine Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and ten Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
@@ -62,7 +62,11 @@ For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 comp
 
 Set VITRINE_PAGES=5000 to run the larger benchmark with 100 titles and five browser restarts.
 
-New notes default to an original page. Choose **Joined page** for a note about the full image. Older notes whose temporary page IDs were already lost before upgrading remain searchable and exportable, but cannot be linked automatically.
+New notes default to an original page. Choose **Joined page** for a note about the full image. To recover a missing note, open its intended page and select **Notebook**. Choose the entry marked **Link to this page** or an unavailable bookmark. Confirm only if you recognize the destination. All references to the missing ID follow that page. Choose the relinked location and **Remove manual link** to reverse this. Split joined originals first if the link belongs to an embedded page.
+
+## Arrange and print a volume
+
+In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a position. Undo recent moves or return to library order. Apply the order and save the volume. Original files keep their library order. If the inventory changes, reopen the contact sheet to review it before exporting. PDF output defaults to the image dimensions. Choose A4 or Letter, orientation and minimum margins for printing. Check the estimated resolution before sending an export to a printer.
 
 ## Limits
 

@@ -1,0 +1,42 @@
+import { PageSizes } from "pdf-lib";
+
+export const MARGINS_MM = [0, 5, 10, 15, 20, 25] as const;
+export type PrintPreset = {
+  paper: "A4" | "Letter";
+  orientation: "portrait" | "landscape" | "auto";
+  marginMm: (typeof MARGINS_MM)[number];
+};
+
+export function isPrintPreset(value: unknown): value is PrintPreset {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const print = value as PrintPreset;
+  return (
+    (print.paper === "A4" || print.paper === "Letter") &&
+    ["portrait", "landscape", "auto"].includes(print.orientation) &&
+    MARGINS_MM.includes(print.marginMm)
+  );
+}
+
+// PDF user units are points (72 per inch). Only the sheet orientation changes.
+// The embedded artwork keeps its aspect ratio and all four edges.
+export function printPlacement(width: number, height: number, print?: PrintPreset) {
+  if (![width, height].every((n) => Number.isFinite(n) && n > 0))
+    throw Error("A page has invalid dimensions. Check its image before exporting.");
+  if (print === undefined) {
+    return { sheetWidth: width, sheetHeight: height, draw: { x: 0, y: 0, width, height }, ppi: 72 };
+  }
+  if (!isPrintPreset(print)) throw Error("Invalid PDF print settings.");
+  const landscape =
+    print.orientation === "landscape" || (print.orientation === "auto" && width > height);
+  const [short, long] = PageSizes[print.paper];
+  const [sheetWidth, sheetHeight] = landscape ? [long, short] : [short, long];
+  const margin = (print.marginMm * 72) / 25.4;
+  const scale = Math.min((sheetWidth - 2 * margin) / width, (sheetHeight - 2 * margin) / height);
+  const draw = {
+    x: (sheetWidth - width * scale) / 2,
+    y: (sheetHeight - height * scale) / 2,
+    width: width * scale,
+    height: height * scale,
+  };
+  return { sheetWidth, sheetHeight, draw, ppi: 72 / scale };
+}

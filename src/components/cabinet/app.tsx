@@ -1,6 +1,7 @@
 import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore } from "@/lib/restore-recovery";
-import { WAITING_KEY, readWaiting, enqueue, type WaitingImport } from "@/lib/waiting-imports";
+import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
+import { type WaitingImport } from "@/lib/waiting-imports";
 import { pageDigest } from "@/lib/page-digest";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
@@ -354,31 +355,24 @@ function ReadyCabinet() {
   const queueCount = waiting.length;
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
-  const discovering = useRef<WaitingImport | null>(null);
-  const pending = useRef<WaitingImport[]>([]);
-  const paused = useRef(false);
-  function changeQueue(rows: WaitingImport[]) {
-    pending.current = rows;
-    setWaiting(rows);
-    persistQueue(rows);
+  const [remoteActive, setRemoteActive] = useState(false);
+  function queueError(error: unknown) {
+    toast.error(errorMessage(error, "Could not update waiting imports."));
   }
-  function persistQueue(rows: WaitingImport[]) {
-    // Keep the request until IndexedDB has committed its chapter jobs. A reload
-    // during discovery must restore the active range ahead of waiting imports.
-    const saved = discovering.current ? [discovering.current, ...rows] : rows;
-    try { localStorage.setItem(WAITING_KEY, JSON.stringify(saved)); }
-    catch { toast.warning("Queue changes only apply in this tab. Storage unavailable."); }
-  }
-  function resumeNext() {
-    if (busy.current || !pending.current.length) return;
-    const [job,...rest] = pending.current;
-    discovering.current = job;
-    changeQueue(rest);
-    paused.current = false;
-    setShowImports(true);
-    setFromChapter(job.from);
-    setToChapter(job.to);
-    void runImport(job.url, job.selected, false, job);
+  async function processWaiting(job?: WaitingImport) {
+    try {
+      const result = await runWaiting(job, async request => {
+        setShowImports(true);
+        setFromChapter(request.from);
+        setToChapter(request.to);
+        const retain = await performImport(request.url, request.selected, false, request);
+        if (retain) return "retain";
+        return stopImport.current ? "stop" : "continue";
+      });
+      if (result === "queued") toast.message("Added to waiting imports.");
+      if (result === "duplicate") toast.message("Already queued.");
+      if (result === "busy") toast.message("An import is already running.");
+    } catch (error) { queueError(error); }
   }
   const busy = useRef(false);
 
@@ -421,12 +415,10 @@ function ReadyCabinet() {
 
   useEffect(() => {
     void bootCabinet();
-    try {
-      const rows = readWaiting(localStorage.getItem(WAITING_KEY));
-      pending.current = rows;
-      paused.current = rows.length > 0;
+    const unwatch = watchWaiting((rows, active) => {
       setWaiting(rows);
-    } catch { toast.warning("Saved import queue unavailable."); }
+      setRemoteActive(active);
+    }, () => toast.warning("Saved import queue unavailable."));
     setFramed(window.parent !== window);
     try {
       localStorage.removeItem(DISMISSED_KEY);
@@ -434,6 +426,7 @@ function ReadyCabinet() {
       // Ignore storage restrictions.
     }
     return () => {
+      unwatch();
       if (saveListener.current) window.removeEventListener("message", saveListener.current);
     };
   }, []);
@@ -943,33 +936,35 @@ function ReadyCabinet() {
         chaptersInRange([], parseRelease(range?.from ?? fromChapter), parseRelease(range?.to ?? toChapter));
       } catch (error) {
         toast.error(errorMessage(error, "Check the release range."));
-        if (range) {
-          discovering.current = null;
-          paused.current = true;
-          changeQueue([range,...pending.current]);
-        }
         return;
       }
     }
-    if (busy.current) {
-      try {
-        const updated = enqueue(pending.current, {url:next,from:fromChapter,to:toChapter});
-        if (updated === pending.current) { toast.message("Already queued."); return; }
-        changeQueue(updated);
-        toast.message("Queued " + updated.length + " waiting.");
-      } catch(error) { toast.error(errorMessage(error, "Could not queue chapter.")); }
+    // Repair and retry rely on existing journal records. Do not downgrade a
+    // repair into an ordinary import when another tab owns the worker.
+    if (repair || (explicitQueue && !range)) {
+      try { await runLocalImport(() => performImport(next, explicitQueue, repair)); }
+      catch (error) { queueError(error); }
       return;
     }
+    await processWaiting(range ?? {url:next, from:fromChapter, to:toChapter});
+  }
 
-    if (!pending.current.length) paused.current = false;
+  async function performImport(next: string, explicitQueue?: string[], repair = false, range?: WaitingImport) {
+    let journaled = false;
     busy.current = true;
     stopImport.current = false;
     const abortController = new AbortController();
     importAbortRef.current = abortController;
-    if ((!explicitQueue?.length || range?.selected) && /^https?:\/\//i.test(next)) {
-      discovering.current = range ?? {url: next, from: fromChapter, to: toChapter};
-      persistQueue(pending.current);
-    }
+    const discover = (address: string) => {
+      const cancel = AbortSignal.any([abortController.signal, AbortSignal.timeout(30_000)]);
+      cancel.throwIfAborted();
+      return Promise.race([
+        gatherPage({ data: { url: address }, signal: cancel }),
+        new Promise<never>((_, reject) => {
+          cancel.addEventListener("abort", () => reject(cancel.reason), { once: true });
+        }),
+      ]);
+    };
     if (next) setUrl(next);
     setImporting(true);
     setActiveChapters({});
@@ -994,8 +989,8 @@ function ReadyCabinet() {
       } else {
         const fromNum = parseRelease(range?.from ?? fromChapter);
         const toNum = parseRelease(range?.to ?? toChapter);
-        firstPage = await gatherPage({ data: { url: next } });
-        if (stopImport.current || abortController.signal.aborted) return;
+        firstPage = await discover(next);
+        if (stopImport.current || abortController.signal.aborted) return true;
         queue = resolveImportQueue(firstPage, fromNum, toNum);
         if (queue.length === 0) {
           setImportStatus("Nothing in range");
@@ -1005,8 +1000,8 @@ function ReadyCabinet() {
         }
       }
 
-      const seedPage = firstPage ?? (await gatherPage({ data: { url: queue[0] ?? next } }));
-      if (stopImport.current || abortController.signal.aborted) return;
+      const seedPage = firstPage ?? (await discover(queue[0] ?? next));
+      if (stopImport.current || abortController.signal.aborted) return true;
 
       const archive = await readImportArchive();
       const previous = new Map(archive.jobs.map(job => [canonicalPage(job.url), job]));
@@ -1048,10 +1043,7 @@ function ReadyCabinet() {
         });
       }
       await saveJobs([...plans.values()]);
-      if (discovering.current) {
-        discovering.current = null;
-        persistQueue(pending.current);
-      }
+      journaled = true;
       if (abortController.signal.aborted) return;
 
       const prefetched = new Map<string, Promise<GatherResult>>();
@@ -1217,17 +1209,12 @@ function ReadyCabinet() {
       else toast.success(summary);
     } catch (error) {
       if (!stopImport.current) {
-        if (discovering.current) {
-          paused.current = true;
-          const interrupted = discovering.current;
-          discovering.current = null;
-          changeQueue([interrupted,...pending.current]);
-        }
         const msg = errorMessage(error, "Could not import that address.");
         setImportStatus("Import failed");
         setImportDetail(msg);
         toast.error(msg);
       }
+      return !journaled;
     } finally {
       try {
         const { jobs } = await readImportArchive();
@@ -1237,21 +1224,19 @@ function ReadyCabinet() {
       }
       importAbortRef.current = null;
       busy.current = false;
-      if (discovering.current) {
-        const stopped = discovering.current;
-        discovering.current = null;
-        if (stopImport.current) changeQueue([stopped, ...pending.current]);
-        else persistQueue(pending.current);
-      }
       setActiveChapters({});
       setImporting(false);
-      if (!paused.current && !stopImport.current) resumeNext();
     }
   }
 
   gatherRef.current = (target) => runImport(target);
 
   async function importFiles(files: File[]) {
+    try { await runLocalImport(() => saveFiles(files)); }
+    catch (error) { queueError(error); }
+  }
+
+  async function saveFiles(files: File[]) {
     const books = files.filter(file => isBookArchive(file));
     if (books.length) {
       if (busy.current) { toast.message("Finish the active import before adding a book."); return; }
@@ -1277,7 +1262,6 @@ function ReadyCabinet() {
       } finally {
         busy.current = false;
         setImporting(false);
-        if (!paused.current && !stopImport.current) resumeNext();
       }
       files = files.filter(file => !isBookArchive(file));
       if (!files.length) return;
@@ -1325,10 +1309,15 @@ function ReadyCabinet() {
     if (skipped > 0) toast.error(`${skipped} file${skipped === 1 ? "" : "s"} skipped.`);
   }
 
-  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: string): Promise<NamedFile[]> {
+  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: Chapter[]): Promise<NamedFile[]> {
+    // A stored chapter can span multiple source URLs. Keep Studio's exact
+    // boundaries and page order, including custom placements.
+    const placements = new Map<string, Chapter>();
+    for (const chapter of assembly ?? [])
+      for (const page of chapter.pieces) placements.set(page.id, chapter);
     const groups = new Map<string, Piece[]>();
     for (const piece of list) {
-      const key = `${piece.shelfId}\n${piece.sourcePage || piece.id}`;
+      const key = placements.get(piece.id)?.key ?? `${piece.shelfId}\n${piece.sourcePage || piece.id}`;
       const group = groups.get(key);
       if (group) group.push(piece);
       else groups.set(key, [piece]);
@@ -1338,16 +1327,17 @@ function ReadyCabinet() {
 
     let sequence = 0;
     for (const [key, group] of groups) {
-      const ordered = [...group].sort((a, b) => {
+      const chapter = placements.get(group[0].id);
+      const ordered = chapter ? group : [...group].sort((a, b) => {
         const left = pageIndex(a.title);
         const right = pageIndex(b.title);
         if (left !== null && right !== null && left !== right) return left - right;
         return a.order - b.order || a.savedAt - b.savedAt;
       });
-      const source = key.split("\n").slice(1).join("\n");
+      const source = chapter?.sourcePage ?? key.split("\n").slice(1).join("\n");
       const series = shelfNames.get(ordered[0]?.shelfId ?? "") || fallbackSeries;
-      const number = chapterNumber(source, ordered[0]?.title ?? "");
-      const folder = (assembly ? String(++sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, chapterLabel(source, ordered[0]?.title) ?? chapterLabelFromUrl(source));
+      const number = chapter ? chapter.number : chapterNumber(source, ordered[0]?.title ?? "");
+      const folder = (assembly ? String(++sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, chapter?.label ?? chapterLabel(source, ordered[0]?.title) ?? chapterLabelFromUrl(source));
       const manifestPages: ManifestPage[] = [];
 
       for (let index = 0; index < ordered.length; index += 1) {
@@ -1425,7 +1415,7 @@ function ReadyCabinet() {
       " selected chapters have unresolved imports. Export available pages anyway?");
   }
 
-  async function openSave(list: Piece[], label: string, assembly?: string) {
+  async function openSave(list: Piece[], label: string, assembly?: Chapter[]) {
     if (!allowPartialExport(list)) return;
     let files: NamedFile[];
     try {
@@ -1462,7 +1452,7 @@ function ReadyCabinet() {
     window.addEventListener("message", onMessage);
   }
 
-  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: Chapter[]; title: string }) {
+  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: Chapter[]; title: string; print?: PdfOptions["print"] }) {
     const chosen = volume ? volume.chapters.map(ch => ({...ch,seriesName:volume.title})) : allChapters
       .filter((item) => chosenKeys.has(item.key))
       .sort((a, b) => {
@@ -1504,7 +1494,7 @@ function ReadyCabinet() {
           toast.message("Selected chapters have no stored pages.");
           return;
         }
-        const pdf = await chapterPdf(pages, undefined, {...options, title: volume?.title ?? chosen[0]?.seriesName});
+        const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title: volume?.title ?? chosen[0]?.seriesName});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
         const fileName = volume ? safeSegment(volume.title) + ".pdf" :
@@ -2045,7 +2035,7 @@ function ReadyCabinet() {
               <div className="flex flex-wrap gap-2">
                 <Button type="submit" disabled={folderBusy} className="min-w-28">
                   {importing ? <Loader2 className="size-4 motion-safe:animate-spin" /> : null}
-                  {importing ? "Queue" : "Import"}
+                  {importing || remoteActive ? "Queue" : "Import"}
                 </Button>
                 {importing ? (
                   <Button
@@ -2054,7 +2044,6 @@ function ReadyCabinet() {
                     onClick={() => {
                       stopImport.current = true;
                       importAbortRef.current?.abort();
-                      paused.current = true;
                       setImportStatus("Stopping…");
                     }}
                   >
@@ -2074,8 +2063,6 @@ function ReadyCabinet() {
                         onClick={() => {
                           stopImport.current = true;
                           importAbortRef.current?.abort();
-                          changeQueue([]);
-                          paused.current = false;
                           setConfirmClearAll(false);
                           dismissedRef.current.clear();
                           undoStack.current = [];
@@ -2087,7 +2074,7 @@ function ReadyCabinet() {
                           setFailedChapters([]);
                           setImportStatus("");
                           setImportDetail("");
-                          void clearAllPieces().then(clearAllQuarantined).then(() => toast.success("Cleared cabinet.")).catch(error => toast.error(errorMessage(error, "Could not finish clearing the cabinet.")));
+                          void clearWithQueue(() => clearAllPieces().then(clearAllQuarantined)).then(() => toast.success("Cleared cabinet.")).catch(error => toast.error(errorMessage(error, "Could not finish clearing the cabinet.")));
                         }}
                       >
                         Confirm clear
@@ -2140,6 +2127,7 @@ function ReadyCabinet() {
                   {importStatus
                     ? `${importStatus}${importDetail ? ` — ${importDetail}` : ""}`
                     : "Imports from this chapter through the end of the series, skipping credits and saved chapters."}
+                  {remoteActive && !importing ? " Another tab is importing." : ""}
                   {queueCount > 0 ? ` (${queueCount} queued)` : ""}
                 </p>
               </div>
@@ -2160,14 +2148,14 @@ function ReadyCabinet() {
           <section aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
-              {!importing && !folderBusy && <Button onClick={resumeNext}>Resume queue</Button>}
+              {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}
             </div>
             {waiting.map((job,i)=>(
               <div key={i} className="flex flex-wrap items-center gap-2 py-1">
                 <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
                 <span>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
-                {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>changeQueue([job,...waiting.filter((_,n)=>n!==i)])}>Move first</Button>}
-                <Button tone="quiet" aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>changeQueue(waiting.filter((_,n)=>n!==i))}>Remove</Button>
+                {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first").catch(queueError)}>Move first</Button>}
+                <Button tone="quiet" aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"remove").catch(queueError)}>Remove</Button>
               </div>
             ))}
           </section>
@@ -2282,8 +2270,8 @@ function ReadyCabinet() {
                 </select>
               )}
               {fullLibrary.length > 0 && <Studio series={fullLibrary} busy={makingPdf || importing || folderBusy}
-                onPdf={(chapters,title) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title})}
-                onSave={(chapters,title) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,title)}
+                onPdf={(chapters,title,print) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title,print})}
+                onSave={(chapters,title) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,chapters)}
               />}
               <div className="vt-modes">
                 <button type="button" aria-label="Gallery view" title="Gallery view" aria-pressed={showGallery} onClick={() => changeView(true)}><LayoutGrid size={19}/></button>

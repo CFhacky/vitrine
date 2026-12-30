@@ -4,12 +4,14 @@ import { useState } from "react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter, Series } from "@/lib/library";
 import {
-  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, STUDIO_KEY, type Volume,
+  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, setPageOrder, STUDIO_KEY, type Volume,
 } from "@/lib/studio";
 import { Button } from "./button";
+import { PrintSettings } from "./print-settings";
+import { ContactSheet } from "./contact-sheet";
 import "./studio.css";
 
-type Output = (chapters: Chapter[], title: string) => void | Promise<void>;
+type Output = (chapters: Chapter[], title: string, print?: Volume["print"]) => void | Promise<void>;
 
 export function Studio({series, busy, onPdf, onSave}: {
   series: Series[];
@@ -28,7 +30,7 @@ export function Studio({series, busy, onPdf, onSave}: {
   const active = series.find(s => s.shelfId === project.shelfId);
   const selected = new Set(project.items.map(i => i.key));
   const matching = active?.chapters.filter(ch => ch.label.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
-  const { rows, pages, missing, chapters } = resolveVolume(project, active);
+  const { rows, pages, missing, conflicts, chapters } = resolveVolume(project, active);
   const ready = !!project.title.trim() && chapters.length > 0 && !busy;
 
   function load(next: Volume) {
@@ -91,7 +93,7 @@ export function Studio({series, busy, onPdf, onSave}: {
   function exportVolume(callback: Output) {
     if (!ready) return;
     setOpen(false);
-    void callback(chapters,project.title.trim());
+    void callback(chapters,project.title.trim(),project.print);
   }
 
   return <Dialog.Root open={open} onOpenChange={show}>
@@ -155,15 +157,19 @@ export function Studio({series, busy, onPdf, onSave}: {
               <span>{rows.length} chapters · {pages} pages</span>
             </div>
             {missing > 0 && <p role="alert">Restore or remove {missing} missing chapters before export.</p>}
+            {conflicts > 0 && <p role="alert">Pages changed. Review each flagged chapter in Pages before exporting.</p>}
             <ol className="vs-list" aria-label="Volume order">
               {!rows.length && <li>Add chapters to set the reading order.</li>}
-              {rows.map(({item,chapter,page}, index) => {
+              {rows.map(({item,source,chapter,page}, index) => {
                 const cover = chapter && pieceObjectUrl(chapter.pieces[0].id);
                 return <li className="vs-entry" key={item.key}>
                   {cover && <img src={cover} alt="" loading="lazy"/>}
                   <div><strong>{item.label}</strong>
-                    <small>{chapter ? "p. " + page + " · " + chapter.pieces.length + " pp." : "Missing"}</small>
+                    <small>{chapter ? "p. " + page + " · " + chapter.pieces.length + " pp." : source ? "Review order" : "Missing"}</small>
+                    {chapter && item.pageOrder && <small>Custom order</small>}
                   </div>
+                  {source && <ContactSheet source={source} chapter={chapter}
+                    apply={ids => edit(setPageOrder(project, source, ids))} />}
                   <button disabled={!index} aria-label={"Move " + item.label + " up"}
                     onClick={() => edit(moveChapter(project,index,-1))}><ArrowUp size={17}/></button>
                   <button disabled={index === rows.length-1} aria-label={"Move " + item.label + " down"}
@@ -175,6 +181,8 @@ export function Studio({series, busy, onPdf, onSave}: {
             </ol>
           </section>
         </div>
+        <PrintSettings chapters={chapters} print={project.print}
+          onChange={print => edit({...project,print})}/>
         <p role="status">{note || (!writable ? "Storage unavailable" : draft ? "Unsaved changes" : "Exports use the latest available pages.")}</p>
         <footer>
           <Button tone="quiet" disabled={!writable || !project.title.trim() || !rows.length} onClick={save}>Save volume</Button>

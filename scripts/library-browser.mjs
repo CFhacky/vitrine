@@ -156,8 +156,10 @@ try {
         for (let n = 1; n <= 8; n++)
           for (let j = 1; j <= 6; j++) {
             const id = [s, n, j].join("-");
+            // Distinct dimensions let us check the physical PDF order.
+            canvas.width = 240 + j;
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
-            ctx.fillRect(0, 0, 240, 360);
+            ctx.fillRect(0, 0, canvas.width, 360);
             ctx.fillStyle = "white";
             ctx.font = "16px serif";
             ctx.fillText(id, 20, 55);
@@ -173,7 +175,7 @@ try {
                 "https://example.org/comic/book" + s + "-chapter-" + n + "/",
               imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".png",
               host: "example.org",
-              width: 240,
+              width: canvas.width,
               height: 360,
               mime: "image/png",
               bytes: blob.size,
@@ -234,7 +236,38 @@ try {
   await button(p, "Add Chapter 1").click();
   await button(p, "Add Chapter 2").click();
   await button(p, "Move Chapter 2 up").click();
+  const beforeStudio = await snapshot(p);
+  const arrange = "Arrange pages in Chapter 2";
+  await p.setViewportSize({width:320,height:720});
+  await button(p, arrange).click();
+  await button(p, "Page 3, original 3").click();
+  assert.ok(await p.locator(".vs-sheet").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button(p, "Earlier").click();
+  await button(p, "Page 2, original 3").waitFor();
+  await button(p, "Undo").click();
+  await button(p, "Page 3, original 3").waitFor();
+  await p.getByLabel("Position", { exact:true }).fill("1");
+  await button(p, "Move").click();
+  await button(p, "Page 1, original 3").waitFor();
+  await button(p, "Apply order").click();
+  await p.getByLabel("PDF paper").selectOption("Letter");
+  await p.getByLabel("Orientation").selectOption("landscape");
+  await p.getByLabel("Minimum margin").selectOption("15");
+  await p.getByText(/Lowest estimated resolution 49 ppi/).waitFor();
+  assert.ok(await p.locator(".vs-window").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await p.setViewportSize({width:1280,height:844});
+  await button(p, arrange).click();
+  await button(p, "Library order").click();
+  await button(p, "Page 1, original 1").waitFor();
+  await button(p, "Cancel").click();
   await button(p, "Save volume").click();
+  const orderedIds = [3,1,2,4,5,6].map(j => "1-2-" + j);
+  assert.deepEqual(JSON.parse((await snapshot(p)).studio)[0].items[0].pageOrder, orderedIds);
+  await p.reload();
+  await button(p, "Studio").click();
+  await button(p, arrange).click();
+  await button(p, "Page 1, original 3").waitFor();
+  await button(p, "Cancel").click();
   await button(p, "Save files").click();
   await button(p, "Pack CBZ").click();
   const [cbz] = await Promise.all([
@@ -250,6 +283,13 @@ try {
   const manifest = JSON.parse(await zip.file(/manifest\.json$/)[0].async("string"));
   assert.deepEqual(manifest.chapters.map(c => c.number),[2,1]);
   assert.ok(manifest.chapters[0].folder.startsWith("0001-"));
+  const expected = orderedIds.map(id =>
+    Buffer.from(beforeStudio.pages.find(row => row.id === id).digest).toString("hex"));
+  const { createHash } = await import("node:crypto");
+  assert.deepEqual(manifest.chapters[0].pages.map(row => row.sha256), expected);
+  assert.deepEqual(await Promise.all(manifest.chapters[0].pages.map(async row =>
+    createHash("sha256").update(await zip.file(row.file).async("nodebuffer")).digest("hex"))), expected);
+  assert.deepEqual((await snapshot(p)).pages, beforeStudio.pages);
   const imported = await freshCabinet();
   await imported.locator('input[accept*=".cbz"]').setInputFiles(book);
   await imported.locator(".vt-volume").first().waitFor();
@@ -309,6 +349,54 @@ try {
     await restored.locator("html").getAttribute("data-theme"),
     "midnight",
   );
+  await button(restored, "Studio").click();
+  await button(restored, arrange).click();
+  await button(restored, "Page 1, original 3").waitFor();
+  await button(restored, "Cancel").click();
+  // Simulate a browser without a writable file picker. Capture its actual download.
+  await restored.evaluate(() => {
+    window.showSaveFilePicker = async () => { throw new Error("Use download"); };
+  });
+  const { PDFDocument } = await import("pdf-lib");
+  async function readStudioPdf() {
+    const [pdf] = await Promise.all([
+      restored.waitForEvent("download"),
+      button(restored, "Export PDF").click(),
+    ]);
+    return PDFDocument.load(await readFile(await pdf.path()));
+  }
+  assert.equal(await restored.getByLabel("PDF paper").inputValue(), "Letter");
+  assert.equal(await restored.getByLabel("Orientation").inputValue(), "landscape");
+  assert.equal(await restored.getByLabel("Minimum margin").inputValue(), "15");
+  const printed = await readStudioPdf();
+  assert.equal(printed.getPageCount(), 12);
+  for (const sheet of printed.getPages())
+    assert.deepEqual(sheet.getSize(), { width: 792, height: 612 });
+  console.log("PASS Studio Letter landscape preset restored with 15 mm margin and 12 physical sheets.");
+  await button(restored, "Studio").click();
+  await restored.getByLabel("PDF paper").selectOption("image");
+  await button(restored, "Save volume").click();
+  const doc = await readStudioPdf();
+  assert.deepEqual(doc.getPages().map(page => page.getWidth()),
+    [243,241,242,244,245,246,241,242,243,244,245,246]);
+  console.log("PASS mobile contact sheet, undo, cancel, saved placements, CBZ byte order, fresh restore and PDF page order.");
+  // Change just one placement in a test copy. Never silently omit the
+  // new page or publish the custom sequence against the wrong inventory.
+  await restored.evaluate(() => {
+    const projects = JSON.parse(localStorage.getItem("vitrine-studio-v1"));
+    projects[0].items[0].pageOrder[0] = "missing-page";
+    localStorage.setItem("vitrine-studio-v1", JSON.stringify(projects));
+  });
+  await button(restored, "Studio").click();
+  await restored.getByText("Review order", { exact: true }).waitFor();
+  assert.ok(await button(restored, "Save files").isDisabled());
+  assert.ok(await button(restored, "Export PDF").isDisabled());
+  await button(restored, arrange).click();
+  await button(restored, "Apply order").click();
+  assert.ok(await button(restored, "Export PDF").isEnabled());
+  await button(restored, "Save volume").click();
+  assert.equal(JSON.parse((await snapshot(restored)).studio)[0].items[0].pageOrder, undefined);
+  await button(restored, "Close Studio").click();
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();
   assert.deepEqual(errors, []);

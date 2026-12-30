@@ -38,6 +38,7 @@ function invalidPage(value: unknown, seen = new Set<object>(), depth = 0): strin
   if (value.tags !== undefined && (!Array.isArray(value.tags) || value.tags.some(t => typeof t !== "string"))) return "tags";
   if (!(value.blob instanceof Blob)) return "image blob";
   if (value.joinedIds !== undefined && (!Array.isArray(value.joinedIds) || value.joinedIds.some(id => !text(id)))) return "joined page IDs";
+  if (value.relinkedIds !== undefined && (!Array.isArray(value.relinkedIds) || value.relinkedIds.some(id => !text(id)))) return "relinked page IDs";
   if (value.originals !== undefined && (!Array.isArray(value.originals) ||
     value.originals.some(original => invalidPage(original,seen,depth+1)))) return "stitched originals";
   const previous = value.imageHistory;

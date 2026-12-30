@@ -15,6 +15,11 @@ export function pageTargets(piece: Piece) {
       seen.add(id);
       targets.push({ id, label: prefix + "Previous join " + (i + 1) });
     });
+    row.relinkedIds?.forEach((id, i) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      targets.push({ id, label: prefix + "Relinked page " + (i + 1) });
+    });
     row.originals?.forEach((child, i) => {
       const name =
         prefix + (i === 0 ? "Top original" : i === 1 ? "Bottom original" : "Original " + (i + 1));
@@ -28,7 +33,8 @@ export function pageTargets(piece: Piece) {
 export function pageIndex(pieces: Piece[]) {
   const index = new Map<string, string>();
   for (const piece of pieces) {
-    if (!piece.originals?.length && !piece.joinedIds?.length) continue;
+    if (!piece.originals?.length && !piece.joinedIds?.length && !piece.relinkedIds?.length)
+      continue;
     for (const { id } of pageTargets(piece)) {
       if (id !== piece.id) index.set(id, index.has(id) ? id : piece.id);
     }
@@ -41,6 +47,26 @@ export function pageIndex(pieces: Piece[]) {
 export function restoreTargets(first: Piece, joined: Piece): Piece {
   return {
     ...first,
+    ...(joined.relinkedIds?.length
+      ? { relinkedIds: [...new Set([...(first.relinkedIds ?? []), ...joined.relinkedIds])] }
+      : {}),
     joinedIds: [...new Set([...(first.joinedIds ?? []), joined.id, ...(joined.joinedIds ?? [])])],
   };
+}
+
+// Manual links belong to the displayed page. A split carries them to its
+// first original, independently of the permanent aliases for previous joins.
+export function editPageLink<T extends Piece>(page: T, id: string, unlink: boolean): T {
+  const existing = page.relinkedIds ?? [];
+  if (unlink) {
+    if (!existing.includes(id)) throw Error("This link changed. Reload the cabinet.");
+    const next = { ...page };
+    next.relinkedIds = existing.filter((key) => key !== id);
+    if (!next.relinkedIds.length) delete next.relinkedIds;
+    return next;
+  }
+  if (!id.trim() || pageTargets(page).some((target) => target.id === id)) {
+    throw Error("The page ID is invalid or already linked. Reload the cabinet.");
+  }
+  return { ...page, relinkedIds: [...existing, id] };
 }

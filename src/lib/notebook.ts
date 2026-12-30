@@ -45,12 +45,24 @@ export function readNotes(storage: Pick<Storage, "getItem">): ReadingNote[] {
   return rows;
 }
 
+// Reject duplicate IDs and stale edits. Never discard a second note just
+// because an older backup associated it with the same page.
+export function sameNote(rows: ReadingNote[], id: string, expected?: ReadingNote) {
+  const found = rows.filter((note) => note.id === id);
+  return found.length <= 1 && JSON.stringify(found[0]) === JSON.stringify(expected);
+}
+
 export function saveNote(
   storage: Pick<Storage, "getItem" | "setItem">,
   pageId: string,
   note: ReadingNote | null,
+  expected?: ReadingNote | null,
 ) {
-  const next = readNotes(storage).filter((row) => row.id !== pageId);
+  const rows = readNotes(storage);
+  if (expected !== undefined && !sameNote(rows, pageId, expected ?? undefined)) {
+    throw Error("The saved note has changed. Check the notebook before editing.");
+  }
+  const next = rows.filter((row) => row.id !== pageId);
   if (note) next.unshift(note);
   storage.setItem(NOTEBOOK_KEY, JSON.stringify(next));
   return next;

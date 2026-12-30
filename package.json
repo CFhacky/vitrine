@@ -11,7 +11,7 @@
     "test": "node --experimental-strip-types --test src/lib/*.test.ts src/server/*.test.ts",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "test:browser": "node scripts/import-regression.mjs && node scripts/library-browser.mjs && node scripts/book-browser.mjs && node scripts/notebook-browser.mjs && node scripts/audit-browser.mjs && node scripts/metadata-browser.mjs && node scripts/journal-browser.mjs && node scripts/restore-browser.mjs && node scripts/stitch-browser.mjs",
+    "test:browser": "node scripts/import-regression.mjs && node scripts/queue-browser.mjs && node scripts/library-browser.mjs && node scripts/book-browser.mjs && node scripts/notebook-browser.mjs && node scripts/audit-browser.mjs && node scripts/metadata-browser.mjs && node scripts/journal-browser.mjs && node scripts/restore-browser.mjs && node scripts/stitch-browser.mjs",
     "verify": "npm run typecheck && npm test && npm run build && npm run test:browser"
   },
   "dependencies": {

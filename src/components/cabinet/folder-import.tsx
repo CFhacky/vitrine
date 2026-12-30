@@ -1,3 +1,4 @@
+import { runLocalImport } from "@/lib/import-coordinator";
 import * as Dialog from "@radix-ui/react-dialog";
 import { FolderOpen, X } from "lucide-react";
 import { MAX_IMAGE, validatePage } from "@/lib/book-import";
@@ -100,7 +101,7 @@ export function FolderImport({
       const books = await prepareFolder(plan, abort.signal, setDone);
       abort.signal.throwIfAborted();
       setStage("saving");
-      const { saved, skipped } = await saveFolder(books);
+      const { saved, skipped } = await runLocalImport(() => saveFolder(books));
       setPlan(null);
       selection.current = [];
       setNotice(

@@ -63,18 +63,11 @@ try {
       const url = new URL(route.request().url());
       if (
         url.origin !== origin ||
-        !(
-          url.pathname === "/" ||
-          /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname)
-        )
+        !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
       )
         return route.abort();
       return route.fulfill({
-        path: join(
-          dir,
-          "dist",
-          url.pathname === "/" ? "index.html" : url.pathname,
-        ),
+        path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
       });
     });
     await page.goto(origin);
@@ -102,11 +95,7 @@ try {
       requests.push(urls);
       const frames = urls.map((url, index) => {
         const bad = fault === "error" && index === 2 && requests.length === 1;
-        const body = bad
-          ? Buffer.alloc(0)
-          : url.endsWith("/0.png")
-            ? credit
-            : ordinary;
+        const body = bad ? Buffer.alloc(0) : url.endsWith("/0.png") ? credit : ordinary;
         const header = Buffer.from(
           JSON.stringify({
             index,
@@ -122,10 +111,7 @@ try {
       });
       const data = Buffer.concat(frames);
       return route.fulfill({
-        body:
-          fault === "truncated" && requests.length === 1
-            ? data.subarray(0, -15)
-            : data,
+        body: fault === "truncated" && requests.length === 1 ? data.subarray(0, -15) : data,
       });
     });
     const waitForCounts = async (state, count, held) => {
@@ -142,14 +128,9 @@ try {
               const db = await request(indexedDB.open("vitrine-imports"));
               const cabinet = await request(indexedDB.open("vitrine"));
               try {
-                const jobs = await request(
-                  db.transaction("jobs").objectStore("jobs").getAll(),
-                );
+                const jobs = await request(db.transaction("jobs").objectStore("jobs").getAll());
                 const quarantine = await request(
-                  db
-                    .transaction("quarantine")
-                    .objectStore("quarantine")
-                    .count(),
+                  db.transaction("quarantine").objectStore("quarantine").count(),
                 );
                 const saved = await request(
                   cabinet.transaction("pieces").objectStore("pieces").count(),
@@ -189,34 +170,27 @@ try {
       to: "",
     }));
     await page.evaluate(
-      (jobs) =>
-        localStorage.setItem("vitrine-waiting-v1", JSON.stringify(jobs)),
+      (jobs) => localStorage.setItem("vitrine-waiting-v1", JSON.stringify(jobs)),
       offlineJobs,
     );
     await page.reload();
     await button("Resume queue").click();
-    await page.waitForFunction(() =>
-      document.body.textContent.includes("Import failed"),
-    );
+    await page.waitForFunction(() => document.body.textContent.includes("Import failed"));
     await button("Resume queue").waitFor();
     assert.deepEqual(
-      await page.evaluate(() =>
-        JSON.parse(localStorage.getItem("vitrine-waiting-v1")),
-      ),
+      await page.evaluate(() => JSON.parse(localStorage.getItem("vitrine-waiting-v1"))),
       offlineJobs,
     );
     await page
       .getByRole("button", { name: /^Remove item / })
       .first()
       .click();
+    await page.getByRole("button", { name: /^Remove item 2,/ }).waitFor({ state: "hidden" });
     await page.getByRole("button", { name: /^Remove item / }).click();
-    console.log(
-      "PASS offline discovery paused and preserved both queued jobs.",
-    );
+    await page.getByRole("region", { name: "Waiting imports" }).waitFor({ state: "hidden" });
+    console.log("PASS offline discovery paused and preserved both queued jobs.");
     const stalled = "https://example.org/comic/ash-chapter-12.10/";
-    await page
-      .locator("#page-url")
-      .fill("https://example.org/comic/ash-chapter-12.1/");
+    await page.locator("#page-url").fill("https://example.org/comic/ash-chapter-12.1/");
     await page.locator("#from-chapter").fill("12.10");
     await page.locator("#to-chapter").fill("13");
     await button("Preview releases").click();
@@ -233,27 +207,22 @@ try {
     const recovered = page.getByRole("region", { name: "Waiting imports" });
     await recovered.waitFor();
     assert.deepEqual(
-      await page.evaluate(
-        () =>
-          JSON.parse(localStorage.getItem("vitrine-waiting-v1"))[0].selected,
-      ),
+      await page.evaluate(() => JSON.parse(localStorage.getItem("vitrine-waiting-v1"))[0].selected),
       [stalled],
     );
     await page.getByRole("button", { name: /^Remove item / }).click();
-    console.log(
-      "PASS release selection and recovery preserved only 12.10, no images fetched.",
-    );
+    await page.getByRole("region", { name: "Waiting imports" }).waitFor({ state: "hidden" });
+    console.log("PASS release selection and recovery preserved only 12.10, no images fetched.");
     await page.locator("#page-url").fill(stalled);
     await page.locator("#from-chapter").fill("12.10");
     await page.locator("#to-chapter").fill("13A");
     await button("Import").click();
     await button("Stop").waitFor();
-    await page
-      .locator("#page-url")
-      .fill("https://example.org/comic/ash-chapter-13/");
+    await page.locator("#page-url").fill("https://example.org/comic/ash-chapter-13/");
     await page.locator("#from-chapter").fill("13");
     await page.locator("#to-chapter").fill("14");
     await button("Queue").click();
+    await page.getByRole("button", { name: /Remove item .*ash-chapter-13/ }).waitFor();
     await page.reload();
     const interrupted = page.getByRole("region", { name: "Waiting imports" });
     await interrupted.waitFor();
@@ -265,19 +234,14 @@ try {
       .getByRole("button", { name: /^Remove item / })
       .first()
       .click();
+    await page.getByRole("button", { name: /^Remove item 2,/ }).waitFor({ state: "hidden" });
     await page.getByRole("button", { name: /^Remove item / }).click();
+    await page.getByRole("region", { name: "Waiting imports" }).waitFor({ state: "hidden" });
     await page.locator("#from-chapter").fill("");
     await page.locator("#to-chapter").fill("");
-    console.log(
-      "PASS interrupted discovery retained active and waiting ranges in order.",
-    );
-    await page
-      .locator("#page-url")
-      .fill("https://example.org/comic/ash-chapter-1/");
-    await page
-      .locator("form")
-      .getByRole("button", { name: "Import", exact: true })
-      .click();
+    console.log("PASS interrupted discovery retained active and waiting ranges in order.");
+    await page.locator("#page-url").fill("https://example.org/comic/ash-chapter-1/");
+    await page.locator("form").getByRole("button", { name: "Import", exact: true }).click();
     const retry = page.getByRole("button", { name: "Retry", exact: true });
     await retry.waitFor();
     await waitForCounts("incomplete", 4, 1);
@@ -292,9 +256,7 @@ try {
       "https://example.org/ash/" + (fault === "error" ? 2 : 5) + ".png",
     ]);
     await page.reload();
-    const review = page
-      .locator("details")
-      .filter({ hasText: "Held for review" });
+    const review = page.locator("details").filter({ hasText: "Held for review" });
     await review.locator("summary").click();
     await review.getByRole("button", { name: "Restore", exact: true }).click();
     await waitForCounts("complete", 6, 0);
@@ -310,17 +272,12 @@ try {
         });
         try {
           return await new Promise((resolve, reject) => {
-            const tx = db.transaction(
-              "pieces",
-              target ? "readwrite" : "readonly",
-            );
+            const tx = db.transaction("pieces", target ? "readwrite" : "readonly");
             const store = tx.objectStore("pieces");
             const request = store.getAll();
             request.onsuccess = () => {
               if (!target) return;
-              const match = request.result.find(
-                (row) => row.imageUrl === target,
-              );
+              const match = request.result.find((row) => row.imageUrl === target);
               if (!match) return tx.abort();
               store.delete(match.id);
             };
@@ -390,29 +347,22 @@ try {
     });
     await page.reload();
     await page.getByRole("button", { name: /^Move first,/ }).click();
+    await page.getByRole("button", { name: /Remove item 1, .*ash-chapter-2/ }).waitFor();
     await page.reload();
     const waiting = page.getByRole("region", { name: "Waiting imports" });
     await waiting.waitFor();
-    assert.match(
-      await waiting.innerText(),
-      /ash-chapter-2[\s\S]*2 to 3[\s\S]*ash-chapter-1/,
-    );
+    assert.match(await waiting.innerText(), /ash-chapter-2[\s\S]*2 to 3[\s\S]*ash-chapter-1/);
     await page
       .getByRole("button", { name: /^Remove item / })
       .first()
       .click();
+    await page.getByRole("button", { name: /^Remove item 2,/ }).waitFor({ state: "hidden" });
     await button("Resume queue").click();
     await waiting.waitFor({ state: "hidden" });
-    await page.waitForFunction(
-      () => localStorage.getItem("vitrine-waiting-v1") === "[]",
-    );
-    await page.waitForFunction(() =>
-      document.body.textContent.includes("Import finished"),
-    );
+    await page.waitForFunction(() => localStorage.getItem("vitrine-waiting-v1") === "[]");
+    await page.waitForFunction(() => document.body.textContent.includes("Import finished"));
     assert.equal(requests.length, 3);
-    console.log(
-      "PASS queued ranges, reorder, reload and resume without duplicate image requests.",
-    );
+    console.log("PASS queued ranges, reorder, reload and resume without duplicate image requests.");
     assert.deepEqual(errors, []);
     await page.close();
     console.log(

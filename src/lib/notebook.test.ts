@@ -64,3 +64,20 @@ test("stitched notes use durable original IDs in reading order", () => {
   assert.deepEqual(noteSources({ id:"outer", originals:[joined,{ id:"footer" }] }),
     { leaves:["top","bottom","footer"], joins:["outer","join"] });
 });
+
+test("stale edits and ambiguous note IDs cannot overwrite another observation", () => {
+  const newer = { ...page, text: "Another tab" };
+  let raw = JSON.stringify([newer]);
+  const storage = {
+    getItem: () => raw,
+    setItem: (_key: string, value: string) => {
+      raw = value;
+    },
+  };
+  assert.throws(() => saveNote(storage, page.id, null, page));
+  assert.throws(() => saveNote(storage, page.id, page, null));
+  assert.deepEqual(readNotes(storage), [newer]);
+  raw = JSON.stringify([newer, page]);
+  assert.throws(() => saveNote(storage, page.id, page, newer));
+  assert.deepEqual(readNotes(storage), [newer, page]);
+});

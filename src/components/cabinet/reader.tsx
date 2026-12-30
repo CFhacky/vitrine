@@ -59,6 +59,8 @@ export function ReadView({
   const [hidden, setHidden] = useState(false);
   const [settings, setSettings] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const layout = useRef<HTMLSelectElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const scrollCursor = useRef<string | null>(null);
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
@@ -115,6 +117,23 @@ export function ReadView({
     else if (delta > 0) onNextChapter();
     else onPrevChapter();
   }
+  function dismissSettings() {
+    setSettings(false);
+    settingsButton.current?.focus({ preventScroll: true });
+  }
+  function canTurnByTouch(node: HTMLDivElement) {
+    return !settings && !scrolling && zoom === 100 && (window.visualViewport?.scale ?? 1) <= 1 &&
+      node.scrollWidth <= node.clientWidth;
+  }
+
+  useLayoutEffect(() => {
+    stage.current?.focus({ preventScroll: true });
+  }, [hidden]);
+
+  useLayoutEffect(() => {
+    if (settings) layout.current?.focus({ preventScroll: true });
+  }, [settings]);
+
   function toggle() {
     setSettings(false);
     setHidden(value => !value);
@@ -152,8 +171,14 @@ export function ReadView({
     const keyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
       const target = event.target;
+      if (settings && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissSettings();
+        return;
+      }
       if (target instanceof HTMLElement && target.matches("input,select,textarea")) {
-        if (event.key === "Escape") { setSettings(false); stage.current?.focus(); }
+        if (event.key === "Escape") stage.current?.focus({ preventScroll: true });
         event.stopPropagation();
         return;
       }
@@ -163,7 +188,7 @@ export function ReadView({
       if (k === "=" || k === "+") magnify(zoom + 25);
       else if (k === "-" || k === "_") magnify(zoom - 25);
       else if (k === "0") magnify(100);
-      else if (zoom > 100 && event.shiftKey && k.startsWith("arrow")) {
+      else if (event.shiftKey && k.startsWith("arrow")) {
         const x = k === "arrowleft" ? -1 : k === "arrowright" ? 1 : 0;
         const y = k === "arrowup" ? -1 : k === "arrowdown" ? 1 : 0;
         stage.current?.scrollBy(x * 96, y * 96);
@@ -176,8 +201,8 @@ export function ReadView({
       else if (k === "end") jump(pieces.length - 1);
       else if (k === "b") toggleBookmark();
       else if (k === "i" && current) onOpen(current.id);
-      else if (k === "h" || k === " ") toggle();
-      else if (k === "escape" && (settings || hidden)) { setSettings(false); setHidden(false); }
+      else if (k === "h" || k === " " || (k === "enter" && target === stage.current)) toggle();
+      else if (k === "escape" && hidden) setHidden(false);
       else return;
       event.preventDefault();
       event.stopPropagation();
@@ -212,13 +237,13 @@ export function ReadView({
           parts={sources.leaves} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
           onJump={id=>{const target=pieces.findIndex(p=>p.id===id);if (target>=0) jump(target); else onNoteJump?.(id);}}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
-        <button onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>
+        <button ref={settingsButton} onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
       </header>}
       {settings && <aside className="vr-options" aria-label="Reading settings">
         <strong>This series</strong>
         <div className="vr-mobile-zoom"><span>Zoom</span>{zoomButtons}</div>
-        <label>Layout <select aria-label="Layout" value={prefs.mode} onChange={e => change({ mode: e.target.value as Options["mode"] })}>
+        <label>Layout <select ref={layout} aria-label="Layout" value={prefs.mode} onChange={e => change({ mode: e.target.value as Options["mode"] })}>
           <option value="single">Single page</option>
           <option value="spread">Facing pages</option>
           <option value="scroll">Continuous</option>
@@ -231,30 +256,35 @@ export function ReadView({
           <option value="rtl">Right to left</option><option value="ltr">Left to right</option>
         </select></label>
         <p>Use + and - to zoom, 0 to reset and Shift with the arrow keys to pan.</p>
-        <p>Tap the centre to hide or show controls. Swipe or use the arrow keys to turn pages. Use [ and ] for chapters.</p>
-        <button onClick={() => setSettings(false)}>Done</button>
+        <p>Tap the centre or press H to show or hide controls. Swipe or tap an edge to turn a page when it fits the screen. Drag to pan when zoomed.</p>
+        <p>Use arrows to turn pages and [ or ] for chapters.</p>
+        <button onClick={dismissSettings}>Done</button>
       </aside>}
-      <div ref={stage} className="vr-stage" tabIndex={0} aria-label="Reading area" onScroll={trackScroll}
+      <div ref={stage} className="vr-stage" role="region" tabIndex={0}
+        aria-label={hidden ? "Reading area. Press Enter to show controls." : "Reading area"}
+        aria-keyshortcuts="Enter H" onScroll={trackScroll}
+        onTouchCancel={() => { touch.current = null; }}
         onTouchStart={e => {
           const t = e.touches[0];
-          touch.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null;
+          touch.current = e.touches.length === 1 && canTurnByTouch(e.currentTarget) ? { x: t.clientX, y: t.clientY } : null;
         }}
         onTouchEnd={e => {
           const start = touch.current;
           touch.current = null;
-          if (!start || scrolling || (window.visualViewport?.scale ?? 1) > 1 || e.currentTarget.scrollWidth > e.currentTarget.clientWidth) return;
+          if (!start || e.touches.length || !e.changedTouches.length || !canTurnByTouch(e.currentTarget)) return;
           const dx = e.changedTouches[0].clientX - start.x;
           const dy = e.changedTouches[0].clientY - start.y;
           if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.6) {
-            if (e.cancelable) e.preventDefault();
             advance((dx > 0) === prefs.rtl ? 1 : -1);
           }
         }}
         onClick={event => {
-          if (settings) { setSettings(false); return; }
-          const x = event.clientX / window.innerWidth;
-          if (!scrolling && (x < .24 || x > .76)) advance((x < .24) === prefs.rtl ? 1 : -1);
-          else toggle();
+          if (settings) { dismissSettings(); return; }
+          const bounds = event.currentTarget.getBoundingClientRect();
+          const x = (event.clientX - bounds.left) / bounds.width;
+          if (event.detail && !scrolling && (x < .24 || x > .76)) {
+            if (canTurnByTouch(event.currentTarget)) advance((x < .24) === prefs.rtl ? 1 : -1);
+          } else toggle();
         }}>
         <div className="vr-pages" style={{
           width: zoom + "%",

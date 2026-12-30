@@ -1,4 +1,4 @@
-import { restoreTargets } from "./page-targets";
+import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
 import { pageDigest } from "./page-digest";
 import { sniffImageMime } from "./image-probe";
@@ -34,6 +34,7 @@ export type Piece = {
   imageHistory?: SavedImage[];
   originals?: StoredPiece[];
   joinedIds?: string[];
+  relinkedIds?: string[];
 };
 
 type StoredPiece = Piece & { blob: Blob };
@@ -184,6 +185,12 @@ async function load() {
   publish({ ready: true, error: null, shelves, pieces: sequencePieces(pieces).pieces });
 }
 
+// Refresh placements and shelf IDs when taking over from a different tab.
+export async function refreshForImport() {
+  await bootCabinet();
+  await load();
+}
+
 export function bootCabinet() {
   if (bootPromise) return bootPromise;
   bootPromise = load().catch((error: unknown) => {
@@ -286,6 +293,7 @@ function guardReplacement(store: IDBObjectStore, expected: Piece) {
     if (!row || !sameImage(row, expected) ||
         row.title !== expected.title || row.artist !== expected.artist || row.notes !== expected.notes ||
         JSON.stringify(row.tags ?? []) !== JSON.stringify(expected.tags) ||
+        JSON.stringify(row.relinkedIds) !== JSON.stringify(expected.relinkedIds) ||
         JSON.stringify(row.joinedIds) !== JSON.stringify(expected.joinedIds)) {
       store.transaction.abort();
     }
@@ -432,6 +440,68 @@ export async function tagPieces(ids: string[], tag: string) {
   });
 }
 
+// A missing reference could be a nested original or a link claimed by a
+// second tab. Check every active owner in the same transaction as the write.
+// Batches bound the number of image handles held during the check.
+function requireFreeIds(store: IDBObjectStore, ids: Set<string>, write: () => void, fail: (error: unknown) => void) {
+  function scan(range?: IDBKeyRange) {
+    const read = store.getAll(range, 128);
+    read.onsuccess = () => {
+      try {
+        const rows = read.result as StoredPiece[];
+        for (const row of rows) {
+          if (pageTargets(row).some((target) => ids.has(target.id))) {
+            throw Error("This page ID is already in use. Reload and check the notebook.");
+          }
+        }
+        if (rows.length === 128) scan(IDBKeyRange.lowerBound(rows[127].id, true));
+        else write();
+      } catch (error) {
+        fail(error);
+      }
+    };
+  }
+  scan();
+}
+
+export async function changePageLink(expected: Piece, id: string, unlink: boolean) {
+  const db = await openDb();
+  const tx = db.transaction("pieces", "readwrite");
+  const store = tx.objectStore("pieces");
+  const done = transactionDone(tx);
+  let updated: StoredPiece | undefined;
+  let failure: unknown;
+  const fail = (error: unknown) => {
+    failure = error;
+    tx.abort();
+  };
+  const write = () => {
+    const read = store.get(expected.id);
+    read.onsuccess = () => {
+      try {
+        const row: StoredPiece = read.result;
+        if (!sameImage(row, expected) || row.title !== expected.title ||
+            JSON.stringify(row.relinkedIds) !== JSON.stringify(expected.relinkedIds)) {
+          throw Error("The destination changed. Reload and check the page.");
+        }
+        updated = editPageLink(row, id, unlink);
+        store.put(updated);
+      } catch (error) {
+        fail(error);
+      }
+    };
+  };
+  if (unlink) write();
+  else requireFreeIds(store, new Set([id]), write, fail);
+  try { await done; } catch (error) { throw explain(failure ?? error); }
+  if (!updated) throw Error("Could not save the page link.");
+  const { blob, ...piece } = updated;
+  blobs.set(piece.id, blob);
+  publish({ ...snapshot, pieces: snapshot.pieces.map((p) =>
+    p.id === piece.id ? { ...piece, order: p.order } : p
+  ) });
+}
+
 export async function restorePieces(rows: { piece: Piece; blob: Blob }[], removeIds: string[] = []): Promise<void> {
   if (rows.length === 0) return;
   const replaced = new Set(removeIds);
@@ -449,11 +519,18 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
   const store = tx.objectStore("pieces");
   for (const piece of joined) guardReplacement(store, piece);
   for (const id of replaced) store.delete(id);
-  for (const row of rows) store.add({ ...row.piece, blob: row.blob });
+  const write = () => {
+    for (const row of rows) store.add({ ...row.piece, blob: row.blob });
+  };
+  let failure: unknown;
+  // A deleted page may have been manually linked elsewhere before Undo.
+  if (joined.length) write();
+  else requireFreeIds(store, new Set(rows.flatMap(({ piece }) => pageTargets(piece).map(t => t.id))), write,
+    (error) => { failure = error; tx.abort(); });
   try {
     await transactionDone(tx);
   } catch (error) {
-    throw explain(error);
+    throw explain(failure ?? error);
   }
   for (const id of replaced) releaseBlob(id);
   for (const row of rows) blobs.set(row.piece.id, row.blob);

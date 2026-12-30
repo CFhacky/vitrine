@@ -23,8 +23,7 @@ export function readWaiting(raw: string | null): WaitingImport[] {
             row.selected.length > 500 ||
             row.selected[0] !== row.url ||
             row.selected.some(
-              (url: unknown) =>
-                typeof url !== "string" || !/^https?:\/\//i.test(url),
+              (url: unknown) => typeof url !== "string" || !/^https?:\/\//i.test(url),
             ))),
     )
   )
@@ -34,15 +33,23 @@ export function readWaiting(raw: string | null): WaitingImport[] {
 export function enqueue(rows: WaitingImport[], job: WaitingImport) {
   if (!/^https?:\/\//i.test(job.url))
     throw new Error("Enter a complete chapter address to queue it.");
-  if (
-    rows.some(
-      (row) =>
-        row.url === job.url &&
-        row.from === job.from &&
-        row.to === job.to &&
-        JSON.stringify(row.selected) === JSON.stringify(job.selected),
-    )
-  )
-    return rows;
+  if (rows.some((row) => sameRequest(row, job))) return rows;
   return [...rows, job];
+}
+
+export function sameRequest(a: WaitingImport, b: WaitingImport) {
+  return (
+    a.url === b.url &&
+    a.from === b.from &&
+    a.to === b.to &&
+    JSON.stringify(a.selected) === JSON.stringify(b.selected)
+  );
+}
+
+// A stale button identifies a request by its complete range, never by index.
+export function editWaiting(rows: WaitingImport[], job: WaitingImport, action: "remove" | "first") {
+  const index = rows.findIndex((row) => sameRequest(row, job));
+  if (index < 0) return rows;
+  const rest = rows.filter((_, i) => index !== i);
+  return action === "first" ? [rows[index], ...rest] : rest;
 }

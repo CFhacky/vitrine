@@ -58,10 +58,11 @@ try {
     headless: true,
   });
   const errors = [];
-  async function freshCabinet() {
+  async function freshCabinet(options = {}) {
     const page = await browser.newPage({
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
+      ...options,
     });
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
@@ -345,6 +346,232 @@ try {
   assert.deepEqual(await inspect(),after);
   assert.deepEqual(errors,[]);
   console.log("PASS joined edits, draft protection and new annotations on the correct original after reload and split.");
+  // Old builds discarded join IDs after a split. Restore an old citation
+  // manually, even when the displayed image already has two original notes.
+  const addLostNote = page => page.evaluate(() => {
+    const note = { id: "lost-join", text: "Old waterfall", tags: ["water"], page: 9,
+      chapter: "Before the split", series: "An older title", changed: "2026-01-01" };
+    const key = "vitrine-notebook-v1";
+    localStorage.setItem(key, JSON.stringify([...JSON.parse(localStorage.getItem(key)), note]));
+    const progress = JSON.parse(localStorage.getItem("vitrine-progress"));
+    progress.bookmarks.push(note.id);
+    localStorage.setItem("vitrine-progress", JSON.stringify(progress));
+  });
+  async function confirm(page, locator, accept = true) {
+    const dialog = page.waitForEvent("dialog").then(async d => {
+      const message = d.message();
+      if (accept) await d.accept();
+      else await d.dismiss();
+      return message;
+    });
+    await locator.click();
+    return dialog;
+  }
+  const lostEntry = page => page.locator(".vn-entry").filter({hasText:"Old waterfall"});
+  await addLostNote(joined);
+  await joined.reload();
+  await openSeries();
+  await readFirst();
+  await stitch();
+  await joined.setViewportSize({width:320,height:700});
+  await openNotes();
+  const beforeLink = await inspect();
+  const missing = lostEntry(joined);
+  await text.fill("Draft");
+  await missing.click();
+  await joined.getByText("Save your draft before changing a link.").waitFor();
+  assert.equal(await text.inputValue(),"Draft");
+  await confirm(joined, button(joined,"Close notebook"));
+  await openNotes();
+  const prompt = await confirm(joined, missing, false);
+  assert.match(prompt, /Twin panels.*Page 1/);
+  assert.match(prompt, /bookmarks, covers and reading positions/);
+  assert.match(prompt, /top original/);
+  assert.match(await missing.textContent(), /Page unavailable/);
+  assert.deepEqual(await inspect(),beforeLink);
+  await confirm(joined, missing);
+  await joined.getByText(/Page linked\./).waitFor();
+  assert.equal(await joined.locator(".vn-sheet").evaluate(el=>el.scrollWidth <= el.clientWidth), true);
+  await click("Relinked page 1");
+  assert.equal(await text.inputValue(), "Old waterfall");
+  assert.equal(await joined.getByLabel("Tags", {exact:true}).inputValue(), "water");
+  assert.deepEqual(await inspect(),beforeLink);
+  await confirm(joined, button(joined,"Remove manual link"));
+  await joined.getByText(/Link removed\./).waitFor();
+  assert.match(await missing.textContent(), /Page unavailable/);
+  await confirm(joined, missing);
+  await joined.getByText(/Page linked\./).waitFor();
+  await leave();
+  await click("Next page");
+  await openNotes();
+  await missing.click();
+  await joined.getByText("1 of 2",{exact:true}).waitFor();
+  await click("Library");
+  await joined.setViewportSize({width:1280,height:844});
+  await click("Cabinet backup");
+  const [file] = await Promise.all([
+    joined.waitForEvent("download"), click("Download backup"),
+  ]);
+  const backup = join(dir, "relinked.vitrine");
+  await file.saveAs(backup);
+  const restored = await freshCabinet();
+  const restoreClick = name => button(restored,name).click();
+  await restoreClick("Cabinet backup");
+  await restored.locator("input[accept='.vitrine']").setInputFiles(backup);
+  await restored.getByText(/Verified 2 pages/).waitFor();
+  await restoreClick("Restore into empty cabinet");
+  await restored.locator(".vt-volume").first().click();
+  await restored.getByRole("button",{name:/Chapter 1 2 pages/}).click();
+  await restoreClick("Read");
+  await restoreClick("Notebook");
+  await restoreClick("Relinked page 1");
+  assert.equal(await restored.getByLabel("Page note").inputValue(), "Old waterfall");
+  await restoreClick("Top");
+  assert.equal(await restored.getByLabel("Page note").inputValue(), "Above the waterfall");
+  await restoreClick("Bottom");
+  assert.equal(await restored.getByLabel("Page note").inputValue(), "Edited bottom");
+  await restoreClick("Close notebook");
+  await restoreClick("Library");
+  await restoreClick("Restore split originals");
+  await button(restored,"Stitch 2 split pages").waitFor();
+  await restoreClick("Read");
+  await restored.keyboard.press("Home");
+  await restoreClick("Notebook");
+  await restoreClick("Relinked page 1");
+  assert.equal(await restored.getByLabel("Page note").inputValue(),"Old waterfall");
+  assert.ok(await restored.getByRole("button",{name:/Previous join/}).count() >= 2);
+  await restoreClick("Close notebook");
+  await restoreClick("Library");
+  await restoreClick("Cabinet backup");
+  await restoreClick("Verify cabinet");
+  await restored.getByText(/0 findings\./).waitFor();
+  console.log("PASS manual relink, draft protection, cancel, removal, jump, stitched backup restore, split and cabinet audit.");
+
+  // Claim the same ID from a different stored page after the editor opens.
+  // The losing write must abort even when the winner is in a later scan batch.
+  await addLostNote(p);
+  await p.reload();
+  await button(p,"Resume").click();
+  await button(p,"Notebook").click();
+  await p.evaluate(async () => {
+    const db = await new Promise((resolve,reject)=>{
+      const req = indexedDB.open("vitrine");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const tx = db.transaction("pieces","readwrite");
+    const store = tx.objectStore("pieces");
+    const read = store.get("3-8-6");
+    read.onsuccess = () => store.put({...read.result,relinkedIds:["lost-join"]});
+    await new Promise((resolve,reject)=>{
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+  });
+  await confirm(p,lostEntry(p));
+  await p.getByText(/already in use/).waitFor();
+  await p.reload();
+  await button(p,"Resume").click();
+  await button(p,"Notebook").click();
+  await lostEntry(p).click();
+  await p.getByText("6 of 6",{exact:true}).waitFor();
+  assert.deepEqual(errors, []);
+  console.log("PASS stale link collision across 144 pages retained the original destination.");
+
+  // Dispatch real Chromium touch input. Synthetic React events cannot expose
+  // browser touch cancellation when the native scroller takes the gesture.
+  const phone = await freshCabinet({
+    viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true,
+  });
+  await seed(phone);
+  await phone.reload();
+  const press = name => button(phone,name).click();
+  await press("Start reading");
+  const touchSession = await phone.context().newCDPSession(phone);
+  const dispatch = (type, points) =>
+    touchSession.send("Input.dispatchTouchEvent", {type, touchPoints:points});
+  async function drag(x,y,dx,dy,cancel = false) {
+    await dispatch("touchStart",[{x,y}]);
+    for(let step=1;step<=6;step++)
+      await dispatch("touchMove",[{x:x+step*dx/6,y:y+step*dy/6}]);
+    await dispatch(cancel ? "touchCancel" : "touchEnd",[]);
+    await phone.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
+  }
+  const counter = () => phone.locator(".vr output").textContent();
+  assert.equal(await counter(),"1 of 6");
+  await drag(100,400,180,0);
+  assert.equal(await counter(),"2 of 6");
+  await drag(280,400,-180,0);
+  assert.equal(await counter(),"1 of 6");
+  await drag(100,400,180,0,true);
+  assert.equal(await counter(),"1 of 6");
+  await drag(100,400,65,145);
+  assert.equal(await counter(),"1 of 6");
+  await press("Reading settings");
+  await phone.getByLabel("Direction").selectOption("ltr");
+  await phone.getByLabel("Layout").selectOption("spread");
+  await press("Done");
+  await drag(280,400,-180,0);
+  assert.equal(await counter(),"2–3 of 6");
+  await phone.touchscreen.tap(345,400);
+  assert.equal(await counter(),"4–5 of 6");
+  await phone.touchscreen.tap(195,400);
+  await phone.locator('.vr[data-hidden="true"]').waitFor();
+  await phone.keyboard.press("Escape");
+  await phone.locator('.vr[data-hidden="false"]').waitFor();
+  await press("Reading settings");
+  await press("Zoom in");
+  await press("Zoom in");
+  await press("Done");
+  const pan = () => phone.locator(".vr-stage").evaluate(el=>el.scrollLeft);
+  const beforePan = await pan();
+  await drag(280,400,-180,0);
+  assert.ok(await pan() > beforePan);
+  assert.equal(await counter(),"4–5 of 6");
+  await phone.touchscreen.tap(345,400);
+  assert.equal(await counter(),"4–5 of 6");
+  await press("Reading settings");
+  await press("Reset zoom");
+  await phone.getByLabel("Layout").selectOption("single");
+  await phone.getByLabel("Fit").selectOption("height");
+  await press("Done");
+  await phone.keyboard.press("Home");
+  const leftEdge = await pan();
+  await phone.keyboard.press("Shift+ArrowRight");
+  assert.ok(await pan() > leftEdge);
+  await phone.touchscreen.tap(345,400);
+  assert.equal(await counter(),"1 of 6");
+  await press("Reading settings");
+  await phone.getByLabel("Fit").selectOption("page");
+  await phone.getByLabel("Layout").selectOption("scroll");
+  await press("Done");
+  await phone.keyboard.press("Home");
+  await drag(280,400,-180,0);
+  assert.equal(await counter(),"1 of 6");
+  await drag(195,590,0,-480);
+  await phone.waitForFunction(()=>document.querySelector(".vr-stage").scrollTop > 220);
+  await press("Reading settings");
+  await phone.getByLabel("Layout").selectOption("single");
+  await press("Done");
+  await phone.keyboard.press("Home");
+  await phone.keyboard.press("ArrowRight");
+  assert.equal(await counter(),"2 of 6");
+  await phone.keyboard.press("]");
+  await phone.locator(".vr h2").filter({hasText:"Chapter 2"}).waitFor();
+  await phone.keyboard.press("[");
+  await phone.locator(".vr h2").filter({hasText:"Chapter 1"}).waitFor();
+  await press("Reading settings");
+  await phone.getByLabel("Layout").focus();
+  await phone.keyboard.press("Escape");
+  assert.equal(await button(phone,"Reading settings").evaluate(el=>el===document.activeElement),true);
+  await press("Hide controls");
+  assert.equal(await phone.locator(".vr-stage").evaluate(el=>el===document.activeElement),true);
+  await phone.keyboard.press("Enter");
+  await button(phone,"Library").waitFor();
+  assert.deepEqual(errors,[]);
+  console.log("PASS Chromium touch gestures, reading direction, pan, spread, continuous scroll and keyboard focus.");
+
 } finally {
   try {
     await browser?.close();

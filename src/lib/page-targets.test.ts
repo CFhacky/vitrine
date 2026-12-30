@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { Piece } from "./cabinet-store.ts";
-import { pageIndex, pageTargets, restoreTargets } from "./page-targets.ts";
+import { editPageLink, pageIndex, pageTargets, restoreTargets } from "./page-targets.ts";
 import { auditCabinet } from "./cabinet-audit.ts";
 
 function page(id: string, originals?: Piece["originals"]) {
@@ -72,4 +72,25 @@ test("ambiguous join IDs never redirect a visible page or pick a winner by row o
     });
     assert.equal(issues.filter((issue) => issue.severity === "error").length, 2);
   }
+});
+
+test("manual links remain distinct from automatic aliases and survive a split", () => {
+  const first = editPageLink(page("top"), "lost A", false);
+  const bottom = page("bottom");
+  const joined = editPageLink(page("joined", [first, bottom]), "lost B", false);
+  assert.equal(pageIndex([joined])("lost A"), "joined");
+  assert.equal(pageIndex([joined])("lost B"), "joined");
+  for (const id of ["joined", "top", "bottom", "lost A", "lost B", " "]) {
+    assert.throws(() => editPageLink(joined, id, false));
+  }
+  const split = restoreTargets(first, joined);
+  assert.deepEqual(split.relinkedIds, ["lost A", "lost B"]);
+  assert.throws(() => editPageLink(split, "joined", true));
+  const unlinked = editPageLink(split, "lost A", true);
+  assert.deepEqual(split.relinkedIds, ["lost A", "lost B"]);
+  const resolve = pageIndex([unlinked, bottom]);
+  assert.equal(resolve("lost A"), "lost A");
+  assert.equal(resolve("lost B"), "top");
+  assert.equal(resolve("joined"), "top");
+  assert.equal(pageIndex([unlinked, joined])("lost B"), "lost B");
 });

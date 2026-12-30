@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { NotebookPen, X } from "lucide-react";
 import { useMemo, useState, useRef } from "react";
-import { getCabinetSnapshot, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
+import { changePageLink, useCabinet, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
 import { pageIndex, pageTargets } from "@/lib/page-targets";
 import {
@@ -9,6 +9,7 @@ import {
   parseTags,
   readNotes,
   saveNote,
+  sameNote,
   type Citation,
   type ReadingNote,
 } from "@/lib/notebook";
@@ -64,8 +65,10 @@ function Editor({
   const [tags, setTags] = useState(saved?.tags.join(", ") ?? "");
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
-  const { citations, targets } = useMemo(() => {
-    const { pieces, shelves } = getCabinetSnapshot();
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const { pieces, shelves } = useCabinet();
+  const { citations, targets, displayed } = useMemo(() => {
     const ids = new Set([...bookmarkIds, ...notes.map((row) => row.id)]);
     const pages = new Map<string, Location>();
     const visibleId = pageIndex(pieces);
@@ -93,8 +96,8 @@ function Editor({
           }
         });
     }
-    return { citations: pages, targets };
-  }, [bookmarkIds, notes, current.id]);
+    return { citations: pages, targets, displayed: byId.get(current.id) };
+  }, [bookmarkIds, notes, current.id, pieces, shelves]);
   const annotated = new Set(notes.map((row) => row.id));
   const rows: Entry[] = notes.map((note) => ({
     ...note,
@@ -104,6 +107,9 @@ function Editor({
     const ref = citations.get(id);
     if (!annotated.has(id) && ref) rows.push({ ...ref, text: "", tags: [], changed: "" });
   }
+  const missingBookmarks = [...new Set(bookmarkIds)].filter(
+    (id) => !annotated.has(id) && !citations.has(id),
+  );
   const matches = rows.filter((row) =>
     [row.series, row.chapter, row.label, row.text, ...row.tags]
       .join(" ")
@@ -122,6 +128,61 @@ function Editor({
     setStatus(note ? "Saved note loaded." : "No note here yet.");
   }
 
+  async function link(id: string, unlink: boolean) {
+    if (busy || !displayed) return;
+    if (dirty.current) {
+      setFeedback("Save your draft before changing a link.");
+      return;
+    }
+    const destination = current.series + " · " + current.chapter + " · Page " + current.page;
+    const original = notes.find((note) => note.id === id);
+    const source = original
+      ? original.series + " · " + original.chapter + " · Page " + original.page
+      : "Bookmark " + id;
+    const question = unlink
+      ? "Remove this manual link from " +
+        destination +
+        "? The original references will be unavailable again."
+      : "Link " +
+        source +
+        " to " +
+        destination +
+        "? All notes, bookmarks, covers and reading positions for this ID will follow the displayed page." +
+        (displayed.originals?.length ? " After splitting, the link follows the top original." : "");
+    if (
+      !window.confirm(
+        question + "\n\nExisting notes stay separate. No text or images will be replaced.",
+      )
+    )
+      return;
+    setBusy(true);
+    setFeedback("Checking page references…");
+    try {
+      const latest = readNotes(localStorage);
+      if (!sameNote(latest, id, original)) {
+        setFeedback("This note has changed. Reopen the notebook and check it before linking.");
+        return;
+      }
+      await changePageLink(displayed, id, unlink);
+      if (unlink && targetId === id) selectTarget(parts[0] ?? current.id);
+      setFeedback(
+        unlink
+          ? "Link removed. The original ID is unchanged."
+          : "Page linked. Choose its relinked location to edit the note.",
+      );
+    } catch (error) {
+      setFeedback(
+        error instanceof Error &&
+          !(error instanceof SyntaxError) &&
+          !(error instanceof DOMException)
+          ? error.message
+          : "Could not change this link. Check browser storage and reload.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function commit(remove: boolean) {
     if (remove && !window.confirm("Remove this note?")) return;
     const next = remove
@@ -134,12 +195,15 @@ function Editor({
           changed: new Date().toISOString(),
         };
     try {
-      setNotes(saveNote(localStorage, targetId, next));
+      setNotes(saveNote(localStorage, targetId, next, saved ?? null));
     } catch {
-      setStatus("Could not save. Copy the text before closing and check browser storage.");
+      setStatus(
+        "Could not save. Copy the text before closing and check for edits in other tabs or storage problems.",
+      );
       return;
     }
     dirty.current = false;
+    setFeedback("");
     setBody(next?.text ?? "");
     setTags(next?.tags.join(", ") ?? "");
     if (next && !bookmarkIds.includes(targetId)) onBookmark(targetId);
@@ -172,6 +236,7 @@ function Editor({
               return (
                 <button
                   key={id}
+                  disabled={busy}
                   aria-pressed={id === targetId}
                   onClick={() => selectTarget(id)}
                   className={id === targetId ? "vn-primary" : undefined}
@@ -182,15 +247,29 @@ function Editor({
               );
             })}
           </div>
-          <p>
-            Original notes stay on their own pages. A whole join note follows the top page after
-            splitting.
-          </p>
+          {parts.length > 1 && (
+            <p>
+              Original notes stay on their own pages. A whole join note follows the top page after
+              splitting.
+            </p>
+          )}
+          {parts.length > 1 &&
+            targets.some(
+              (target) => target.id === targetId && target.label.includes("/ Relinked page"),
+            ) && (
+              <p>To remove this link, restore the split originals and open the original page.</p>
+            )}
+          {displayed?.relinkedIds?.includes(targetId) && (
+            <button disabled={busy} onClick={() => link(targetId, true)}>
+              Remove manual link
+            </button>
+          )}
         </div>
       )}
       <label>
         Page note
         <textarea
+          disabled={busy}
           rows={4}
           value={body}
           placeholder="Write an observation…"
@@ -204,6 +283,7 @@ function Editor({
       <label>
         Tags
         <input
+          disabled={busy}
           value={tags}
           placeholder="Costume, symbolism, architecture"
           onChange={(e) => {
@@ -216,12 +296,16 @@ function Editor({
       <div className="vn-row">
         <button
           className="vn-primary"
-          disabled={!initial || (!body.trim() && !parseTags(tags).length)}
+          disabled={busy || !initial || (!body.trim() && !parseTags(tags).length)}
           onClick={() => commit(false)}
         >
           Save note
         </button>
-        {saved && <button onClick={() => commit(true)}>Remove note</button>}
+        {saved && (
+          <button disabled={busy} onClick={() => commit(true)}>
+            Remove note
+          </button>
+        )}
         <span role="status">{status}</span>
       </div>
       <hr />
@@ -240,15 +324,32 @@ function Editor({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
-      {!rows.length && <p>Save a note or bookmark a page to start your notebook.</p>}
+      <div role="status" className="vn-feedback">
+        {feedback}
+      </div>
+      {missingBookmarks.length > 0 && (
+        <details className="vn-unlinked">
+          <summary>Unavailable bookmarks ({missingBookmarks.length})</summary>
+          <p>Only the original IDs remain. Link one only if you recognize it.</p>
+          {missingBookmarks.map((id) => (
+            <button key={id} disabled={busy || !initial} onClick={() => link(id, false)}>
+              Link bookmark {id} to this page
+            </button>
+          ))}
+        </details>
+      )}
+      {!rows.length && !missingBookmarks.length && (
+        <p>Save a note or bookmark a page to start your notebook.</p>
+      )}
       {rows.length > 0 && !matches.length && <p>No matches. Try another title, note or tag.</p>}
       {matches.map((row) => (
         <button
           key={row.id}
           className="vn-entry"
-          disabled={!row.visibleId}
+          disabled={busy}
           onClick={() => {
-            if (row.visibleId && close()) onJump(row.visibleId);
+            if (!row.visibleId) void link(row.id, false);
+            else if (close()) onJump(row.visibleId);
           }}
         >
           {row.visibleId && (
@@ -260,7 +361,7 @@ function Editor({
               {row.series} · {row.chapter} · p. {row.page}
             </strong>
             {row.label && <small>{row.label}</small>}
-            {!row.visibleId && <small>Page unavailable</small>}
+            {!row.visibleId && <small>Page unavailable · Link to this page</small>}
             {row.text && <span>{row.text}</span>}
             {row.tags.length > 0 && <small>{row.tags.map((t) => "#" + t).join("  ")}</small>}
           </span>

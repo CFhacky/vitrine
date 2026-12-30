@@ -1,8 +1,13 @@
-// Close a real restore tab at IndexedDB event boundaries.
+// Stop a restore at IndexedDB event boundaries, then recover in a fresh tab
+// or a new Chromium process with the same disposable profile.
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { build } from "vite";
+import { restoreLegacy } from "./legacy-backup.mjs";
 
 const entry = fileURLToPath(
   new URL("restore-fixture.ts", import.meta.url),
@@ -20,22 +25,35 @@ const [{ output }] = await build({
     rollupOptions: { output: { exports: "named" } },
   },
 });
-const browser = await chromium.launch({
-  channel: process.env.VITRINE_BROWSER || "chrome",
-});
 const origin = "https://vitrine.test/";
+const root = await mkdtemp(join(tmpdir(), "vitrine-restore-"));
+const originalCovers = JSON.stringify({ unsorted: "x".repeat(128 * 1024) });
+let context;
 try {
-  for (const boundary of ["journal", "preferences", "cabinet"]) {
-    const context = await browser.newContext();
+  const boundaries = ["journal", "preferences", "cabinet"];
+  const cases = ["tab", "process"].flatMap((mode) =>
+    boundaries.map((boundary) => ({ mode, boundary })),
+  );
+  cases.push({ mode: "legacy", boundary: "archive" });
+  for (const { mode, boundary } of cases) {
     const errors = [];
-    context.on("page", (tab) =>
-      tab.on("pageerror", (err) => errors.push(err.message)),
-    );
-    await context.route("**/*", (route) =>
-      route.request().url() === origin
-        ? route.fulfill({ body: "<!doctype html>", contentType: "text/html" })
-        : route.abort(),
-    );
+    async function launch() {
+      context = await chromium.launchPersistentContext(
+        join(root, mode + "-" + boundary),
+        {
+          channel: process.env.VITRINE_BROWSER || "chrome",
+        },
+      );
+      context.on("page", (tab) =>
+        tab.on("pageerror", (err) => errors.push(err.message)),
+      );
+      await context.route("**/*", (route) =>
+        route.request().url() === origin
+          ? route.fulfill({ body: "<!doctype html>", contentType: "text/html" })
+          : route.abort(),
+      );
+    }
+    await launch();
     async function open() {
       const tab = await context.newPage();
       await tab.goto(origin);
@@ -44,73 +62,82 @@ try {
       });
       return tab;
     }
+    if (mode === "legacy") {
+      await restoreLegacy(open);
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
+    }
     const owner = await open();
-    const other = await open();
-    await owner.evaluate((boundary) => {
-      // Stall only JS notification of a completed transaction or open.
-      function pause(event) {
-        event.stopImmediatePropagation();
-        window.paused = true;
-      }
-      const open = IDBFactory.prototype.open;
-      IDBFactory.prototype.open = function (...args) {
-        const request = open.apply(this, args);
-        if (boundary === "preferences" && args[0] === "vitrine")
-          request.addEventListener("success", pause);
-        return request;
-      };
-      const transaction = IDBDatabase.prototype.transaction;
-      IDBDatabase.prototype.transaction = function (...args) {
-        const tx = transaction.apply(this, args);
-        if (
-          tx.mode === "readwrite" &&
-          ((boundary === "journal" && this.name === "vitrine-imports") ||
-            (boundary === "cabinet" && this.name === "vitrine"))
-        )
-          tx.addEventListener("complete", pause);
-        return tx;
-      };
-      localStorage.setItem("vitrine-theme", "archive");
-      localStorage.setItem("vitrine-covers", "{}");
-      const preferences = {
-        "vitrine-theme": "midnight",
-        "vitrine-covers": '{"unsorted":"test"}',
-      };
-      const blob = new Blob(["held"]);
-      void window.vitrine.restoreCabinetCopy(
-        {
-          shelves: [{ id: "unsorted", name: "Unsorted", createdAt: 0 }],
-          pages: [
-            {
-              id: "test",
-              title: "page",
-              savedAt: 0,
-              shelfId: "unsorted",
-              imageUrl: "",
-              sourcePage: "",
-              host: "",
-              artist: "",
-              notes: "",
-              tags: [],
-              width: 1,
-              height: 1,
-              mime: "image/png",
-              bytes: 4,
-              blob,
-            },
-          ],
-          journal: {
-            jobs: [{ url: "a" }, { url: "b" }],
-            quarantine: [
-              { id: "a", input: { blob } },
-              { id: "b", input: { blob } },
+    let other = await open();
+    await owner.evaluate(
+      async ({ boundary, originalCovers }) => {
+        // Stall only JS notification of a completed transaction or open.
+        function pause(event) {
+          event.stopImmediatePropagation();
+          window.paused = true;
+        }
+        const open = IDBFactory.prototype.open;
+        IDBFactory.prototype.open = function (...args) {
+          const request = open.apply(this, args);
+          if (boundary === "preferences" && args[0] === "vitrine")
+            request.addEventListener("success", pause);
+          return request;
+        };
+        const transaction = IDBDatabase.prototype.transaction;
+        IDBDatabase.prototype.transaction = function (...args) {
+          const tx = transaction.apply(this, args);
+          if (
+            tx.mode === "readwrite" &&
+            ((boundary === "journal" && this.name === "vitrine-imports") ||
+              (boundary === "cabinet" && this.name === "vitrine"))
+          )
+            tx.addEventListener("complete", pause);
+          return tx;
+        };
+        localStorage.setItem("vitrine-theme", "archive");
+        localStorage.setItem("vitrine-covers", originalCovers);
+        const preferences = {
+          "vitrine-theme": "midnight",
+          "vitrine-covers": '{"unsorted":"test"}',
+        };
+        const blob = new Blob(["held"]);
+        void window.vitrine.restoreCabinetCopy(
+          {
+            shelves: [{ id: "unsorted", name: "Unsorted", createdAt: 0 }],
+            pages: [
+              {
+                id: "test",
+                title: "page",
+                savedAt: 0,
+                shelfId: "unsorted",
+                imageUrl: "",
+                sourcePage: "",
+                host: "",
+                artist: "",
+                notes: "",
+                tags: [],
+                width: 1,
+                height: 1,
+                mime: "image/png",
+                bytes: 4,
+                blob,
+              },
             ],
+            journal: {
+              jobs: [{ url: "a" }, { url: "b" }],
+              quarantine: [
+                { id: "a", input: { blob } },
+                { id: "b", input: { blob } },
+              ],
+            },
+            preferences,
           },
-          preferences,
-        },
-        Object.keys(preferences),
-      );
-    }, boundary);
+          Object.keys(preferences),
+        );
+      },
+      { boundary, originalCovers },
+    );
     await owner.waitForFunction(() => window.paused, null, { timeout: 10000 });
     await assert.rejects(
       other.evaluate(() => window.vitrine.restoreCabinetCopy({}, [])),
@@ -118,13 +145,52 @@ try {
     );
     await other.evaluate(async () => {
       const { jobs, quarantine } = await window.vitrine.readImportArchive();
-      await window.vitrine.saveJobs([{ ...jobs[0], label: "edited" }, { url: "c" }]);
+      await window.vitrine.saveJobs([
+        { ...jobs[0], label: "edited" },
+        { url: "c" },
+      ]);
       await window.vitrine.holdPage({ ...quarantine[0], reason: "edited" });
       localStorage.setItem("vitrine-theme", "mono");
       await window.vitrine.addShelf("Concurrent");
     });
-    await owner.close();
-    if (boundary === "preferences") {
+    if (mode === "process") {
+      await context.close();
+      await launch();
+      other = await open();
+    } else {
+      await owner.close();
+    }
+    if (boundary === "preferences" && mode === "process") {
+      // Exhaust the real origin-local quota, bounded to 16 MiB of temporary
+      // data. Reinstating the original cover entry needs more than one chunk.
+      const quota = await other.evaluate(() => {
+        const block = "a".repeat(64 * 1024);
+        for (let n = 0; n < 256; n++) {
+          try {
+            localStorage.setItem("filler-" + n, block);
+          } catch (error) {
+            if (error.name !== "QuotaExceededError") throw error;
+            return n;
+          }
+        }
+        throw Error("Origin quota was larger than the test budget");
+      });
+      assert.ok(quota > 0);
+      await assert.rejects(
+        other.evaluate(() => window.vitrine.recoverInterruptedRestore()),
+        /quota/i,
+      );
+      await other.evaluate((count) => {
+        for (let n = 0; n < count; n++) localStorage.removeItem("filler-" + n);
+      }, quota);
+      await context.close();
+      await launch();
+      other = await open();
+      console.log(
+        "PASS real localStorage quota interrupted rollback. Retrying after another process restart.",
+      );
+    }
+    if (boundary === "preferences" && mode === "tab") {
       // A second failure after journal rollback must keep the checkpoint.
       const starved = await open();
       await assert.rejects(
@@ -151,12 +217,15 @@ try {
       await other.evaluate(() => window.vitrine.recoverInterruptedRestore()),
       "none",
     );
-    const state = await restarted.evaluate(async () => {
+    const state = await restarted.evaluate(async (originalCovers) => {
       const journal = await window.vitrine.readImportArchive();
       const raw = await window.vitrine.readRawCabinet();
       return {
         theme: localStorage.getItem("vitrine-theme"),
-        covers: localStorage.getItem("vitrine-covers"),
+        covers:
+          localStorage.getItem("vitrine-covers") === originalCovers
+            ? "original"
+            : localStorage.getItem("vitrine-covers"),
         jobs: journal.jobs,
         held: await Promise.all(
           journal.quarantine.map(async (row) => [
@@ -169,10 +238,10 @@ try {
         shelves: raw.shelves.map((s) => s.name).sort(),
         leaked: JSON.stringify([raw, journal]).includes("_restoreId"),
       };
-    });
+    }, originalCovers);
     assert.deepEqual(state, {
       theme: "mono",
-      covers: committed ? '{"unsorted":"test"}' : "{}",
+      covers: committed ? '{"unsorted":"test"}' : "original",
       jobs: [
         { url: "a", label: "edited" },
         ...(committed ? [{ url: "b" }] : []),
@@ -188,7 +257,9 @@ try {
     });
     assert.deepEqual(errors, []);
     console.log(
-      "PASS tab closed after",
+      "PASS",
+      mode,
+      "closed after",
       boundary,
       "→",
       outcome,
@@ -197,5 +268,9 @@ try {
     await context.close();
   }
 } finally {
-  await browser.close();
+  try {
+    await context?.close();
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
 }
