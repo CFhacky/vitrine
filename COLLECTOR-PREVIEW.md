@@ -148,6 +148,10 @@ In **Studio**, use **Front and back** to enter a title page and closing note. Le
 
 In the reader choose **Search page text**. New PDF imports can supply searchable text automatically. For a verified image without text, choose **Recognize this page** to run the bundled English model locally. Recognition can be cancelled. Search across saved pages and preview highlighted lines or words before jumping. A new image checksum hides old results.
 
+For more than one image, open **Recognize chapter text**. Check the number of pages and language, then choose **Start chapter recognition**. Vitrine works through the current chapter in reading order, one image at a time. **Only pages read in this series through here** limits this operation as well as search. Pages with a saved text layer or no checksum are skipped. If only the current page qualifies, use **Recognize this page**.
+
+Keep search open during recognition. **Cancel recognition** or closing search stops remaining work. Completed pages stay searchable. Start again to process pages still missing text. An image with no recognized words remains eligible. If another tab changes a page, reload and review it before trying again. This operation runs locally. OCR text travels with your cabinet backups.
+
 Recognition is approximate. Check quotations against the page. Text, including potentially hidden PDF content, stays with the private cabinet and travels in backups. OCR accepts images up to 48 megapixels, reducing them to at most 8 megapixels and 3,000 pixels per side. Search retains up to 5,000 regions per page and 512 characters per region.
 
 In Studio's contact sheet, join adjacent pages horizontally and choose reading direction. The output uses one page for the pair. Split the pair to return to separate pages. The original images stay unchanged.
@@ -275,7 +279,7 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 ```
 
 1. **Stage** records the paths and hashes of up to 4,096 images. Hidden entries, links and other files are skipped. Review the selected and ignored counts. If input validation fails before the queue is saved, keep any partial folder separate and start again with an unused catalog name.
-2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. Check the pending count before resuming. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
+2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. The final report counts saved pages in `saved` and remaining jobs in `pending`, including jobs the worker never started. If the command stops without a summary, use **Check** before resuming. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
 3. **Check** reports unique managed images, integrity failures, pending page count and linked pages. Check for `managedIntact: true` and zero pending pages before disconnecting the input. Check again after disconnecting. A managed checksum cannot establish that the original image is visually correct.
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.

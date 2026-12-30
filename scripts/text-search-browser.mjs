@@ -13,7 +13,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".text-search-test-"));
 const origin = "https://vitrine.test";
 let browser;
-try {
+const chapterMode = process.argv.includes("--chapter");
+async function exercise() {
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
     join(dir, "index.html"),
@@ -54,6 +55,7 @@ try {
   const errors = [];
   const assets = new Set();
   const modelGate = Promise.withResolvers();
+  const second = Promise.withResolvers();
   let modelRequests = 0;
   async function freshCabinet(options = {}) {
     const context = await browser.newContext({
@@ -78,7 +80,11 @@ try {
       }
       assets.add(url.pathname);
       // Hold actual model delivery until both cancellation paths run.
-      if (url.pathname.endsWith(".gz") && ++modelRequests <= 2) await modelGate.promise;
+      if (url.pathname.endsWith(".gz")) {
+        modelRequests++;
+        if (modelRequests === 2) second.resolve();
+        if (chapterMode ? modelRequests === 2 : modelRequests <= 2) await modelGate.promise;
+      }
       return route.fulfill({
         path: join(
           dir,
@@ -93,7 +99,7 @@ try {
   }
   const button = (page, name) => page.getByRole("button", { name, exact: true });
   const p = await freshCabinet();
-  await p.evaluate(async () => {
+  await p.evaluate(async (chapterMode) => {
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("vitrine");
       request.onsuccess = () => resolve(request.result);
@@ -125,6 +131,13 @@ try {
             ctx.fillText("MOON", 50, 85);
             ctx.fillText("VALLEY", 50, 163);
           }
+          if (chapterMode && ["Ash12", "Ash14", "Ash15"].includes(id)) {
+            ctx.fillStyle = "#fff";
+            ctx.fillRect(0, 0, 240, 360);
+            ctx.fillStyle = "#111";
+            ctx.font = "bold 34px sans-serif";
+            if (id !== "Ash15") ctx.fillText(id === "Ash12" ? "ORANGE" : "GREEN", 32, 100);
+          }
           if (id === "Orchard24") {
             // Unspaced search across two extracted glyphs far apart on a tall page.
             words.push("日", "本");
@@ -155,7 +168,7 @@ try {
             order: chapter * 100 + i,
             sourceDigest: digest,
             pageText:
-              i === 1 && chapter === 1
+              (i === 1 && chapter === 1) || (chapterMode && ["Ash12", "Ash14", "Ash15"].includes(id))
                 ? undefined
                 : {
                     digest: stale ? "0".repeat(64) : digest,
@@ -180,7 +193,7 @@ try {
       t.onabort = () => reject(t.error);
     });
     db.close();
-  });
+  }, chapterMode);
   await p.reload();
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
@@ -191,6 +204,12 @@ try {
   await search.click();
   await query.waitFor();
   assert(await query.evaluate((el) => el === document.activeElement));
+  if (chapterMode) {
+    const { checkChapterOcr } = await import("./ocr-chapter.mjs");
+    await checkChapterOcr(p, panel, modelGate, () => modelRequests, second.promise);
+    assert.deepEqual(errors, []);
+    return;
+  }
   await panel.getByText("17 pages indexed").waitFor();
   async function startRecognition() {
     const model = p
@@ -266,17 +285,44 @@ try {
   await p.evaluate(() => {
     document.documentElement.style.fontSize = "200%";
     document.body.style.fontSize = "1rem";
-    const decode = window.createImageBitmap;
-    window.createImageBitmap = async (...args) => {
-      window.createImageBitmap = async () => {
-        window.createImageBitmap = decode;
-        throw new DOMException("private-fixture/scan.png", "InvalidStateError");
-      };
-      await new Promise(resolve => { window.releaseDecode = resolve; });
-      return decode(...args);
+    // A source checksum cannot be interrupted. Keep the stopping state
+    // visible and focused until the in-flight read and digest return.
+    const digest = crypto.subtle.digest;
+    crypto.subtle.digest = async function (...args) {
+      crypto.subtle.digest = digest;
+      await new Promise((resolve) => { window.releaseDigest = resolve; });
+      return digest.apply(this, args);
     };
   });
   const cancel = button(panel, "Cancel recognition");
+  await recognize.press("Enter");
+  await p.waitForFunction(() => !!window.releaseDigest);
+  await cancel.press("Enter");
+  await panel.getByText("Stopping recognition…").waitFor();
+  assert.equal(await cancel.getAttribute("aria-disabled"), "true");
+  assert(await cancel.evaluate(el => el === document.activeElement));
+  await p.evaluate(() => window.releaseDigest());
+  await panel.getByText("Recognition cancelled.").waitFor();
+  await p.evaluate(() => {
+    const decode = window.createImageBitmap;
+    window.decodes = [];
+    window.createImageBitmap = async (...args) => {
+      window.decodes.push("start");
+      window.createImageBitmap = async () => {
+        window.decodes.push("retry");
+        window.createImageBitmap = decode;
+        throw new DOMException("private-fixture/scan.png", "InvalidStateError");
+      };
+      await new Promise((resolve) => { window.releaseDecode = resolve; });
+      const image = await decode(...args);
+      const close = image.close.bind(image);
+      image.close = () => {
+        window.decodes.push("close");
+        close();
+      };
+      return image;
+    };
+  });
   await recognize.press("Enter");
   await p.waitForFunction(() => !!window.releaseDecode);
   await query.fill("日本");
@@ -286,16 +332,16 @@ try {
   const selected = panel.getByRole("option", { selected: true });
   assert.equal(await selected.getAttribute("aria-label"), "本");
   await cancel.press("Enter");
-  await panel.getByText("Stopping recognition…").waitFor();
-  assert.equal(await cancel.getAttribute("aria-disabled"), "true");
-  assert(await cancel.evaluate(el => el === document.activeElement));
-  await p.evaluate(() => window.releaseDecode());
   await panel.getByText("Recognition cancelled.").waitFor();
   assert(await recognize.evaluate(el => el === document.activeElement));
   assert.equal(await selected.getAttribute("aria-label"), "本");
   await p.keyboard.press("Enter");
+  await panel.getByText("Preparing image").waitFor();
+  assert.deepEqual(await p.evaluate(() => window.decodes), ["start"]);
+  await p.evaluate(() => window.releaseDecode());
   const failure = panel.getByRole("alert");
   await failure.waitFor();
+  assert.deepEqual(await p.evaluate(() => window.decodes), ["start", "close", "retry"]);
   assert.match(await failure.innerText(), /Recognition failed/);
   assert.doesNotMatch(await panel.innerText(), /private-fixture/);
   assert(await failure.evaluate(el => {
@@ -538,6 +584,9 @@ try {
   await atPage(previous, 2, 4);
   assert.deepEqual(errors, []);
   console.log("PASS split Japanese glyphs, keyboard highlights, cross-series jump and continuous reader focus at 320 × 240 and 200% text.");
+}
+try {
+  await exercise();
 } finally {
   try {
     await browser?.close();

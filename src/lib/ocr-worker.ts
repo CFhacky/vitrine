@@ -5,6 +5,7 @@ type Input = {
   corePath: string;
   langPath: string;
   gzip: boolean;
+  // The worker takes ownership of a complete, dedicated PNG buffer.
   image: Uint8Array;
 };
 
@@ -18,7 +19,7 @@ export async function recognizeInWorker(
   signal: AbortSignal,
   progress: (message: string) => void,
 ) {
-  async function run(action: string, payload: object) {
+  async function run(action: string, payload: object, transfer: ArrayBuffer[] = []) {
     signal.throwIfAborted();
     let abort!: () => void;
     try {
@@ -41,7 +42,7 @@ export async function recognizeInWorker(
             progress("Recognizing text " + Math.round(data.progress * 100) + "%");
         };
         try {
-          worker.postMessage({ workerId: "local", jobId: action, action, payload });
+          worker.postMessage({ workerId: "local", jobId: action, action, payload }, transfer);
         } catch {
           failed();
         }
@@ -59,7 +60,17 @@ export async function recognizeInWorker(
     });
     await run("initialize", { langs: code, oem: 1, config: {} }); // LSTM_ONLY
     await run("setParameters", { params: { tessedit_pageseg_mode: "11" } }); // SPARSE_TEXT
-    return (await run("recognize", { image, options: {}, output: { blocks: true } })) as Page;
+    // Avoid cloning a full PNG on the main thread. A partial view may have
+    // unrelated bytes on either side, so copy just that range before sending.
+    const buffer =
+      image.buffer instanceof ArrayBuffer && image.byteLength === image.buffer.byteLength
+        ? image.buffer
+        : new Uint8Array(image).buffer;
+    return (await run(
+      "recognize",
+      { image: new Uint8Array(buffer), options: {}, output: { blocks: true } },
+      [buffer],
+    )) as Page;
   } finally {
     worker.onmessage = worker.onerror = worker.onmessageerror = null;
     worker.terminate();

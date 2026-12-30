@@ -1,4 +1,5 @@
 import { pieceBlob, savePageText, type Piece } from "./cabinet-store";
+import { createOcrDecoder } from "./ocr-decode";
 import { recognizeInWorker } from "./ocr-worker";
 import { pageDigest } from "./page-digest";
 import { addTextBox, type TextBox } from "./page-text";
@@ -41,6 +42,49 @@ export async function identifyModel(file?: File) {
   );
 }
 
+const decodeImage = createOcrDecoder((blob) => createImageBitmap(blob));
+
+async function prepareImage(blob: Blob, signal: AbortSignal) {
+  const canvas = document.createElement("canvas");
+  let cancel: (() => void) | undefined;
+  try {
+    const image = await decodeImage(blob, signal);
+    try {
+      signal.throwIfAborted();
+      if (image.width * image.height > 48_000_000)
+        throw Error("OCR supports pages up to 48 megapixels.");
+      const scale = Math.min(
+        1,
+        3000 / Math.max(image.width, image.height),
+        Math.sqrt(8_000_000 / (image.width * image.height)),
+      );
+      canvas.width = Math.max(1, Math.round(image.width * scale));
+      canvas.height = Math.max(1, Math.round(image.height * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw Error("Cannot prepare image.");
+      ctx.fillStyle = "white";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+    } finally {
+      image.close();
+    }
+    // Match Tesseract's browser adapter. No worker or model URL is needed
+    // while converting the bounded canvas to a PNG.
+    const png = await new Promise<Blob>((resolve, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      canvas.toBlob((value) => (value ? resolve(value) : reject(Error("Cannot prepare image."))));
+    });
+    return { png, width: canvas.width, height: canvas.height };
+  } finally {
+    if (cancel) signal.removeEventListener("abort", cancel);
+    // Recognition only needs the encoded bytes and the dimensions.
+    canvas.width = canvas.height = 0;
+  }
+}
+
+export class NoPageTextError extends Error {}
+
 export async function recognizePage(
   current: Piece,
   signal: AbortSignal,
@@ -59,36 +103,12 @@ export async function recognizePage(
   const { code, label, data } = await identifyModel(model);
   signal.throwIfAborted();
   progress("Preparing image");
-  const canvas = document.createElement("canvas");
-  const image = await createImageBitmap(blob);
-  try {
-    signal.throwIfAborted();
-    if (image.width * image.height > 48_000_000)
-      throw Error("OCR supports pages up to 48 megapixels.");
-    const scale = Math.min(
-      1,
-      3000 / Math.max(image.width, image.height),
-      Math.sqrt(8_000_000 / (image.width * image.height)),
-    );
-    canvas.width = Math.max(1, Math.round(image.width * scale));
-    canvas.height = Math.max(1, Math.round(image.height * scale));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw Error("Cannot prepare image.");
-    ctx.fillStyle = "white";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-  } finally {
-    image.close();
-  }
   const stop = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
   let selected: string | undefined;
   try {
     stop.throwIfAborted();
-    // Match Tesseract's browser adapter. No worker or model URL is needed
-    // while converting the bounded canvas to a PNG.
-    const png = await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob((value) => (value ? resolve(value) : reject(Error("Cannot prepare image.")))),
-    );
+    const { png, width, height } = await prepareImage(blob, stop);
+    stop.throwIfAborted();
     const bytes = new Uint8Array(await png.arrayBuffer());
     stop.throwIfAborted();
     progress("Loading local " + label + " model");
@@ -111,20 +131,12 @@ export async function recognizePage(
         for (const line of paragraph.lines)
           for (const word of line.words) {
             const { x0, y0, x1, y1 } = word.bbox;
-            addTextBox(
-              boxes,
-              word.text,
-              x0 / canvas.width,
-              y0 / canvas.height,
-              x1 / canvas.width,
-              y1 / canvas.height,
-            );
+            addTextBox(boxes, word.text, x0 / width, y0 / height, x1 / width, y1 / height);
           }
     stop.throwIfAborted();
-    if (!boxes.length) throw Error("No " + label + " text found.");
+    if (!boxes.length) throw new NoPageTextError("No " + label + " text found.");
     await savePageText(current, { digest: current.sourceDigest, source: "ocr", boxes }, stop);
   } finally {
     if (selected) URL.revokeObjectURL(selected);
-    canvas.width = canvas.height = 0;
   }
 }

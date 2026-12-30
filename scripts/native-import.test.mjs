@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -23,27 +24,28 @@ import { fixturePng } from "./fixture-png.mjs";
 
 const command = fileURLToPath(new URL("native-import.mjs", import.meta.url));
 
+function run(status, ...args) {
+  const result = spawnSync(process.execPath, ["--experimental-strip-types", command, ...args], {
+    timeout: 30000,
+    encoding: "utf8",
+    env: { ...process.env, NODE_NO_WARNINGS: "1" },
+  });
+  assert.ifError(result.error);
+  assert.doesNotMatch(result.stdout + result.stderr, /private-|\.png|\.sqlite|[A-Z]:\\/i);
+  assert.equal(result.status, status, result.stderr);
+  return result.stdout
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((row) => JSON.parse(row));
+}
+
 test("separate desktop processes stage, resume, detach and transfer a private folder", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "vitrine-private-drill-"));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
   const input = join(root, "private-scans");
   const catalog = join(root, "private-storage");
   const destination = join(root, "private-output.vitrine");
-  function run(status, ...args) {
-    const result = spawnSync(process.execPath, ["--experimental-strip-types", command, ...args], {
-      timeout: 30000,
-      encoding: "utf8",
-      env: { ...process.env, NODE_NO_WARNINGS: "1" },
-    });
-    assert.ifError(result.error);
-    assert.doesNotMatch(result.stdout + result.stderr, /private-|\.png|\.sqlite|[A-Z]:\\/i);
-    assert.equal(result.status, status, result.stderr);
-    return result.stdout
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((row) => JSON.parse(row));
-  }
   await mkdir(input);
   const chapter = join(input, "Chapter 02");
   await mkdir(chapter);
@@ -86,6 +88,58 @@ test("separate desktop processes stage, resume, detach and transfer a private fo
   await writeFile(join(objects, (await readdir(objects))[0]), first.subarray(0, 10));
   assert.equal(run(1, "check", catalog)[0].managedIntact, false);
   assert.equal((await verifyRecoverySnapshot(snapshot, receipt.catalogDigest)).objects, 2);
+});
+
+test("resume reports all queued jobs when the first commit blocks later work", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-private-queue-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const input = join(root, "private-input");
+  const catalog = join(root, "private-catalog");
+  await mkdir(input);
+  await mkdir(catalog);
+  for (const n of [1, 2, 3]) await writeFile(join(input, n + ".png"), fixturePng(n));
+  const writer = await openLocalLibrary(catalog, input);
+  try {
+    await writer.queueCopy(["1.png"]);
+    await writer.queueCopy(["2.png", "3.png"]);
+  } finally {
+    writer.close();
+  }
+  // No other process holds the catalog during a CLI invocation.
+  function configure(sql) {
+    const db = new DatabaseSync(join(catalog, "catalog.sqlite"));
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+  }
+  configure(`CREATE TRIGGER pause BEFORE INSERT ON history WHEN NEW.name='1.png'
+    BEGIN SELECT RAISE(ABORT, 'private-fixture'); END`);
+  const paused = run(1, "resume", input, catalog);
+  assert.equal(paused.at(-2).blockedBy, "catalog");
+  assert.deepEqual(paused.at(-1), { state: "finished", saved: 0, pending: 2 });
+  assert.equal(run(0, "check", catalog)[0].pending, 3);
+
+  await rename(input, input + "-away");
+  assert.deepEqual(run(1, "resume", input, catalog), []);
+  assert.equal(run(0, "check", catalog)[0].pending, 3);
+  await rename(input + "-away", input);
+  await rename(catalog, catalog + "-away");
+  assert.deepEqual(run(1, "resume", input, catalog), []);
+  await rename(catalog + "-away", catalog);
+
+  configure("DROP TRIGGER pause");
+  for (const saved of [3, 0]) {
+    assert.deepEqual(run(0, "resume", input, catalog).at(-1), {
+      state: "finished",
+      saved,
+      pending: 0,
+    });
+  }
+  const [check] = run(0, "check", catalog);
+  assert.equal(check.pending, 0);
+  assert.equal(check.verified, 3);
 });
 
 // Inject the race only in the disposable CLI process. Perform the real

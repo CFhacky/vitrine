@@ -4,7 +4,7 @@ import { ScanText, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
-import { identifyModel, recognizePage } from "@/lib/local-ocr";
+import { identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
 import { indexPageText, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
@@ -125,6 +125,7 @@ function SearchPanel({ current, onJump }: Props) {
   const modelInput = useRef<HTMLInputElement>(null);
   const modelHint = useId();
   const modelStatus = useId();
+  const chapterHint = useId();
   const [model, setModel] = useState<{ file: File; label?: string; invalid?: boolean }>();
   async function selectModel(file?: File) {
     setFailure("");
@@ -187,25 +188,67 @@ function SearchPanel({ current, onJump }: Props) {
     });
   }, [query, pages]);
 
-  async function recognize() {
+  // Identify the active chapter by page, even for same-number editions.
+  const targets = useMemo(() => {
+    const chapter = library.find((series) => series.shelfId === current.shelfId)
+      ?.chapters.find((item) => item.pieces.some(({ id }) => id === current.id));
+    if (!chapter || chapter.pieces.length < 2) return [];
+    const byId = new Map(pieces.map((piece) => [piece.id, piece]));
+    return chapter.pieces.flatMap(({ id }, i) => {
+      const piece = byId.get(id);
+      if (!piece?.sourceDigest || piece.pageText || (throughOnly && !allowed.has(id))) return [];
+      return [{ piece, number: i + 1 }];
+    });
+  }, [pieces, library, current.shelfId, current.id, throughOnly, allowed]);
+  const offerChapter = targets.some(({ piece }) => piece.id !== current.id);
+  const focusCancel = useRef(false);
+  useLayoutEffect(() => {
+    if (busy && focusCancel.current) cancelButton.current?.focus();
+    focusCancel.current = false;
+  }, [busy]);
+
+  async function recognize(chapter = false) {
     if (active.current || (model && !model.label)) return;
     const task = new AbortController();
     active.current = task;
+    focusCancel.current = chapter;
     setFailure("");
     setPhase("running");
     setStatus("Starting recognition…");
+    let saved = 0;
+    let empty = 0;
+    let at = 0;
+    const summary = () => saved + (saved === 1 ? " page saved." : " pages saved.") +
+      (empty ? " No text found on " + empty + (empty === 1 ? " page." : " pages.") : "");
     try {
-      await recognizePage(current, task.signal, (message) => {
-        if (!task.signal.aborted) setStatus(message);
-      }, model?.file);
-      // An abort that arrives after commit cannot undo saved text.
+      // Keep this snapshot through all commits. savePageText checks for peer edits.
+      const plan = chapter ? targets : [{ piece: current, number: 0 }];
+      for (const [index, { piece, number }] of plan.entries()) {
+        task.signal.throwIfAborted();
+        at = number;
+        const prefix = chapter ? "Page " + number + " (" + (index + 1) + " of " + plan.length + ") · " : "";
+        try {
+          await recognizePage(piece, task.signal, (message) => {
+            if (task.signal.aborted) return;
+            // Announce a single recognition milestone per page in chapter mode.
+            setStatus(prefix + (chapter && message.startsWith("Recognizing text") ? "Recognizing text" : message));
+          }, model?.file);
+          saved++;
+        } catch (error) {
+          if (!chapter || !(error instanceof NoPageTextError)) throw error;
+          empty++;
+        }
+      }
+      // An abort that arrives after the final commit cannot undo saved text.
       if (document.activeElement === cancelButton.current) field.current?.focus();
-      setStatus("Recognition finished.");
+      setStatus(chapter ? "Chapter recognition finished. " + summary() : "Recognition finished.");
     } catch (error) {
-      if (task.signal.aborted) setStatus("Recognition cancelled.");
-      else {
+      if (task.signal.aborted) {
+        if (chapter && document.activeElement === cancelButton.current) field.current?.focus();
+        setStatus("Recognition cancelled." + (chapter ? " " + summary() : ""));
+      } else {
         focusProblem.current = document.activeElement === cancelButton.current;
-        setFailure(recognitionMessage(error));
+        setFailure((chapter ? "Stopped on page " + at + ". " + summary() + " " : "") + recognitionMessage(error));
         setStatus("");
       }
     } finally {
@@ -241,6 +284,7 @@ function SearchPanel({ current, onJump }: Props) {
       <label className="vt-search-scope">
         <input
           type="checkbox"
+          disabled={busy}
           checked={throughOnly}
           onChange={(event) => {
             setThroughOnly(event.target.checked);
@@ -250,7 +294,7 @@ function SearchPanel({ current, onJump }: Props) {
         />
         Only pages read in this series through here
       </label>
-      {!source && (
+      {(!source || offerChapter) && (
         <details className="vt-model">
           <summary>
             OCR language · {model ? model.label ?? (model.invalid ? "Check file" : "Checking…") : "English"}
@@ -313,12 +357,34 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         ) : (
           !source && (
-            <button type="button" className="vn-primary" disabled={!!model && !model.label} onClick={recognize}>
+            <button type="button" className="vn-primary" disabled={!!model && !model.label} onClick={() => void recognize()}>
               Recognize this page
             </button>
           )
         )}
       </div>
+      {!busy && offerChapter && (
+        <details className="vt-model">
+          <summary>Recognize chapter text</summary>
+          <p id={chapterHint}>
+            {model && !model.label
+              ? model.invalid ? "Choose a verified language file or use English." : "Checking the language file…"
+              : "Process " + targets.length + (targets.length === 1 ? " page" : " pages") +
+                " in this chapter" + (throughOnly ? " within your reading limit" : "") +
+                " using " + (model?.label ?? "English") + "."}{" "}
+            Pages with saved text or no checksum are skipped. Closing search cancels
+            the remaining pages. Completed pages stay saved.
+          </p>
+          <button
+            type="button"
+            aria-describedby={chapterHint}
+            disabled={!!model && !model.label}
+            onClick={() => void recognize(true)}
+          >
+            Start chapter recognition
+          </button>
+        </details>
+      )}
       <div role="status" aria-atomic="true">
         {status && <p>{status}</p>}
         <p>

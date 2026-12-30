@@ -108,11 +108,25 @@ async function stage(input, destination) {
 
 async function resume(input, directory) {
   const source = await realpath(input);
+  const catalog = join(directory, "catalog.sqlite");
+  const before = await lstat(catalog, { bigint: true });
   const results = await runQueuedCopies({ directory, source }, signal, (event) => {
     if (event.state !== "preparing" || event.pages === event.total || event.pages % 32 === 0)
       output(event);
   });
-  const pending = results.filter((r) => r.state === "pending").length;
+  // A storage failure stops the worker before later jobs produce events.
+  // Count durable jobs in the same catalog, even if the input disconnected.
+  const db = await openLocalLibrary(directory, undefined, "resume");
+  let pending;
+  try {
+    pending = db.pendingCopies().length;
+  } finally {
+    db.close();
+  }
+  signal.throwIfAborted();
+  const after = lstatSync(catalog, { bigint: true });
+  if (before.dev !== after.dev || before.ino !== after.ino)
+    throw new Guidance("Catalog changed. Check the original catalog before resuming.");
   output({ state: "finished", saved: results.reduce((n, r) => n + r.pages, 0), pending });
   if (pending) process.exitCode = 1;
 }
