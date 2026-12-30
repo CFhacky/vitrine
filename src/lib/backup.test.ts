@@ -317,6 +317,26 @@ test("repair can preserve dormant text belonging to the previous image", async (
   assert.deepEqual(restored.pageText, page.pageText);
   assert.notEqual(restored.pageText?.digest, restored.sourceDigest);
   assert.equal(restored.pageText?.digest, restored.imageHistory?.[0].sourceDigest);
+
+  // A new OCR layer on the repaired pixels moves the old text into Undo.
+  const full = await encodeBackup(copy);
+  const previous = page.imageHistory[0];
+  previous.pageText = { ...page.pageText, source: "pdf" };
+  page.pageText = { ...page.pageText, digest: page.sourceDigest };
+  const delta = await encodeBackup(copy, full);
+  for (const current of [
+    await decodeBackup(await encodeBackup(copy)),
+    await decodeBackup(delta, full),
+  ]) {
+    assert.deepEqual(current.pages[0].pageText, page.pageText);
+    assert.deepEqual(current.pages[0].imageHistory?.[0].pageText, previous.pageText);
+  }
+  for (const patch of [{ digest: page.sourceDigest }, { boxes: [] }]) {
+    const damaged = await rewrite(delta, (data) =>
+      Object.assign(data.pages[0].imageHistory![0].pageText!, patch),
+    );
+    await assert.rejects(decodeBackup(damaged, full), /Invalid/);
+  }
 });
 
 test("report original mismatches independently of transport integrity, including deltas", async () => {

@@ -1,3 +1,4 @@
+import { jpegOrientation } from "./jpeg-orientation.ts";
 import { pageDigest } from "./page-digest.ts";
 import type JSZip from "jszip";
 import type { PieceInput } from "./cabinet-store.ts";
@@ -133,6 +134,10 @@ export async function previewPage(
     });
     size = { width: bitmap.width, height: bitmap.height };
     bitmap.close();
+  } else if (size && mime === "image/jpeg" && jpegOrientation(bytes) >= 5) {
+    // Native transfers need display coordinates just like a browser decode.
+    // Retain the original encoded dimensions in the native catalog.
+    size = { width: size.height, height: size.width };
   }
   if (!size) throw Error("Could not read dimensions" + location);
   checkSize(size, location);

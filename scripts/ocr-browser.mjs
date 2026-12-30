@@ -261,6 +261,38 @@ try {
     await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
     piece.sourceDigest,
   );
+  // OCR on a replacement must not overwrite older searchable layers.
+  // Keep the original result above and synthesize two new indexed images.
+  const layers = await page.evaluate(async (id) => {
+    const { getCabinetSnapshot, replaceDamagedImage, savePageText } = window.test;
+    const current = () => getCabinetSnapshot().pieces.find((row) => row.id === id);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 16;
+    const ctx = canvas.getContext("2d");
+    const history = [current().pageText];
+    for (const color of ["blue", "green"]) {
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 16, 16);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+      const file = new File([blob], "repair.png", { type: "image/png" });
+      await replaceDamagedImage(current(), current().sourceDigest, file);
+      const next = {
+        source: color === "blue" ? "pdf" : "ocr", digest: current().sourceDigest,
+        boxes: [{ text: color, x: 0, y: 0, w: 1, h: 1 }],
+      };
+      await savePageText(current(), next);
+      history.push(next);
+    }
+    return history;
+  }, piece.id);
+  for (const layer of layers.reverse()) {
+    const [row] = await load(true);
+    assert.deepEqual(row.pageText, layer);
+    assert.equal(row.sourceDigest, layer.digest);
+    if (row.imageRevision)
+      await page.evaluate(() => window.test.undoImageReplacement(window.test.getCabinetSnapshot().pieces[0]));
+  }
+  console.log("PASS prior text layers restored across two repairs and reloads.");
   if (process.env.VITRINE_OCR_PAGES) {
     const { exerciseSeries } = await import("./ocr-series.mjs");
     await exerciseSeries(page, load, Number(process.env.VITRINE_OCR_PAGES));

@@ -245,3 +245,9 @@ If the check fails, retain both copies. An opened catalog may have SQLite recove
 PDF export follows JPEG camera orientation, including mirrored scans, when fitting a page to paper. For direct JPEG embedding it removes EXIF and XMP (APP1), Photoshop (APP13) and comment segments before the first scan. The compressed picture stays intact. The original in the cabinet stays unchanged. This is not complete anonymization. Inspect titles, bookmarks, visible content and other embedded information before sharing. Original-file exports and backups can retain camera metadata.
 
 To reproduce the placement check run `python scripts/jpeg-publication.py` with Pillow and PyMuPDF installed and Node 22.16 on PATH. To exercise detached recovery, set `VITRINE_TEST_VOLUME` to a writable scratch folder on another filesystem than the OS temporary folder. Run `node --experimental-strip-types --test src/desktop/cross-volume.test.ts`. Use disposable storage. A failed catalog identity check requires reopening the intended library before making a fresh snapshot.
+
+### Recognizing a chapter
+
+Open **Search page text** in the reader. Choose **Recognize this page** for just the current image. When other images in the chapter need text, a second button shows how many pages you can recognize together. Choose a language before starting. To exclude unread pages and later pages, check **Only pages read in this series through here** first.
+
+The chapter action uses one local worker at a time and saves each result as it finishes. It skips pages without a stored checksum and pages with current text. A blank page can be tried again. Cancel or close search to stop. Reopen search and select the remaining pages to resume. Checksum, storage or conflicting edits stop the run at the reported page. Resolve that issue first. Undoing a repair now recovers text saved for the previous image as well. This cannot reconstruct text already lost in an older version.

@@ -195,6 +195,13 @@ async function run() {
   await query.waitFor();
   assert(await query.evaluate((el) => el === document.activeElement));
   await panel.getByText("17 pages indexed").waitFor();
+  if (process.argv.includes("--chapter-ocr")) {
+    modelGate.resolve();
+    const { exerciseChapter } = await import("./ocr-chapter.mjs");
+    await exerciseChapter(p, panel, query);
+    assert.deepEqual(errors, []);
+    return;
+  }
   async function startRecognition() {
     const model = p
       .context()

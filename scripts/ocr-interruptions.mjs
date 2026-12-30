@@ -54,7 +54,7 @@ export async function exerciseInterruptions(page, load, count) {
           imageUrl: "",
           host: "",
           shelfId: "unsorted",
-          order: i + 1,
+          order: getCabinetSnapshot().pieces.length,
         });
         const current = () => getCabinetSnapshot().pieces.find((row) => row.id === original.id);
         // A genuine repair creates a new revision with a retained original.

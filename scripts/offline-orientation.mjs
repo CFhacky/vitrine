@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
+import { previewTransfer } from "../src/desktop/transfer.ts";
+import { decodeBackup } from "../src/lib/backup.ts";
 import { openOfflineBook } from "../src/desktop/offline-book.ts";
 
 export async function checkOfflineOrientation(page) {
@@ -53,6 +55,21 @@ export async function checkOfflineOrientation(page) {
     await rm(source, { recursive: true });
     await rm(root, { recursive: true });
     assert.equal((await verifyRecoverySnapshot(saved.directory, saved.catalogDigest)).objects, 8);
+    const offline = await openLocalLibrary(saved.directory);
+    try {
+      const { pages } = await decodeBackup(await previewTransfer(offline, "Camera"));
+      assert.equal(pages.length, 8);
+      for (const [i, item] of pages.entries()) {
+        assert.deepEqual(
+          [item.width, item.height],
+          i < 4 ? [120, 80] : [80, 120],
+          "Transfer EXIF " + (i + 1),
+        );
+        assert.deepEqual(Buffer.from(await item.blob.arrayBuffer()), originals[i]);
+      }
+    } finally {
+      offline.close();
+    }
     const book = await openOfflineBook(saved.directory);
     const expected = ["RGBY", "GRYB", "YBGR", "BYRG", "RBGY", "BRYG", "YGBR", "GYRB"];
     try {
@@ -97,5 +114,7 @@ export async function checkOfflineOrientation(page) {
   } finally {
     await rm(home, { recursive: true, force: true, maxRetries: 3 });
   }
-  console.log("PASS disconnected JPEG recovery, 8 camera orientations and 32 corner samples.");
+  console.log(
+    "PASS disconnected JPEG recovery and native transfer, 8 camera orientations and 32 corner samples.",
+  );
 }
