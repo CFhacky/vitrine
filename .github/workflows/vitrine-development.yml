@@ -1,0 +1,160 @@
+name: Vitrine development
+'on':
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: vitrine-development
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: vars.VITRINE_DEVELOPMENT == 'enabled'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.result }}
+    steps:
+      - id: check
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const repo = context.repo
+            const {data: current} = await github.rest.actions.getWorkflowRun({...repo, run_id: context.runId})
+            if (current.run_attempt !== 1) return ''
+            // Concurrency queues a tick. Discard ticks created before the previous work finished.
+            const pages = github.paginate.iterator(github.rest.actions.listWorkflowRuns, {
+              ...repo, workflow_id: current.workflow_id, per_page: 100
+            })
+            for await (const page of pages) {
+              for (const r of page.data) {
+                if (r.run_number >= current.run_number) continue
+                if (r.conclusion === 'cancelled' && !r.run_started_at) continue
+                if (r.status !== 'completed' || r.updated_at >= current.created_at) {
+                  core.notice('Skipping overlapping tick')
+                  return ''
+                }
+                break
+              }
+              if (page.data.some(r => r.run_number < current.run_number)) break
+            }
+            const {data: pr} = await github.rest.pulls.get({...repo, pull_number: 1})
+            if (pr.state !== 'open' || pr.head.ref !== 'codex/vitrine-collector-preview' ||
+                pr.head.repo?.full_name !== 'CFhacky/vitrine') return ''
+            const {data: roadmap} = await github.rest.repos.getContent({...repo, path:'ROADMAP.md', ref:pr.head.sha})
+            if (Buffer.from(roadmap.content,'base64').toString().split(/\r?\n/).includes('<!-- vitrine-1.0-verified -->')) return ''
+            return pr.head.sha
+  develop:
+    needs: gate
+    if: needs.gate.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        area: [engineering, interface, regression]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - run: npm ci
+      - uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          permission-profile: ':workspace'
+          prompt: |
+            Read ROADMAP.md and COLLECTOR-PREVIEW.md. Implement outstanding 1.0 work.
+            Your area is ${{ matrix.area }}. Engineering owns src/lib and src/server
+            implementation, interface owns other src implementation and styles,
+            regression owns tests and browser scripts. Stay within your area.
+            Use isolated fixtures only. Test changes. Never edit workflows, release,
+            deploy, access live collections, commit or push. Leave source edits on disk.
+      - name: Collect changes
+        run: |
+          git add -- src scripts
+          git diff --cached --binary > "$RUNNER_TEMP/${{ matrix.area }}.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: change-${{ matrix.area }}
+          path: ${{ runner.temp }}/${{ matrix.area }}.patch
+          retention-days: 7
+  verify:
+    needs: [gate, develop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: change-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/changes
+      - run: |
+          for p in "$RUNNER_TEMP"/changes/*.patch; do
+            if test -s "$p"; then git apply --index "$p"; fi
+          done
+          npm ci
+      - uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          permission-profile: ':workspace'
+          prompt: |
+            Review the staged diffs against ROADMAP.md. Correct integration issues,
+            run npm run verify, update ROADMAP.md with accurate results and unfinished
+            acceptance items. Preserve existing tests and live data. Do not commit,
+            deploy or publish. Never mark untested work complete.
+            Only if all 1.0 requirements including independent review and native
+            testing have verified evidence, append <!-- vitrine-1.0-verified -->
+            on its own line to ROADMAP.md to stop further development.
+      - run: |
+          npm run verify
+          git add -- src scripts ROADMAP.md
+          git diff --cached --check
+          git diff --cached --binary > "$RUNNER_TEMP/reviewed.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewed
+          path: ${{ runner.temp }}/reviewed.patch
+  checkpoint:
+    needs: [gate, verify]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: reviewed
+          path: ${{ runner.temp }}/reviewed
+      - name: Save verified source only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          patch="$RUNNER_TEMP/reviewed/reviewed.patch"
+          test -s "$patch" || exit 0
+          git apply --index "$patch"
+          git diff --cached --name-only | grep -Ev '^(src/|scripts/|ROADMAP\.md$)' > "$RUNNER_TEMP/unexpected" || true
+          test ! -s "$RUNNER_TEMP/unexpected"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Vitrine verified checkpoint $GITHUB_RUN_ID"
+          gh auth setup-git
+          git push origin HEAD:refs/heads/codex/vitrine-collector-preview
+          test "$(git rev-parse HEAD)" = "$(gh api repos/CFhacky/vitrine/commits/codex/vitrine-collector-preview --jq .sha)"
