@@ -119,3 +119,7 @@ Choose **Large ZIP** for a single-volume unencrypted ZIP or CBZ up to 8 GiB incl
 ## Print checks
 
 In Studio choose **Check pages** to review colour, transparency, low contrast and possible blank sheets. Inspect the original before changing the assembly. For duplex printing, choose the binding side and extra inner margin. Check the first two sheets in the exported PDF to confirm the alternating gutter. The browser preview has no desktop installer or automatic folder monitoring.
+
+In a linked edition comparison, choose **Find similar pages** to search the second chapter for layouts resembling the first image. Review up to five suggestions. A smaller distance indicates a closer layout. Similar borders and panels can produce incorrect matches. Choose a suggestion to move the comparison without changing reading history. No match index is retained.
+
+PDF progress can be cancelled during page preparation. Wait for the current operation to finish. Once the file is handed off to the browser, use the browser download controls.

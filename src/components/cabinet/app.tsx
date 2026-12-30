@@ -1,3 +1,4 @@
+import { useModalFocus } from "./use-modal-focus";
 import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore } from "@/lib/restore-recovery";
@@ -45,7 +46,7 @@ import { Button } from "@/components/cabinet/button";
 import { EdgeReviewView } from "@/components/cabinet/edge-review";
 import { Inspector } from "@/components/cabinet/inspector";
 import { KeysSheet } from "@/components/cabinet/keys-sheet";
-import { PdfExportDialog, type PdfMode, type PdfQuality } from "@/components/cabinet/pdf-dialog";
+import { PdfExportDialog, type PdfMode, type PdfQuality, type PdfProgress } from "@/components/cabinet/pdf-dialog";
 import { recordExport } from "@/lib/record-export";
 import { SaveDesk } from "@/components/cabinet/save-desk";
 import { appPath } from "@/lib/app-path";
@@ -353,6 +354,7 @@ function ReadyCabinet() {
       toast.success(id ? "Series cover updated." : "Default cover restored.");
     } catch { toast.message("Cover updated for this session only."); }
   }
+  const handoffFocus = useModalFocus();
   const [keysOpen, setKeysOpen] = useState(false);
 
   // Import state
@@ -412,7 +414,8 @@ function ReadyCabinet() {
 
   // Export & undo state
   const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
-  const [makingPdf, setMakingPdf] = useState(false);
+  const [pdfProgress, setPdfProgress] = useState<PdfProgress>();
+  const makingPdf = !!pdfProgress;
   const [handoff, setHandoff] = useState<{ label: string; files: NamedFile[]; ids: string[] } | null>(null);
   const [framed, setFramed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -457,7 +460,8 @@ function ReadyCabinet() {
 
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
-      if (isEditableTarget(event.target)) return;
+      if (event.defaultPrevented || isEditableTarget(event.target) ||
+          document.querySelector('[role="dialog"]')) return;
       const text = event.clipboardData?.getData("text/plain")?.trim() ?? "";
       if (!/^https?:\/\//i.test(text)) return;
       event.preventDefault();
@@ -470,7 +474,7 @@ function ReadyCabinet() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
       const command = matchKey(event);
       if (document.querySelector(".vr") && command &&
         !["close","help","nextChapter","prevChapter"].includes(command.id)) return;
@@ -1524,7 +1528,6 @@ function ReadyCabinet() {
       });
     const sources = volume ? [...chosen, ...volume.chapters.flatMap(ch => ch.pieces)] : chosen;
     if (chosen.length === 0 || makingPdf || !allowPartialExport(sources)) return;
-    setMakingPdf(true);
     const options: PdfOptions | undefined =
       quality === "balanced"
         ? { maxWidth: 1600, jpegQuality: 0.88 }
@@ -1538,15 +1541,43 @@ function ReadyCabinet() {
     const spreads = spreadLookup(volume?.chapters ?? []);
     const rotations = new Map(volume?.chapters.flatMap(ch => [...(ch.rotations ?? [])]));
     const crops = new Map(volume?.chapters.flatMap(ch => [...(ch.crops ?? [])]));
+    const count = chosen.reduce((n,ch) => n + ch.pieces.length, 0) - spreads.ends.size;
+    if (!count) {
+      toast.message("Selected chapters have no stored pages.");
+      return;
+    }
+    const total = count + Number(!!volume?.matter?.front.trim()) + Number(!!volume?.matter?.back.trim());
+    const controller = new AbortController();
+    const {signal} = controller;
+    function cancel() {
+      controller.abort();
+      setPdfProgress(current=>current && {...current,cancel:undefined,stopping:true});
+    }
+    setPdfProgress({done:0,total,cancel});
+    let completed = 0;
+    let updated = performance.now();
+    function prepared() {
+      signal.throwIfAborted();
+      completed++;
+      const now = performance.now();
+      if (completed === total || now - updated >= 200) {
+        updated = now;
+        setPdfProgress({done:completed,total,cancel});
+      }
+    }
     async function* textPage(text?: string) {
       if (!text?.trim()) return;
+      signal.throwIfAborted();
       const blob = await createMatterPage(text.trim());
+      signal.throwIfAborted();
       yield { mime:blob.type, bytes:new Uint8Array(await blob.arrayBuffer()) };
+      prepared();
     }
     async function* loadPages(chapters: typeof chosen, matter?: Matter) {
       yield* textPage(matter?.front);
       for (const item of chapters) {
         for (const piece of item.pieces) {
+          signal.throwIfAborted();
           if (spreads.ends.has(piece.id)) continue;
           const original = pieceBlob(piece.id);
           if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
@@ -1555,11 +1586,13 @@ function ReadyCabinet() {
           const spread = spreads.starts.get(piece.id);
           const blob = spread ? (await renderSpread(item, spread, pieceBlob)).blob :
             angle || crop ? (await editedStill(original, angle, crop)).blob : original;
+          signal.throwIfAborted();
           yield {
             chapter: piece === item.pieces[0] ? item.label : undefined,
             bytes: new Uint8Array(await blob.arrayBuffer()),
             mime: blob.type || piece.mime || "image/jpeg",
           };
+          prepared();
         }
       }
       yield* textPage(matter?.back);
@@ -1567,13 +1600,7 @@ function ReadyCabinet() {
 
     try {
       if (mode === "combined") {
-        const count = chosen.reduce((n,ch) => n + ch.pieces.length, 0) - spreads.ends.size;
-        if (!count) {
-          toast.message("Selected chapters have no stored pages.");
-          return;
-        }
         const pages = loadPages(chosen,volume?.matter);
-        const total = count + Number(!!volume?.matter?.front.trim()) + Number(!!volume?.matter?.back.trim());
         const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title: volume?.title ?? chosen[0]?.seriesName});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
@@ -1581,6 +1608,8 @@ function ReadyCabinet() {
           firstNum !== null && firstNum !== undefined && lastNum !== null && lastNum !== undefined
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
+        signal.throwIfAborted();
+        setPdfProgress({done:total,total});
         const outcome = await savePdfBlob(pdf, fileName);
         recordExport({title:volume?.title ?? fileName, format:"PDF", count:total, outcome});
         toast.success(`Requested save of ${total} pages to ${fileName}.`);
@@ -1606,7 +1635,9 @@ function ReadyCabinet() {
           toast.message("Selected chapters have no stored pages.");
           return;
         }
+        signal.throwIfAborted();
         const zipBlob = await zipStored(files);
+        signal.throwIfAborted();
         const zipName = `${seriesSlug}-pdfs.zip`;
         triggerBlobDownload(zipBlob, zipName);
         recordExport({ title:zipName, format:"PDF ZIP", count:files.length, outcome:"requested" });
@@ -1617,7 +1648,7 @@ function ReadyCabinet() {
       if (error instanceof DOMException && error.name === "AbortError") return;
       toast.error(errorMessage(error, "Could not create that PDF."));
     } finally {
-      setMakingPdf(false);
+      setPdfProgress(undefined);
     }
   }
 
@@ -2012,12 +2043,13 @@ function ReadyCabinet() {
       className="flex min-h-dvh flex-col bg-bg text-fg"
       onDragEnter={(event) => {
         event.preventDefault();
+        if (document.querySelector('[role="dialog"]')) return;
         dragDepth.current += 1;
         setDragOver(true);
       }}
       onDragOver={(event) => {
         event.preventDefault();
-        event.dataTransfer.dropEffect = "copy";
+        event.dataTransfer.dropEffect = document.querySelector('[role="dialog"]') ? "none" : "copy";
       }}
       onDragLeave={() => {
         dragDepth.current -= 1;
@@ -2030,7 +2062,7 @@ function ReadyCabinet() {
         event.preventDefault();
         dragDepth.current = 0;
         setDragOver(false);
-        if (folderBusy) return;
+        if (folderBusy || document.querySelector('[role="dialog"]')) return;
         const files = [...event.dataTransfer.files];
         if (files.length > 0) {
           void importFiles(files);
@@ -2858,15 +2890,16 @@ function ReadyCabinet() {
       <Dialog.Root open={handoff !== null} onOpenChange={(open) => { if (!open) setHandoff(null); }}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-          <Dialog.Content className="fixed inset-x-4 top-1/2 z-50 mx-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
+          <Dialog.Content {...handoffFocus} className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <Dialog.Title className="font-display text-lg font-semibold">Save to folder or ZIP</Dialog.Title>
               <Dialog.Close asChild>
-                <button type="button" aria-label="Close save dialog" className="text-muted hover:text-fg">
+                <button type="button" aria-label="Close save dialog" className="grid size-11 shrink-0 place-items-center text-muted hover:text-fg">
                   <X className="size-4" />
                 </button>
               </Dialog.Close>
             </div>
+            <Dialog.Description className="sr-only">Choose a destination for the selected files.</Dialog.Description>
             {handoff ? <SaveDesk label={handoff.label} files={handoff.files} framed={framed} onWritten={() => {
                 const current = progressRef.current;
                 remember({ ...current, exported: [...new Set([...current.exported, ...handoff.ids])] });
@@ -2882,6 +2915,7 @@ function ReadyCabinet() {
           .filter((item) => selectedChapters.has(item.key))
           .reduce((sum, item) => sum + item.pieces.length, 0)}
         busy={makingPdf}
+        progress={pdfProgress}
         onClose={() => setPdfDialogOpen(false)}
         onExport={(mode, quality) => void exportChaptersPdf(selectedChapters, mode, quality)}
       />

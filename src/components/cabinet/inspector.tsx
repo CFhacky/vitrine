@@ -1,3 +1,4 @@
+import { useModalFocus } from "./use-modal-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Download, ExternalLink, X } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -57,6 +58,7 @@ export function Inspector({
   onPrev?: () => void;
   onNext?: () => void;
 }) {
+  const focus = useModalFocus();
   const [title, setTitle] = useState("");
   const [artist, setArtist] = useState("");
   const [notes, setNotes] = useState("");
@@ -89,7 +91,7 @@ export function Inspector({
     <Dialog.Root open={piece !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-surface text-fg md:inset-6 md:m-auto md:h-fit md:max-h-stage md:max-w-5xl md:rounded-lg md:border md:border-line">
+        <Dialog.Content {...focus} className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-surface text-fg md:inset-6 md:m-auto md:h-fit md:max-h-stage md:max-w-5xl md:rounded-lg md:border md:border-line">
           <Dialog.Title className="sr-only">{piece?.title || "Picture"}</Dialog.Title>
           <Dialog.Description className="sr-only">
             Edit the title, shelf, tags, and notes for this picture.

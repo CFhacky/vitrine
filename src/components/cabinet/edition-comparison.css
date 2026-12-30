@@ -106,3 +106,12 @@
     gap: 0.2rem 0.6rem;
   }
 }
+
+.ve-lookup {
+  border-top: 1px solid var(--color-line);
+}
+.ve-lookup button[aria-pressed="true"] {
+  background: var(--color-brass);
+  color: var(--color-on-accent);
+  border-radius: 4px;
+}

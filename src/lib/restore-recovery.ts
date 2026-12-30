@@ -84,7 +84,13 @@ async function recover(db: IDBDatabase) {
     throw Error("Unreadable restore checkpoint. No changes made.");
   }
   const committed = await hasCabinetCommit(plan.id);
-  if (!committed) {
+  if (committed) {
+    // Chromium can acknowledge localStorage changes before flushing them to
+    // disk. A browser crash can leave the cabinet committed but preferences
+    // still at their pre-restore values. Preserve any intervening tab edits.
+    const stale = plan.changes.filter(change => localStorage.getItem(change.key) === change.before);
+    applyPreferences(stale, false);
+  } else {
     await undoJournalRestore(plan.id);
     applyPreferences(plan.changes, true);
   }

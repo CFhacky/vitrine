@@ -1,3 +1,4 @@
+import { useModalFocus } from "./use-modal-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Loader2, X } from "lucide-react";
 import { useState } from "react";
@@ -6,11 +7,19 @@ import { Button } from "@/components/cabinet/button";
 export type PdfMode = "combined" | "per-chapter" | "chunk-10";
 export type PdfQuality = "original" | "balanced" | "compact";
 
+export type PdfProgress = {
+  done: number;
+  total: number;
+  cancel?: () => void;
+  stopping?: boolean;
+};
+
 export function PdfExportDialog({
   open,
   chapterCount,
   pageCount,
   busy,
+  progress,
   onClose,
   onExport,
 }: {
@@ -18,17 +27,36 @@ export function PdfExportDialog({
   chapterCount: number;
   pageCount: number;
   busy: boolean;
+  progress?: PdfProgress;
   onClose: () => void;
   onExport: (mode: PdfMode, quality: PdfQuality) => void;
 }) {
+  const handoffFocus = useModalFocus();
   const [mode, setMode] = useState<PdfMode>("combined");
   const [quality, setQuality] = useState<PdfQuality>("original");
 
+  if (progress) return (
+    <Dialog.Root open onOpenChange={next=>{if (!next) progress.cancel?.();}}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
+        <Dialog.Content className="vs-window" style={{width:"min(94vw,26rem)",height:"fit-content"}}>
+          <Dialog.Title className="vt-heading">Preparing PDF</Dialog.Title>
+          <Dialog.Description role="status">
+            {progress.stopping ? "Cancelling after this operation…" :
+              progress.cancel ? progress.done + " of " + progress.total + " pages prepared" :
+              "Saving PDF…"}
+          </Dialog.Description>
+          <progress aria-label="PDF pages prepared" value={progress.done} max={progress.total} className="w-full" />
+          <Button disabled={!progress.cancel} onClick={progress.cancel}>Cancel PDF export</Button>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
   return (
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content className="fixed inset-x-4 top-1/2 z-50 mx-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
+        <Dialog.Content {...handoffFocus} className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="font-display text-lg font-semibold">Export PDF</Dialog.Title>
             <Dialog.Close asChild>
@@ -36,16 +64,16 @@ export function PdfExportDialog({
                 type="button"
                 aria-label="Close PDF dialog"
                 disabled={busy}
-                className="text-muted hover:text-fg disabled:opacity-40"
+                className="grid size-11 shrink-0 place-items-center text-muted hover:text-fg disabled:opacity-40"
               >
                 <X className="size-4" />
               </button>
             </Dialog.Close>
           </div>
 
-          <p className="mb-4 text-sm text-muted tabular-nums">
+          <Dialog.Description className="mb-4 text-sm text-muted tabular-nums">
             {chapterCount} chapter{chapterCount === 1 ? "" : "s"} · {pageCount} pages selected
-          </p>
+          </Dialog.Description>
 
           <fieldset className="mb-4 flex flex-col gap-2">
             <legend className="mb-1 text-sm font-medium">Layout</legend>

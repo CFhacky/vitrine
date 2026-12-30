@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Series } from "@/lib/library";
 import type { SeriesRecords } from "@/lib/series-metadata";
+import { EditionLookup } from "./edition-lookup";
 import "./edition-comparison.css";
 
 type Props = { current: Series; alternatives: Series[]; records: SeriesRecords };
@@ -139,6 +140,13 @@ function Pair({ current, alternatives, records }: Props) {
           </label>
         )}
       </div>
+      <EditionLookup
+        key={JSON.stringify([first.id, other.shelfId, right.key])}
+        query={first.id}
+        chapter={right}
+        selected={rightPage}
+        show={setRightPage}
+      />
       <div className="ve-pair ve-images" data-overlay={overlay}>
         <img
           alt={name(current) + ", " + left.label + ", page " + (leftPage + 1)}

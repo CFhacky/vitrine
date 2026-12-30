@@ -1,5 +1,6 @@
 // Stop a restore at IndexedDB event boundaries, then recover in a fresh tab
 // or a new Chromium process with the same disposable profile.
+// Pass --crash to additionally terminate disposable Chromium processes via CDP.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -31,9 +32,12 @@ const originalCovers = JSON.stringify({ unsorted: "x".repeat(128 * 1024) });
 let context;
 try {
   const boundaries = ["journal", "preferences", "cabinet"];
-  const cases = ["tab", "process"].flatMap((mode) =>
+  const modes = ["tab", "process"];
+  if (process.argv.includes("--crash")) modes.push("crash");
+  const cases = modes.flatMap((mode) =>
     boundaries.map((boundary) => ({ mode, boundary })),
   );
+
   cases.push({ mode: "legacy", boundary: "archive" });
   for (const { mode, boundary } of cases) {
     const errors = [];
@@ -42,6 +46,14 @@ try {
         join(root, mode + "-" + boundary),
         {
           channel: process.env.VITRINE_BROWSER || "chrome",
+          args:
+            mode === "crash"
+              ? [
+                  "--disable-breakpad",
+                  "--disable-crashpad-for-testing",
+                  "--disable-crash-reporter",
+                ]
+              : [],
         },
       );
       context.on("page", (tab) =>
@@ -67,6 +79,17 @@ try {
       assert.deepEqual(errors, []);
       await context.close();
       continue;
+    }
+    if (mode === "crash") {
+      // Start from a previous session's durable settings. A seed written
+      // immediately before the crash could itself be lost.
+      const seed = await open();
+      await seed.evaluate((covers) => {
+        localStorage.setItem("vitrine-theme", "archive");
+        localStorage.setItem("vitrine-covers", covers);
+      }, originalCovers);
+      await context.close();
+      await launch();
     }
     const owner = await open();
     let other = await open();
@@ -143,22 +166,40 @@ try {
       other.evaluate(() => window.vitrine.restoreCabinetCopy({}, [])),
       /Another tab/,
     );
-    await other.evaluate(async () => {
-      const { jobs, quarantine } = await window.vitrine.readImportArchive();
-      await window.vitrine.saveJobs([
-        { ...jobs[0], label: "edited" },
-        { url: "c" },
-      ]);
-      await window.vitrine.holdPage({ ...quarantine[0], reason: "edited" });
-      localStorage.setItem("vitrine-theme", "mono");
-      await window.vitrine.addShelf("Concurrent");
-    });
-    if (mode === "process") {
+    if (mode !== "crash") {
+      await other.evaluate(async () => {
+        const { jobs, quarantine } = await window.vitrine.readImportArchive();
+        await window.vitrine.saveJobs([
+          { ...jobs[0], label: "edited" },
+          { url: "c" },
+        ]);
+        await window.vitrine.holdPage({ ...quarantine[0], reason: "edited" });
+        localStorage.setItem("vitrine-theme", "mono");
+        await window.vitrine.addShelf("Concurrent");
+      });
+    }
+    if (mode === "crash") {
+      // CDP targets only this fresh browser and disposable profile.
+      const browser = context.browser();
+      const session = await browser.newBrowserCDPSession();
+      const closed = context.waitForEvent("close", { timeout: 12000 });
+      void session.send("Browser.crash").catch(() => {});
+      await closed;
+      await launch();
+      other = await open();
+    } else if (mode === "process") {
       await context.close();
       await launch();
       other = await open();
     } else {
       await owner.close();
+    }
+    if (boundary === "cabinet" && mode === "process") {
+      // Also cover a lost localStorage flush in the default suite. Simulate
+      // one stale key alongside a newer edit from a concurrent tab.
+      await other.evaluate((covers) => {
+        localStorage.setItem("vitrine-covers", covers);
+      }, originalCovers);
     }
     if (boundary === "preferences" && mode === "process") {
       // Exhaust the real origin-local quota, bounded to 16 MiB of temporary
@@ -239,31 +280,46 @@ try {
         leaked: JSON.stringify([raw, journal]).includes("_restoreId"),
       };
     }, originalCovers);
-    assert.deepEqual(state, {
-      theme: "mono",
-      covers: committed ? '{"unsorted":"test"}' : "original",
-      jobs: [
-        { url: "a", label: "edited" },
-        ...(committed ? [{ url: "b" }] : []),
-        { url: "c" },
-      ],
-      held: [
-        ["a", "edited", "held"],
-        ...(committed ? [["b", null, "held"]] : []),
-      ],
-      pages: committed ? ["test"] : [],
-      shelves: ["Concurrent", "Unsorted"],
-      leaked: false,
-    });
+    if (mode === "crash") {
+      const jobs = committed ? [{ url: "a" }, { url: "b" }] : [];
+      assert.deepEqual(state, {
+        theme: committed ? "midnight" : "archive",
+        covers: committed ? '{"unsorted":"test"}' : "original",
+        jobs,
+        held: jobs.map((job) => [job.url, null, "held"]),
+        pages: committed ? ["test"] : [],
+        shelves: ["Unsorted"],
+        leaked: false,
+      });
+    } else {
+      assert.deepEqual(state, {
+        theme: "mono",
+        covers: committed ? '{"unsorted":"test"}' : "original",
+        jobs: [
+          { url: "a", label: "edited" },
+          ...(committed ? [{ url: "b" }] : []),
+          { url: "c" },
+        ],
+        held: [
+          ["a", "edited", "held"],
+          ...(committed ? [["b", null, "held"]] : []),
+        ],
+        pages: committed ? ["test"] : [],
+        shelves: ["Concurrent", "Unsorted"],
+        leaked: false,
+      });
+    }
     assert.deepEqual(errors, []);
     console.log(
       "PASS",
       mode,
-      "closed after",
+      mode === "crash" ? "after" : "closed after",
       boundary,
       "→",
       outcome,
-      "with second-tab edits preserved.",
+      mode === "crash"
+        ? "with original or restored preferences intact."
+        : "with second-tab edits preserved.",
     );
     await context.close();
   }

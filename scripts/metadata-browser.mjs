@@ -114,6 +114,13 @@ try {
             ctx.fillStyle = "white";
             ctx.font = "16px serif";
             ctx.fillText(id, 20, 55);
+            // Shift the same layout from page three of the first edition
+            // to page two in the selected chapter of the second edition.
+            if (id==="1-6-3" || (s===2 && n===4)) {
+              const slot = id==="1-6-3" ? 2 : j;
+              ctx.fillRect(20+((slot-1)%3)*68,80+Math.floor((slot-1)/3)*135,54,95);
+            }
+            if (id==="1-6-1") ctx.fillRect(0,0,240,360);
             const blob = await new Promise((r) => canvas.toBlob(r));
             rows.push({
               id,
@@ -349,12 +356,51 @@ try {
     assert.equal(await pair.evaluate(el => el.scrollWidth <= el.clientWidth), true, "Overflow at " + width);
     await pair.getByLabel("Overlay pages").uncheck();
   }
+  const find=button(pair,"Find similar pages");
+  await restored.setViewportSize({width:320,height:700});
+  // Hold one real image decode so Cancel can be exercised without a timing race.
+  await restored.evaluate(()=>{
+    const decode=window.createImageBitmap;
+    window.createImageBitmap=async (...args)=>{
+      window.createImageBitmap=decode;
+      const bitmap=await decode(...args);
+      await new Promise(resolve=>{window.releaseBitmap=resolve;});
+      return bitmap;
+    };
+  });
+  await find.click();
+  await restored.waitForFunction(()=>typeof window.releaseBitmap==="function");
+  await button(pair,"Cancel search").click();
+  await restored.evaluate(()=>window.releaseBitmap());
+  await pair.getByText("Comparison cancelled.").waitFor();
+  assert.equal(await pair.getByLabel("Second page").inputValue(),"4");
+  await find.click();
+  const matches=pair.getByRole("group",{name:"Suggested pages in the second edition"});
+  await matches.waitFor();
+  const rank=matches.getByRole("button",{name:/^Page [0-9]+ · distance/});
+  assert.equal(await rank.count(),5);
+  assert.match(await rank.first().textContent(),/^Page 2 · distance/);
+  assert.equal(await pair.getByLabel("Second page").inputValue(),"4");
+  await rank.first().click();
+  assert.equal(await pair.getByLabel("Second page").inputValue(),"1");
+  assert.equal(await rank.first().getAttribute("aria-pressed"),"true");
+  assert.equal(await pair.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+  await button(pair,"Hide suggestions").click();
+  assert.equal(await find.evaluate(el=>el===document.activeElement),true);
+  await find.click();
+  await matches.waitFor();
+  await choose("Second chapter",{index:2});
+  await matches.waitFor({state:"hidden"});
+  await choose("First page","0");
+  await find.click();
+  await pair.getByText("Choose a more detailed page to compare.").waitFor();
+  assert.equal(await matches.count(),0);
   await restored.keyboard.press("Escape");
   await pair.waitFor({state:"hidden"});
   await restored.waitForFunction(()=>document.activeElement?.textContent === "Compare editions");
   assert.equal(await history(), beforeComparison);
   assert.equal(await preferences(restored), expected);
-  console.log("PASS manual edition alignment, page offsets, synchronized turns, blend geometry and keyboard opacity at three widths after transfer.");
+  console.log("PASS visual cancellation, chapter-local ranking, blank-page rejection, manual edition alignment, page offsets, synchronized turns, blend geometry and keyboard opacity at three widths after transfer.");
   await button(family,"The Blue Orchard").click();
   assert.equal(await restored.locator(".vt-chapter").count(),8);
   await button(restored,"Series details").click();

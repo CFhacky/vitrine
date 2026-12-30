@@ -1,41 +1,55 @@
+import * as Dialog from "@radix-ui/react-dialog";
 import { Button } from "@/components/cabinet/button";
 import { KEY_GUIDE } from "@/lib/keys";
+import { useModalFocus } from "./use-modal-focus";
 
 export function KeysSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
-  if (!open) return null;
+  const focus = useModalFocus();
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-ink/80 p-0 md:items-center md:p-6"
-      role="presentation"
-      onClick={onClose}
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="keys-title"
-        className="flex max-h-[85dvh] w-full max-w-3xl flex-col gap-4 overflow-hidden rounded-t-lg border border-line bg-surface p-4 md:rounded-lg md:p-6"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div>
-          <h2 id="keys-title" className="text-xl">Keys</h2>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-ink/80" />
+        <Dialog.Content
+          {...focus}
+          className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[85dvh] w-full max-w-3xl flex-col gap-4 overflow-hidden rounded-t-lg border border-line bg-surface p-4 md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-lg md:p-6"
+          onKeyDown={(event) => {
+            if (event.key === "?" || event.key === "F1") {
+              event.preventDefault();
+              onClose();
+            }
+          }}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <Dialog.Title className="text-xl">Keys</Dialog.Title>
+            <Button tone="quiet" onClick={onClose}>
+              Close
+            </Button>
           </div>
-          <Button tone="quiet" onClick={onClose}>
-            Close
-          </Button>
-        </div>
-        <p className="text-sm text-muted">
-          You do not need these. The buttons do the work. On a Mac, Command does what Ctrl does.
-        </p>
-        <ul className="grid gap-x-8 overflow-y-auto sm:grid-cols-2">
-          {KEY_GUIDE.map((item) => (
-            <li key={`${item.id}-${item.keys}`} className="flex items-baseline justify-between gap-3 border-b border-line py-2">
-              <span className="text-sm">{item.label}</span>
-              <kbd className="shrink-0 text-sm text-brass">{item.keys}</kbd>
-            </li>
-          ))}
-        </ul>
-      </div>
-    </div>
+          <Dialog.Description className="text-sm text-muted">
+            Use Command instead of Ctrl on Mac. Reader shortcuts follow your reading direction.
+          </Dialog.Description>
+          <ul
+            className="grid gap-x-8 overflow-y-auto sm:grid-cols-2"
+            tabIndex={0}
+            aria-label="Keyboard shortcuts"
+          >
+            {KEY_GUIDE.map((item) => (
+              <li
+                key={item.id}
+                className="flex items-baseline justify-between gap-3 border-b border-line py-2"
+              >
+                <span className="text-sm">{item.label}</span>
+                <kbd className="shrink-0 text-sm text-brass">{item.keys}</kbd>
+              </li>
+            ))}
+          </ul>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

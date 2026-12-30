@@ -121,6 +121,11 @@ try {
     if (result.overflow || result.failures.length) violations.push(screen);
   }
   await audit("Empty");
+  const address = p.locator("#page-url");
+  await address.focus();
+  await p.keyboard.type("https://example.org/book?chapter=2");
+  assert.equal(await address.inputValue(), "https://example.org/book?chapter=2");
+  await address.clear();
   const [chooser] = await Promise.all([p.waitForEvent("filechooser"), button(p, "Files").click()]);
   assert(chooser.isMultiple());
   await chooser.setFiles([]);
@@ -190,8 +195,41 @@ try {
     await button(p, name).click();
     await p.getByRole("dialog").waitFor();
     await audit(name);
+    assert(
+      await p.getByRole("dialog").evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        return (
+          rect.top >= 0 &&
+          rect.bottom <= window.innerHeight + 1 &&
+          node.scrollWidth <= node.clientWidth
+        );
+      }),
+      name + " exceeds viewport",
+    );
+    for (const key of ["Shift+Tab", "Tab", "Tab", "Shift+Tab"]) {
+      await p.keyboard.press(key);
+      assert(
+        await p.getByRole("dialog").evaluate((node) => node.contains(document.activeElement)),
+        name + " lost keyboard focus",
+      );
+    }
+    await p.evaluate(() => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", "https://example.invalid/unrequested");
+      document.activeElement.dispatchEvent(
+        new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+      );
+      document.activeElement.dispatchEvent(
+        new DragEvent("drop", { dataTransfer: clipboardData, bubbles: true, cancelable: true }),
+      );
+    });
+    assert.equal(await p.evaluate(() => localStorage.getItem("vitrine-url")), null);
     await p.keyboard.press("Escape");
     await p.getByRole("dialog").waitFor({ state: "hidden" });
+    await p.waitForFunction(
+      (trigger) => trigger === document.activeElement,
+      await button(p, name).elementHandle(),
+    );
   }
   for (const theme of ["midnight", "mono", "archive"]) {
     await p.getByLabel("Appearance").selectOption(theme);
@@ -214,11 +252,21 @@ try {
   await p.locator(".vt-volume").first().click();
   await audit("Series");
   await modal("Series details");
+  await button(p, "Select Chapter 1").click();
+  await p.setViewportSize({ width: 568, height: 320 });
+  await modal("PDF (1)");
+  await modal("Save (1)");
+  await p.setViewportSize({ width: 320, height: 700 });
   await p.getByRole("button", { name: /Chapter 1 6 pages/ }).click();
   await audit("Chapter pages");
   await button(p, "All series").click();
   await button(p, "Start reading").click();
   await audit("Reader");
+  await p.keyboard.press("F1");
+  await p.getByRole("dialog", { name: "Keys" }).waitFor();
+  await p.keyboard.press("F1");
+  await p.getByRole("dialog").waitFor({ state: "hidden" });
+  await p.waitForFunction(() => document.activeElement?.classList.contains("vr-stage"));
   await p.setViewportSize({ width: 1280, height: 844 });
   await audit("Reader desktop");
   await p.setViewportSize({ width: 320, height: 700 });

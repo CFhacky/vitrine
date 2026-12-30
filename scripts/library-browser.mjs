@@ -601,6 +601,32 @@ try {
   assert.equal(await restored.getByLabel("PDF paper").inputValue(), "Letter");
   assert.equal(await restored.getByLabel("Orientation").inputValue(), "landscape");
   assert.equal(await restored.getByLabel("Minimum margin").inputValue(), "15");
+  // Hold the first real text-page encoding so cancellation is deterministic.
+  const beforeCancel = await snapshot(restored);
+  await restored.evaluate(() => {
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob = function(callback, ...args) {
+      if (this.width === 1600 && this.height === 2400) {
+        HTMLCanvasElement.prototype.toBlob = encode;
+        window.resumePdfEncoding = () => encode.call(this,callback,...args);
+      } else encode.call(this,callback,...args);
+    };
+  });
+  let cancelledDownloads = 0;
+  const unexpectedDownload = () => { cancelledDownloads++; };
+  restored.on("download",unexpectedDownload);
+  await button(restored,"Export PDF").click();
+  await restored.waitForFunction(() => !!window.resumePdfEncoding);
+  await restored.getByText("0 of 14 pages prepared").waitFor();
+  await button(restored,"Cancel PDF export").click();
+  await restored.getByText(/Cancelling after this operation/).waitFor();
+  await restored.evaluate(() => window.resumePdfEncoding());
+  await button(restored,"Cancel PDF export").waitFor({state:"hidden"});
+  assert.deepEqual(await snapshot(restored),beforeCancel);
+  assert.equal(cancelledDownloads,0);
+  restored.off("download",unexpectedDownload);
+  console.log("PASS cancellation during PDF encoding with no download, state change or history entry.");
+  await button(restored,"Studio").click();
   const printed = await readStudioPdf();
   assert.equal(printed.getPageCount(), 14);
   for (const sheet of printed.getPages())
