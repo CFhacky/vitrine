@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { NotebookPen, X } from "lucide-react";
-import { useMemo, useState, useRef } from "react";
+import { useLayoutEffect, useMemo, useState, useRef } from "react";
 import { changePageLink, useCabinet, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
 import { pageIndex, pageTargets } from "@/lib/page-targets";
@@ -24,6 +24,12 @@ type Props = {
 
 type Location = Citation & { visibleId: string; label?: string };
 type Entry = ReadingNote & Partial<Location>;
+
+const batch = 24;
+
+function searchKey(text: string) {
+  return text.trim().normalize("NFKC").toLowerCase();
+}
 
 function download(rows: Entry[]) {
   const entries = rows.map((row) =>
@@ -64,6 +70,12 @@ function Editor({
   const [body, setBody] = useState(saved?.text ?? "");
   const [tags, setTags] = useState(saved?.tags.join(", ") ?? "");
   const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(batch);
+  const firstNew = useRef<HTMLButtonElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    if (limit > batch) firstNew.current?.focus();
+  }, [limit]);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -110,12 +122,14 @@ function Editor({
   const missingBookmarks = [...new Set(bookmarkIds)].filter(
     (id) => !annotated.has(id) && !citations.has(id),
   );
-  const matches = rows.filter((row) =>
-    [row.series, row.chapter, row.label, row.text, ...row.tags]
-      .join(" ")
-      .toLowerCase()
-      .includes(query.trim().toLowerCase()),
-  );
+  const needle = searchKey(query);
+  const matches = needle
+    ? rows.filter((row) =>
+        searchKey([row.series, row.chapter, row.label, row.text, ...row.tags].join(" ")).includes(
+          needle,
+        ),
+      )
+    : rows;
 
   function selectTarget(id: string) {
     if (targetId === id) return;
@@ -207,6 +221,7 @@ function Editor({
     setBody(next?.text ?? "");
     setTags(next?.tags.join(", ") ?? "");
     if (next && !bookmarkIds.includes(targetId)) onBookmark(targetId);
+    if (remove) editor.current?.focus();
     setStatus(remove ? "Note removed." : "Note saved.");
   }
 
@@ -269,6 +284,7 @@ function Editor({
       <label>
         Page note
         <textarea
+          ref={editor}
           disabled={busy}
           rows={4}
           value={body}
@@ -322,7 +338,10 @@ function Editor({
         aria-label="Search bookmarks and notes"
         placeholder="Search bookmarks, notes and tags"
         value={query}
-        onChange={(e) => setQuery(e.target.value)}
+        onChange={(e) => {
+          setLimit(batch);
+          setQuery(e.target.value);
+        }}
       />
       <div role="status" className="vn-feedback">
         {feedback}
@@ -342,8 +361,9 @@ function Editor({
         <p>Save a note or bookmark a page to start your notebook.</p>
       )}
       {rows.length > 0 && !matches.length && <p>No matches. Try another title, note or tag.</p>}
-      {matches.map((row) => (
+      {matches.slice(0, limit).map((row, index) => (
         <button
+          ref={index === limit - batch ? firstNew : undefined}
           key={row.id}
           className="vn-entry"
           disabled={busy}
@@ -367,6 +387,11 @@ function Editor({
           </span>
         </button>
       ))}
+      {matches.length > limit && (
+        <button disabled={busy} onClick={() => setLimit(limit + batch)}>
+          Show more notes and bookmarks
+        </button>
+      )}
     </>
   );
 }

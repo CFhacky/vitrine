@@ -111,7 +111,7 @@ import {
   type Chapter,
   type Series,
 } from "@/lib/library";
-import { readProgress, writeProgress, type Progress } from "@/lib/progress";
+import { readProgress, createProgressWriter, type Progress } from "@/lib/progress";
 import { SAVE_CHANNEL, isSaveReady } from "@/lib/save-channel";
 import { detectSplitPairs, stitchPairBlob } from "@/lib/stitch-pages";
 import { readImageFrames } from "@/lib/stream-frames";
@@ -444,6 +444,7 @@ function ReadyCabinet() {
   const dragDepth = useRef(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const saveListener = useRef<((event: MessageEvent) => void) | null>(null);
+  const [saveProgress] = useState(() => createProgressWriter(progress));
   const progressRef = useRef(progress);
   progressRef.current = progress;
   const gatherRef = useRef<(target?: string) => Promise<void>>(async () => {});
@@ -584,8 +585,16 @@ function ReadyCabinet() {
     [cabinet.pieces],
   );
 
+  // Merging storage after a bookmark edit can replace seen and history.
+  // Only a real reader transition should move the shared resume position.
+  const lastVisit = useRef<{ chapter: string; page: string } | null>(null);
   useEffect(() => {
-    if (!readingChapter || !cursorPieceId) return;
+    if (!readingChapter || !cursorPieceId) {
+      lastVisit.current = null;
+      return;
+    }
+    if (lastVisit.current?.chapter === readingChapter.key && lastVisit.current.page === cursorPieceId) return;
+    lastVisit.current = { chapter: readingChapter.key, page: cursorPieceId };
     const current = progressRef.current;
     if (seen.has(cursorPieceId) && visibleId(current.history[0]) === cursorPieceId) return;
     const next: Progress = {
@@ -594,9 +603,9 @@ function ReadyCabinet() {
       history: [cursorPieceId, ...current.history.filter((id) => id !== cursorPieceId)].slice(0, 60),
       page: { ...current.page, [readingChapter.key]: cursorPieceId },
     };
-    progressRef.current = next;
-    writeProgress(next);
-    setProgress(next);
+    const saved = saveProgress(next);
+    progressRef.current = saved;
+    setProgress(saved);
     const index = readingPieces.findIndex((piece) => piece.id === cursorPieceId);
     const upcoming = readingPieces[index + 1];
     const src = upcoming ? pieceObjectUrl(upcoming.id) : null;
@@ -604,12 +613,12 @@ function ReadyCabinet() {
       const preload = new Image();
       preload.src = src;
     }
-  }, [cursorPieceId, readingChapter, readingPieces, seen, visibleId]);
+  }, [cursorPieceId, readingChapter, readingPieces, seen, visibleId, saveProgress]);
 
   function remember(next: Progress) {
-    progressRef.current = next;
-    writeProgress(next);
-    setProgress(next);
+    const saved = saveProgress(next);
+    progressRef.current = saved;
+    setProgress(saved);
   }
 
   function markDismissed(urls: string[]) {
@@ -2429,7 +2438,6 @@ function ReadyCabinet() {
               const current = progressRef.current;
               if (current.seen.includes(id)) return;
               const next = { ...current, seen: [...current.seen, id] };
-              progressRef.current = next;
               remember(next);
             }}
             pieces={readingPieces}

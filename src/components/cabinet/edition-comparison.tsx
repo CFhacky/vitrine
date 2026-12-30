@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Series } from "@/lib/library";
@@ -18,6 +18,22 @@ function Pair({ current, alternatives, records }: Props) {
   const [overlay, setOverlay] = useState(false);
   const [opacity, setOpacity] = useState(50);
 
+  const preview = useRef<HTMLDivElement>(null);
+  const directions = useId();
+  const previous = useRef<HTMLButtonElement>(null);
+  const next = useRef<HTMLButtonElement>(null);
+  const pressed = useRef<HTMLButtonElement | null>(null);
+
+  // At either end the last turn disables its own button. Keep keyboard
+  // navigation on the available turn without moving focus from the preview.
+  useLayoutEffect(() => {
+    if (pressed.current?.disabled) {
+      const reverse = pressed.current === next.current ? previous : next;
+      reverse.current?.focus();
+    }
+    pressed.current = null;
+  }, [leftPage, rightPage]);
+
   const name = (book: Series) => {
     const label = records[book.shelfId]?.edition;
     return label ? book.name + " · " + label : book.name;
@@ -30,7 +46,11 @@ function Pair({ current, alternatives, records }: Props) {
   if (!other || !left || !right || !first || !second)
     return <p role="alert">The selection changed. Reopen the comparison to choose new pages.</p>;
 
-  function step(offset: number) {
+  const atStart = leftPage === 0 || rightPage === 0;
+  const atEnd = leftPage + 1 === left.pieces.length || rightPage + 1 === right.pieces.length;
+  function step(offset: -1 | 1, button?: HTMLButtonElement) {
+    if (offset < 0 ? atStart : atEnd) return;
+    if (button === document.activeElement) pressed.current = button;
     setLeftPage(leftPage + offset);
     setRightPage(rightPage + offset);
   }
@@ -107,13 +127,19 @@ function Pair({ current, alternatives, records }: Props) {
         {controls("Second", other, rightId, rightPage, setRightId, setRightPage)}
       </div>
       <div className="ve-bar">
-        <button type="button" disabled={leftPage === 0 || rightPage === 0} onClick={() => step(-1)}>
+        <button
+          ref={previous}
+          type="button"
+          disabled={atStart}
+          onClick={(event) => step(-1, event.currentTarget)}
+        >
           Previous pair
         </button>
         <button
+          ref={next}
           type="button"
-          disabled={leftPage + 1 === left.pieces.length || rightPage + 1 === right.pieces.length}
-          onClick={() => step(1)}
+          disabled={atEnd}
+          onClick={(event) => step(1, event.currentTarget)}
         >
           Next pair
         </button>
@@ -134,6 +160,7 @@ function Pair({ current, alternatives, records }: Props) {
               max={100}
               step={5}
               value={opacity}
+              aria-valuetext={opacity + "%"}
               onChange={(event) => setOpacity(Number(event.target.value))}
             />
             {opacity}%
@@ -145,9 +172,29 @@ function Pair({ current, alternatives, records }: Props) {
         query={first.id}
         chapter={right}
         selected={rightPage}
-        show={setRightPage}
+        show={(index) => {
+          setRightPage(index);
+          preview.current?.focus({ preventScroll: true });
+          preview.current?.scrollIntoView({ block: "nearest" });
+        }}
       />
-      <div className="ve-pair ve-images" data-overlay={overlay}>
+      <p id={directions}>With the images in focus, use the left and right arrows to turn both pages.</p>
+      <div
+        ref={preview}
+        role="group"
+        aria-label="Compared pages"
+        aria-describedby={directions}
+        aria-keyshortcuts="ArrowLeft ArrowRight"
+        tabIndex={0}
+        className="ve-pair ve-images"
+        data-overlay={overlay}
+        onKeyDown={(event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          step(event.key === "ArrowLeft" ? -1 : 1);
+        }}
+      >
         <img
           alt={name(current) + ", " + left.label + ", page " + (leftPage + 1)}
           src={pieceObjectUrl(first.id) ?? undefined}

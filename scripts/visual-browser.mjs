@@ -26,7 +26,9 @@ try {
     const result = Array.isArray(built) ? built[0] : built;
     await page.addScriptTag({ content: result.output[0].code });
   }
-  const report = await page.evaluate(async () => {
+  const count = Number(process.env.VITRINE_VISUAL_PAGES ?? 0);
+  assert.ok(Number.isInteger(count) && count >= 0 && count <= 5000);
+  const report = await page.evaluate(async (count) => {
     const { computeDHash, hammingDistanceHex } = window.probe;
     const { closestPage, sampleDistance, visualSample } = window.compare;
     const signal = new AbortController().signal;
@@ -35,6 +37,7 @@ try {
     async function sample(blob, id) {
       return { id, blob, hash: await computeDHash(blob), shape: await visualSample(blob, signal) };
     }
+    const crops = [0, 0.05, 0.12, 0.16];
     const originals = [],
       variants = [];
     for (let id = 0; id < 32; id++) {
@@ -65,7 +68,7 @@ try {
         ctx.restore();
       }
       originals.push(await sample(await encode(canvas), id));
-      for (const crop of [0, 0.05, 0.12]) {
+      for (const crop of crops) {
         const out = document.createElement("canvas");
         out.width = 192;
         out.height = 288;
@@ -90,10 +93,12 @@ try {
       }
     }
     const scores = [];
-    for (const crop of [0, 0.05, 0.12]) {
+    for (const crop of crops) {
       let hashFirst = 0,
         first = 0,
-        topFive = 0;
+        topFive = 0,
+        nearestUnrelated = 1,
+        worstTrue = 0;
       for (const query of variants.filter((q) => q.crop === crop)) {
         const ranked = originals.map((o) => ({
           id: o.id,
@@ -102,10 +107,12 @@ try {
         }));
         if (ranked.slice().sort((a, b) => a.hash - b.hash)[0].id === query.id) hashFirst++;
         ranked.sort((a, b) => a.dist - b.dist);
+        nearestUnrelated = Math.min(nearestUnrelated, ranked.find((o) => o.id !== query.id).dist);
+        worstTrue = Math.max(worstTrue, ranked.find((o) => o.id === query.id).dist);
         if (ranked[0].id === query.id) first++;
         if (ranked.slice(0, 5).some((o) => o.id === query.id)) topFive++;
       }
-      scores.push({ crop, hashFirst, first, topFive });
+      scores.push({ crop, hashFirst, first, topFive, nearestUnrelated, worstTrue });
     }
     const blank = await encode(document.createElement("canvas"));
     const start = performance.now();
@@ -115,26 +122,102 @@ try {
       signal,
     );
     const ms = Math.round(performance.now() - start);
+    // A better late candidate must displace the last tied page. Earlier
+    // equal scores keep their chapter order even when we only retain five.
+    const ties = await closestPage(
+      originals[0].blob,
+      [
+        ...Array.from({ length: 7 }, (_, id) => ({ id, blob: originals[1].blob })),
+        { id: 7, blob: variants[crops.length - 1].blob },
+      ],
+      signal,
+    );
     const cancel = new AbortController();
     const task = closestPage(originals[0].blob, originals, cancel.signal);
     cancel.abort();
+    const aborted = await task.then(
+      () => false,
+      (error) => error.name === "AbortError",
+    );
+    let sustained;
+    if (count) {
+      // Reuse synthetic sources, decode every candidate and put the best
+      // hit last. Track real ImageBitmap lifetimes across abort and retry.
+      const candidates = Array.from({ length: count }, (_, id) => ({
+        id,
+        blob: originals[id === count - 1 ? 0 : 1 + (id % (originals.length - 1))].blob,
+      }));
+      const create = window.createImageBitmap;
+      const close = ImageBitmap.prototype.close;
+      const live = new Set();
+      const stop = new AbortController();
+      let opened = 0,
+        peak = 0;
+      const interruptAt = 2 + Math.floor(count / 2);
+      window.createImageBitmap = async (...args) => {
+        const image = await create(...args);
+        live.add(image);
+        peak = Math.max(peak, live.size);
+        if (++opened === interruptAt) stop.abort();
+        return image;
+      };
+      ImageBitmap.prototype.close = function () {
+        close.call(this);
+        live.delete(this);
+      };
+      try {
+        const interrupted = await closestPage(variants[0].blob, candidates, stop.signal).then(
+          () => false,
+          (error) => error.name === "AbortError",
+        );
+        const afterAbort = live.size;
+        const start = performance.now();
+        const retried = await closestPage(variants[0].blob, candidates, signal);
+        sustained = {
+          count,
+          interrupted,
+          afterAbort,
+          opened,
+          peak,
+          remaining: live.size,
+          best: retried[0]?.id,
+          ms: Math.round(performance.now() - start),
+        };
+      } finally {
+        window.createImageBitmap = create;
+        ImageBitmap.prototype.close = close;
+      }
+    }
     return {
       scores,
+      sustained,
+      ties: ties.map((x) => x.id),
       ms,
       ids: list.map((x) => x.id),
-      aborted: await task.then(
-        () => false,
-        (error) => error.name === "AbortError",
-      ),
+      aborted,
     };
-  });
+  }, count);
   console.log(JSON.stringify(report));
   assert.equal(report.scores[0].first, 32);
-  assert.ok(report.scores[1].topFive >= 28);
+  for (const score of report.scores) {
+    assert.ok(score.first >= 30);
+    assert.equal(score.topFive, 32);
+    assert.ok(score.nearestUnrelated > 0);
+  }
+  assert.deepEqual(report.ties, [7, 0, 1, 2, 3]);
   assert.equal(report.ids.length, 5);
   assert.equal(report.ids[0], 0);
   assert.ok(report.ids.every(Number.isInteger));
   assert.ok(report.aborted);
+  if (count) {
+    const run = report.sustained;
+    assert.ok(run.interrupted);
+    assert.equal(run.afterAbort, 0);
+    assert.equal(run.opened, 2 + Math.floor(count / 2) + count + 1);
+    assert.equal(run.peak, 1);
+    assert.equal(run.remaining, 0);
+    assert.equal(run.best, count - 1);
+  }
 } finally {
   await browser.close();
 }
