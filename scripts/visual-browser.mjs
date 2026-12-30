@@ -132,6 +132,54 @@ try {
       ],
       signal,
     );
+    // Hold the first real candidate bitmap after decoding. Cancelling and
+    // immediately retrying may not race it or cache that cancelled sample.
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const originalDecode = window.createImageBitmap;
+    const pendingIndex = window.compare.createVisualIndex();
+    let reads = 0,
+      late,
+      retry;
+    window.createImageBitmap = async (...args) => {
+      if (++reads !== 2) return originalDecode(...args);
+      late = await originalDecode(...args);
+      entered.resolve();
+      await release.promise;
+      return late;
+    };
+    try {
+      const lookup = (signal) =>
+        closestPage(originals[0].blob, [originals[0]], signal, pendingIndex);
+      let cancelled = 0;
+      const cancelLookup = async (stop) => {
+        try {
+          await lookup(stop.signal);
+        } catch (error) {
+          if (error.name !== "AbortError") throw error;
+          cancelled++;
+        }
+      };
+      const first = new AbortController();
+      const pending = cancelLookup(first);
+      await Promise.race([entered.promise, pending]);
+      first.abort();
+      const second = new AbortController();
+      const queued = cancelLookup(second);
+      second.abort();
+      const current = lookup(signal);
+      // Observe settled promises at the next task, without a timing cutoff.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      retry = { cancelled, beforeRelease: reads };
+      release.resolve();
+      await Promise.all([pending, queued]);
+      retry.best = (await current)[0]?.id;
+      retry.closed = late.width === 0;
+      retry.reads = reads;
+    } finally {
+      release.resolve();
+      window.createImageBitmap = originalDecode;
+    }
     const cancel = new AbortController();
     const task = closestPage(originals[0].blob, originals, cancel.signal);
     cancel.abort();
@@ -228,6 +276,7 @@ try {
     }
     return {
       repeated,
+      retry,
       scores,
       sustained,
       ties: ties.map((x) => x.id),
@@ -237,6 +286,13 @@ try {
     };
   }, count);
   console.log(JSON.stringify(report));
+  assert.deepEqual(report.retry, {
+    cancelled: 2,
+    beforeRelease: 2,
+    best: 0,
+    closed: true,
+    reads: 4,
+  });
   const repeated = report.repeated;
   assert.equal(repeated.first, repeated.count + 1);
   assert.equal(repeated.second, Math.max(0, repeated.count - 512) + 1);

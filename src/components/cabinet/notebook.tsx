@@ -2,9 +2,9 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { revealDialogFocus } from "./dialog-focus";
 import { NotebookPen, X } from "lucide-react";
 import { useLayoutEffect, useMemo, useState, useRef } from "react";
-import { changePageLink, useCabinet, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
-import { buildLibrary } from "@/lib/library";
-import { pageIndex, pageTargets } from "@/lib/page-targets";
+import { changePageLink, pieceObjectUrl } from "@/lib/cabinet-store";
+import type { ReaderIndex } from "./reader";
+import { pageTargets } from "@/lib/page-targets";
 import {
   notebookMarkdown,
   parseTags,
@@ -16,6 +16,7 @@ import {
 } from "@/lib/notebook";
 
 type Props = {
+  indexData: ReaderIndex;
   current: Citation;
   parts: string[];
   bookmarkIds: string[];
@@ -48,6 +49,7 @@ function download(rows: Entry[]) {
 }
 
 function Editor({
+  indexData: { library, byId, visibleId },
   current,
   parts,
   bookmarkIds,
@@ -80,16 +82,17 @@ function Editor({
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
-  const { pieces, shelves } = useCabinet();
   const { citations, targets, displayed } = useMemo(() => {
     const ids = new Set([...bookmarkIds, ...notes.map((row) => row.id)]);
     const pages = new Map<string, Location>();
-    const visibleId = pageIndex(pieces);
-    const byId = new Map(pieces.map((piece) => [piece.id, piece]));
+    // Only annotated, bookmarked and current pages need a full alias walk.
+    const relevant = new Set([...ids].map(visibleId));
+    relevant.add(current.id);
     let targets: ReturnType<typeof pageTargets> = [];
-    for (const series of buildLibrary(pieces, shelves, new Set(), UNSORTED_ID)) {
+    for (const series of library) {
       for (const chapter of series.chapters)
         chapter.pieces.forEach((p, index) => {
+          if (!relevant.has(p.id)) return;
           const piece = byId.get(p.id);
           if (!piece) return;
           // A note belongs to its own page ID even when several IDs share
@@ -110,7 +113,7 @@ function Editor({
         });
     }
     return { citations: pages, targets, displayed: byId.get(current.id) };
-  }, [bookmarkIds, notes, current.id, pieces, shelves]);
+  }, [bookmarkIds, notes, current.id, library, byId, visibleId]);
   const annotated = new Set(notes.map((row) => row.id));
   const rows: Entry[] = notes.map((note) => ({
     ...note,

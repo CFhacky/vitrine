@@ -2,7 +2,7 @@ import { dialogFocus } from "./dialog-focus";
 import { useModalFocus } from "./use-modal-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Download, ExternalLink, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ChangeEvent } from "react";
 import { Button } from "@/components/cabinet/button";
 import { formatBytes, formatWhen } from "@/lib/format";
 import {
@@ -46,6 +46,40 @@ function parseTags(value: string): string[] {
   return tags;
 }
 
+async function save(piece: Piece, patch: Parameters<typeof updatePiece>[1]) {
+  try {
+    await updatePiece(piece.id, patch, piece);
+    return true;
+  } catch (error) {
+    toast.error(error instanceof Error ? error.message : "Could not update that picture.");
+    return false;
+  }
+}
+
+// A focused field is not necessarily an edit. Keep the original value for
+// conflict checks and leave other fields free to reflect a peer's changes.
+function useDraft(piece: Piece | null, field: "title" | "artist" | "tags" | "notes") {
+  const [draft, setDraft] = useState<{ source: Piece; value: string } | null>(null);
+  useEffect(() => setDraft(null), [piece?.id]);
+  const active = draft && draft.source.id === piece?.id ? draft : null;
+  const text = (page: Piece) => field === "tags" ? page.tags.join(", ") : page[field];
+  return {
+    value: active?.value ?? (piece ? text(piece) : ""),
+    onChange(event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) {
+      if (piece) setDraft({ source: active?.source ?? piece, value: event.target.value });
+    },
+    async onBlur() {
+      if (!active) return;
+      const { source, value } = active;
+      if (value !== text(source)) {
+        const patch = field === "tags" ? { tags: parseTags(value) } : { [field]: value };
+        if (!(await save(source, patch))) return;
+      }
+      setDraft((latest) => latest === active ? null : latest);
+    },
+  };
+}
+
 export function Inspector({
   piece,
   shelves,
@@ -60,31 +94,12 @@ export function Inspector({
   onNext?: () => void;
 }) {
   const focus = useModalFocus();
-  const [title, setTitle] = useState("");
-  const [artist, setArtist] = useState("");
-  const [notes, setNotes] = useState("");
-  const [tags, setTags] = useState("");
+  const title = useDraft(piece, "title");
+  const artist = useDraft(piece, "artist");
+  const tags = useDraft(piece, "tags");
+  const notes = useDraft(piece, "notes");
   const [confirming, setConfirming] = useState(false);
-
-  useEffect(() => {
-    if (!piece) return;
-    setTitle(piece.title);
-    setArtist(piece.artist);
-    setNotes(piece.notes);
-    setTags(piece.tags.join(", "));
-    setConfirming(false);
-    // Reset the draft only when a different picture is opened.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [piece?.id]);
-
-  async function save(patch: Parameters<typeof updatePiece>[1]) {
-    if (!piece) return;
-    try {
-      await updatePiece(piece.id, patch);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not update that picture.");
-    }
-  }
+  useEffect(() => setConfirming(false), [piece?.id]);
 
   const preview = piece ? pieceObjectUrl(piece.id) : null;
 
@@ -110,7 +125,7 @@ export function Inspector({
               </div>
               <div className="flex min-w-0 flex-col gap-4 p-4 md:p-6">
                 <div className="flex items-start justify-between gap-3">
-                  <p className="font-display text-2xl leading-tight">{title || "Untitled"}</p>
+                  <p className="font-display text-2xl leading-tight">{title.value || "Untitled"}</p>
                   <Dialog.Close className="inline-flex size-11 shrink-0 items-center justify-center rounded-md border border-line text-fg hover:border-brass" aria-label="Close">
                     <X className="size-4" />
                   </Dialog.Close>
@@ -118,18 +133,14 @@ export function Inspector({
                 <label className="flex flex-col gap-1 text-sm text-muted">
                   Title
                   <input
-                    value={title}
-                    onChange={(event) => setTitle(event.target.value)}
-                    onBlur={() => void save({ title })}
+                    {...title}
                     className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
                   Artist
                   <input
-                    value={artist}
-                    onChange={(event) => setArtist(event.target.value)}
-                    onBlur={() => void save({ artist })}
+                    {...artist}
                     className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
@@ -137,7 +148,7 @@ export function Inspector({
                   Shelf
                   <select
                     value={piece.shelfId}
-                    onChange={(event) => void save({ shelfId: event.target.value })}
+                    onChange={(event) => void save(piece, { shelfId: event.target.value })}
                     className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   >
                     {shelves.map((shelf) => (
@@ -150,9 +161,7 @@ export function Inspector({
                 <label className="flex flex-col gap-1 text-sm text-muted">
                   Tags
                   <input
-                    value={tags}
-                    onChange={(event) => setTags(event.target.value)}
-                    onBlur={() => void save({ tags: parseTags(tags) })}
+                    {...tags}
                     placeholder="study, night, reference"
                     className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case placeholder:text-muted"
                   />
@@ -160,9 +169,7 @@ export function Inspector({
                 <label className="flex flex-col gap-1 text-sm text-muted">
                   Notes
                   <textarea
-                    value={notes}
-                    onChange={(event) => setNotes(event.target.value)}
-                    onBlur={() => void save({ notes })}
+                    {...notes}
                     rows={4}
                     className="rounded-md border border-muted bg-bg px-3 py-2 text-base tracking-normal text-fg normal-case"
                   />

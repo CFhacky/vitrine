@@ -35,7 +35,10 @@ export function createChapterWorker(start: () => Worker) {
   let busy = false;
   const lifetime = new AbortController();
   function release() {
-    worker?.terminate();
+    if (worker) {
+      worker.onerror = worker.onmessageerror = null;
+      worker.terminate();
+    }
     worker = undefined;
     count = 0;
   }
@@ -56,6 +59,18 @@ export function createChapterWorker(start: () => Worker) {
         const result = await processImage(worker, input, stop, progress, count);
         stop.throwIfAborted();
         if (++count === 8) release();
+        else {
+          // Between pages the caller may be saving a layer or preparing
+          // the next image. Do not leak late diagnostics or reuse a dead
+          // worker. The next page must load its model from scratch.
+          const idle = worker;
+          const retire = (event: Event) => {
+            event.preventDefault();
+            if (worker === idle && !busy) release();
+          };
+          idle.onerror = retire;
+          idle.onmessageerror = retire;
+        }
         return result;
       } catch (error) {
         release();

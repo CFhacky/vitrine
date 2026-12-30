@@ -196,3 +196,47 @@ test("closing a chapter retires a stalled worker and settles its active page", a
   await assert.rejects(result, { name: "AbortError" });
   assert.equal(retired, 1);
 });
+
+test("a chapter discards idle worker faults between blank and short pages", async () => {
+  for (const fault of ["error", "messageerror"]) {
+    const calls: string[][] = [];
+    let stopped = 0;
+    let current!: Worker;
+    const session = createChapterWorker(() => {
+      const sent: string[] = [];
+      calls.push(sent);
+      const worker = {
+        onmessage: null as null | ((event: unknown) => void),
+        postMessage({ action, jobId }: { action: string; jobId: string }) {
+          sent.push(action);
+          const data = { text: calls.length === 1 ? "" : "A", blocks: [] };
+          worker.onmessage?.({ data: { action, jobId, status: "resolve", data } });
+        },
+        terminate() {
+          stopped++;
+        },
+      };
+      current = worker as unknown as Worker;
+      return current;
+    });
+    const run = () => session.recognize(input, new AbortController().signal, assert.fail);
+    assert.equal((await run()).text, "");
+    const failed = current;
+    if (fault === "error") {
+      const event = new Event("error", { cancelable: true }) as ErrorEvent;
+      failed.onerror?.(event);
+      assert.ok(event.defaultPrevented);
+    } else {
+      failed.onmessageerror?.(new MessageEvent("messageerror"));
+    }
+    assert.equal(stopped, 1);
+    assert.equal(failed.onerror, null);
+    assert.equal(failed.onmessageerror, null);
+    assert.equal((await run()).text, "A");
+    assert.deepEqual(calls, [actions, actions]);
+    session.close();
+    assert.equal(stopped, 2);
+    assert.equal(current.onerror, null);
+    assert.equal(current.onmessageerror, null);
+  }
+});

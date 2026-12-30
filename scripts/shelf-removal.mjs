@@ -18,6 +18,19 @@ try {
     `
     import * as db from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
+    window.inspect = async (id) => {
+      const { createElement } = await import("react");
+      const { createRoot } = await import("react-dom/client");
+      const { Inspector } = await import("../src/components/cabinet/inspector");
+      const { Toaster } = await import("sonner");
+      function View() {
+        const { pieces, shelves } = db.useCabinet();
+        const piece = pieces.find((p) => p.id === id);
+        return createElement(Inspector, { piece, shelves, onClose() {} });
+      }
+      const root = document.body.appendChild(document.createElement("div"));
+      createRoot(root).render([createElement(View, { key: 1 }), createElement(Toaster, { key: 2 })]);
+    };
     window.input = async (shelfId, title) => {
       const blob = new Blob([title], { type: "image/png" });
       const pdf = new Blob(["source " + title], { type: "application/pdf" });
@@ -276,6 +289,7 @@ try {
     "PASS undo, split and legacy restore retain bytes without orphaning active or nested pages.",
   );
   await checkCoverRefresh(tab);
+  await checkLegacyEdits(tab);
 } finally {
   await browser?.close();
   await rm(dir, { recursive: true, force: true });
@@ -369,5 +383,228 @@ async function checkCoverRefresh(open) {
   );
   console.log(
     "PASS peer repair, Undo and removal refreshed pixels and released the old preview URL.",
+  );
+}
+
+async function checkLegacyEdits(open) {
+  // Closing the last page ends WebKit's persistent test session.
+  const owner = await open();
+  const previous = owner
+    .context()
+    .pages()
+    .filter((page) => page !== owner);
+  await Promise.all(previous.map((page) => page.close()));
+  const { destination, tags, title } = await owner.evaluate(async () => {
+    const db = window.db;
+    const source = (await db.addShelf("Old scans")).id;
+    const destination = (await db.addShelf("Plates")).id;
+    const tags = Array.from({ length: 14 }, (_, index) => "historical label " + index);
+    const title = "Frontispiece ".repeat(14);
+    const connection = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("vitrine");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const tx = connection.transaction("pieces", "readwrite");
+    const store = tx.objectStore("pieces");
+    for (const [id, shelfId, savedAt, order] of [
+      ["moved", source, 1, 40],
+      ["first", destination, 2, 30],
+      ["orphan", "missing-shelf", 3],
+    ]) {
+      const blob = new Blob([id], { type: "image/png" });
+      store.add({
+        id,
+        shelfId,
+        savedAt,
+        blob,
+        bytes: blob.size,
+        mime: blob.type,
+        width: 1,
+        height: 1,
+        artist: "  credited  ",
+        notes: "",
+        host: "",
+        title: id === "moved" ? title : id,
+        sourcePage: "https://shelf.test/unnumbered",
+        imageUrl: id,
+        ...(order !== undefined && { order, tags }),
+      });
+    }
+    await new Promise((resolve, reject) => {
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+    connection.close();
+    await db.refreshForImport();
+    return { destination, tags, title };
+  });
+  const peer = await open();
+  function ordering(tab) {
+    return tab.evaluate(
+      (shelf) =>
+        window.db
+          .getCabinetSnapshot()
+          .pieces.filter((piece) => piece.shelfId === shelf)
+          .sort((a, b) => a.order - b.order || a.savedAt - b.savedAt)
+          .map(({ id, order }) => [id, order]),
+      destination,
+    );
+  }
+  await peer.evaluate((shelf) => window.db.movePieces(["moved"], shelf), destination);
+  const afterMove = await ordering(peer);
+  await owner.evaluate(() => window.db.updatePiece("moved", { notes: "  new note  " }));
+  const afterEdit = await ordering(owner);
+  const result = await owner.evaluate(async () => {
+    const db = window.db;
+    await db.updatePiece("orphan", { notes: "kept" });
+    await db.tagPieces(["first"], "additional");
+    const visible = db.getCabinetSnapshot().pieces.find((p) => p.id === "orphan");
+    const { pages } = await db.readRawCabinet();
+    const moved = pages.find((p) => p.id === "moved");
+    const raw = pages.find((p) => p.id === "orphan");
+    return {
+      fullTagList: pages.find((p) => p.id === "first").tags,
+      moved: [
+        moved.title,
+        moved.tags,
+        moved.artist,
+        moved.notes,
+        moved.order,
+        await moved.blob.text(),
+      ],
+      displayed: [visible.shelfId, visible.tags, Number.isInteger(visible.order)],
+      stored: [raw.shelfId, "tags" in raw, "order" in raw, raw.notes, await raw.blob.text()],
+    };
+  });
+  await owner.reload();
+  await owner.waitForFunction(() => !!window.db);
+  const cold = await ordering(owner);
+  const repair = await owner.evaluate(async () => {
+    const db = window.db;
+    const view = () => db.getCabinetSnapshot().pieces.find((piece) => piece.id === "orphan");
+    window.repairOrphan = async () => {
+      const raw = (await db.readRawCabinet()).pages.find((piece) => piece.id === "orphan");
+      const { sourceDigest } = await window.input(raw.shelfId, "orphan");
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const png = await new Promise((resolve) => canvas.toBlob(resolve));
+      await db.replaceDamagedImage(raw, sourceDigest, new File([png], "replacement.png"));
+      return view();
+    };
+    const shelf = (await window.repairOrphan()).shelfId;
+    await db.refreshForImport();
+    const undo = await db.undoImageReplacement(view()).then(
+      () => true,
+      () => false,
+    );
+    const stored = (await db.readRawCabinet()).pages.find((piece) => piece.id === "orphan");
+    return [
+      shelf,
+      undo,
+      view().shelfId,
+      stored.shelfId,
+      stored.imageRevision === undefined,
+      undo && (await stored.blob.text()) === "orphan",
+    ];
+  });
+  assert.deepEqual(cold, [
+    ["first", 0],
+    ["moved", 1],
+  ]);
+  assert.deepEqual(
+    { afterMove, afterEdit, repair, ...result },
+    {
+      afterMove: cold,
+      afterEdit: cold,
+      repair: ["unsorted", true, "unsorted", "missing-shelf", true, true],
+      fullTagList: tags,
+      moved: [title, tags, "  credited  ", "new note", 40, "moved"],
+      displayed: ["unsorted", [], true],
+      stored: ["missing-shelf", false, false, "kept", "orphan"],
+    },
+  );
+  // The fallback and an explicit move to Unsorted look identical. The
+  // earlier repair guard must still notice that the stored shelf changed.
+  await owner.evaluate(async () => {
+    const repaired = await window.repairOrphan();
+    window.textFor = (text) => ({
+      digest: repaired.sourceDigest,
+      source: "ocr",
+      boxes: [{ text, x: 0, y: 0, w: 1, h: 1 }],
+    });
+    await window.db.savePageText(repaired, window.textFor("kept"));
+    window.oldRepair = window.db.getCabinetSnapshot().pieces.find((p) => p.id === "orphan");
+  });
+  await peer.evaluate(() => window.db.movePieces(["orphan"], "unsorted"));
+  await owner.evaluate(() => window.db.refreshForImport());
+  await assert.rejects(
+    owner.evaluate(() => window.db.undoImageReplacement(window.oldRepair)),
+    /Page changed/,
+  );
+  await assert.rejects(
+    owner.evaluate(() => window.db.savePageText(window.oldRepair, window.textFor("stale"))),
+    /Page changed/,
+  );
+  assert.equal(
+    await owner.evaluate(async () => {
+      const { pages } = await window.db.readRawCabinet();
+      return pages.find((p) => p.id === "orphan").pageText.boxes[0].text;
+    }),
+    "kept",
+  );
+  await checkInspector(owner, peer, tags);
+  console.log(
+    "PASS legacy metadata, raw fallback placement and unnumbered order survive peer moves and edits.",
+  );
+}
+
+async function checkInspector(owner, peer, tags) {
+  await owner.evaluate(() => window.inspect("moved"));
+  const field = (name) => owner.getByRole("textbox", { name, exact: true });
+  await field("Title").waitFor();
+  await peer.evaluate(() => window.db.updatePiece("moved", { title: "Peer title" }));
+  for (const name of ["Title", "Artist", "Tags"]) await field(name).press("Tab");
+  const notes = field("Notes");
+  await notes.fill("Reader note");
+  await notes.press("Tab");
+  await owner.waitForFunction(() =>
+    window.db
+      .getCabinetSnapshot()
+      .pieces.some((piece) => piece.id === "moved" && piece.notes === "Reader note"),
+  );
+  const current = () =>
+    owner.evaluate(async () => {
+      const { pages } = await window.db.readRawCabinet();
+      const { title, artist, tags, notes } = pages.find((piece) => piece.id === "moved");
+      return { title, artist, tags, notes };
+    });
+  assert.deepEqual(await current(), {
+    title: "Peer title",
+    artist: "  credited  ",
+    tags,
+    notes: "Reader note",
+  });
+  for (const name of ["Artist", "Tags", "Title", "Notes"]) {
+    await field(name).fill("");
+    await field(name).press("Tab");
+  }
+  await owner.waitForFunction(() =>
+    window.db
+      .getCabinetSnapshot()
+      .pieces.some(
+        (p) =>
+          p.id === "moved" && p.title === "Untitled" && !p.notes && !p.tags.length && !p.artist,
+      ),
+  );
+  assert.deepEqual(await current(), { title: "Untitled", artist: "", tags: [], notes: "" });
+  await notes.fill("Unsaved draft");
+  await peer.evaluate(() => window.db.updatePiece("moved", { notes: "Peer note" }));
+  await notes.press("Tab");
+  await owner.getByText(/field changed in another tab/i).waitFor({ state: "attached" });
+  assert.equal(await notes.inputValue(), "Unsaved draft");
+  assert.equal((await current()).notes, "Peer note");
+  console.log(
+    "PASS Inspector ignores untouched fields, commits clears and keeps conflicting drafts.",
   );
 }
