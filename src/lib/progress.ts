@@ -43,8 +43,14 @@ function decodeProgress(parsed: Partial<Progress>): Progress {
   };
 }
 
-// Apply only this reader's edits to the snapshot currently on disk. In
-// particular, an unchanged bookmark must not resurrect another tab's removal.
+function accumulated(saved: string[], next: string[]) {
+  if (saved === next || (saved.length <= next.length && saved.every((id, i) => next[i] === id))) {
+    return next;
+  }
+  return [...new Set([...saved, ...next])];
+}
+
+// Apply only this reader’s edits. An unchanged bookmark must not undo a peer removal.
 function mergeProgress(before: Progress, next: Progress, latest: Progress): Progress {
   const page = { ...latest.page };
   for (const [chapter, id] of Object.entries(next.page)) {
@@ -62,8 +68,8 @@ function mergeProgress(before: Progress, next: Progress, latest: Progress): Prog
     ...latest,
     page,
     bookmarks: [...bookmarks],
-    seen: [...new Set([...latest.seen, ...next.seen])],
-    exported: [...new Set([...latest.exported, ...next.exported])],
+    seen: accumulated(latest.seen, next.seen),
+    exported: accumulated(latest.exported, next.exported),
     history:
       visit && visit !== before.history[0]
         ? [visit, ...latest.history.filter((id) => id !== visit)].slice(0, 60)
@@ -83,17 +89,29 @@ export function createProgressWriter(initial: Progress, storage?: ProgressStorag
   // A failed write changes the in-memory view only. Retry its edits against
   // the last successful baseline, even if a different tab has since saved.
   let baseline = initial;
+  let snapshot: string | undefined;
+  let savedList: ReturnType<typeof readListProgress>["readLater"];
   return (next: Progress): Progress => {
     try {
       const target = storage ?? localStorage;
       const raw = target.getItem(PROGRESS_KEY);
-      const data = readListProgress(raw);
-      const merged = raw ? mergeProgress(baseline, next, decodeProgress(data as Partial<Progress>)) : next;
-      target.setItem(
-        PROGRESS_KEY,
-        JSON.stringify({ ...data, ...merged, readLater: data.readLater }),
-      );
+      // Page turns commonly revisit a large unchanged progress record.
+      // Compare the actual bytes every time, parsing and merging only when
+      // the stored value is new to this writer. Never cache a refused write.
+      const unchanged = snapshot === raw;
+      const data = unchanged ? { ...baseline, readLater: savedList } : readListProgress(raw);
+      const merged = raw
+        ? mergeProgress(
+            baseline,
+            next,
+            unchanged ? baseline : decodeProgress(data as Partial<Progress>),
+          )
+        : next;
+      const serialized = JSON.stringify({ ...data, ...merged, readLater: data.readLater });
+      target.setItem(PROGRESS_KEY, serialized);
       baseline = merged;
+      snapshot = serialized;
+      savedList = data.readLater;
       return merged;
     } catch {
       return next;

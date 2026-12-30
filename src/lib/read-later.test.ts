@@ -71,3 +71,60 @@ test("list writes preserve progress, reject stale edits and survive subsequent p
     assert.deepEqual(JSON.parse(raw), { readLater: invalid });
   }
 });
+
+test("ambiguous active page IDs never pick the last edition or chapter", () => {
+  const [first, second] = books;
+  const [chapter] = first.chapters;
+  const [page] = chapter.pieces;
+  const duplicate = { ...chapter, key: "duplicate", label: "Duplicate" };
+  const other = {
+    ...second,
+    chapters: [{ ...second.chapters[0], pieces: [{ ...page, shelfId: second.shelfId }] }],
+  };
+  const linked = { ...a, anchor: "old-join" };
+  const alias = (id: string) => (id === linked.anchor ? a.anchor : id);
+  for (const library of [
+    [first, other],
+    [other, first],
+    [{ ...first, chapters: [chapter, duplicate] }],
+    [{ ...first, chapters: [{ ...chapter, pieces: [page, page] }] }],
+  ]) {
+    const rows = readingListRows([linked, a], library, alias);
+    assert.deepEqual(rows, [
+      { entry: linked, current: undefined },
+      { entry: a, current: undefined },
+    ]);
+  }
+});
+
+test("shelf migration keeps old entries unresolved until page, chapter and shelf agree", () => {
+  const [first, second] = books;
+  const [chapter] = first.chapters;
+  const [page] = chapter.pieces;
+  const id = (value: string) => value;
+  for (const misplaced of [
+    { ...chapter, shelfId: second.shelfId },
+    { ...chapter, pieces: [{ ...page, shelfId: second.shelfId }] },
+  ]) {
+    assert.equal(
+      readingListRows([a], [{ ...first, chapters: [misplaced] }], id)[0].current,
+      undefined,
+    );
+  }
+  const renamed = {
+    ...first,
+    name: "Restored edition",
+    chapters: [{ ...chapter, key: "new", label: "Chapter 12.10" }],
+  };
+  const [restored] = readingListRows([a], [renamed], id);
+  assert.equal(restored.entry, a);
+  assert.equal(restored.current?.chapter, renamed.chapters[0]);
+});
+
+test("a chapter key shared by two candidates cannot be handed to the reader", () => {
+  const [first] = books;
+  const [chapter] = first.chapters;
+  const other = { ...chapter, pieces: [{ ...chapter.pieces[0], id: "other" }] };
+  const [row] = readingListRows([a], [{ ...first, chapters: [other, chapter] }], (id) => id);
+  assert.equal(row.current, undefined);
+});

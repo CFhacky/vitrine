@@ -2,12 +2,20 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
-import type { Series } from "@/lib/library";
+import type { Chapter, Series } from "@/lib/library";
 import type { SeriesRecords } from "@/lib/series-metadata";
 import { EditionLookup } from "./edition-lookup";
 import "./edition-comparison.css";
 
 type Props = { current: Series; alternatives: Series[]; records: SeriesRecords };
+
+// Match the ordinal shown by the chapter picker when different sources
+// share a printed chapter number. Keep source URLs out of the description.
+function releasePosition(book: Series, chapter: Chapter) {
+  return book.chapters.some((item) => item.key !== chapter.key && item.label === chapter.label)
+    ? " (item " + (book.chapters.indexOf(chapter) + 1) + " of " + book.chapters.length + ")"
+    : "";
+}
 
 function Pair({ current, alternatives, records }: Props) {
   const [otherId, setOther] = useState(alternatives[0].shelfId);
@@ -46,6 +54,8 @@ function Pair({ current, alternatives, records }: Props) {
   if (!other || !left || !right || !first || !second)
     return <p role="alert">The selection changed. Reopen the comparison to choose new pages.</p>;
 
+  const leftPosition = releasePosition(current, left);
+  const rightPosition = releasePosition(other, right);
   const atStart = leftPage === 0 || rightPage === 0;
   const atEnd = leftPage + 1 === left.pieces.length || rightPage + 1 === right.pieces.length;
   function step(offset: -1 | 1, button?: HTMLButtonElement) {
@@ -196,17 +206,17 @@ function Pair({ current, alternatives, records }: Props) {
         }}
       >
         <img
-          alt={name(current) + ", " + left.label + ", page " + (leftPage + 1)}
+          alt={name(current) + ", " + left.label + leftPosition + ", page " + (leftPage + 1)}
           src={pieceObjectUrl(first.id) ?? undefined}
         />
         <img
-          alt={name(other) + ", " + right.label + ", page " + (rightPage + 1)}
+          alt={name(other) + ", " + right.label + rightPosition + ", page " + (rightPage + 1)}
           style={{ opacity: overlay ? opacity / 100 : 1 }}
           src={pieceObjectUrl(second.id) ?? undefined}
         />
       </div>
       <p role="status">
-        First page {leftPage + 1} · Second page {rightPage + 1}
+        First page {leftPage + 1}{leftPosition} · Second page {rightPage + 1}{rightPosition}
       </p>
     </>
   );

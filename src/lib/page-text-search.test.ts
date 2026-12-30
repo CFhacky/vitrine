@@ -39,3 +39,56 @@ test("A phrase across word boundaries highlights both regions", () => {
     boxes: [line, word],
   });
 });
+
+test("Unspaced Japanese and Chinese phrases span separate boxes without merging Latin words", () => {
+  const boxes = ["東", "京に", "行く", "東京に行く", "東京 に行く", "page", "turn"].map((text) => ({
+    ...word,
+    text,
+  }));
+  for (const source of ["ocr", "pdf"] as const) {
+    const index = indexPageText({ ...page, pageText: { ...pageText, source, boxes } })!;
+    assert.deepEqual(pageMatcher("東京に行く")!(index), {
+      before: "",
+      match: "東 京に 行く",
+      after: " 東京に行く 東京 に行く page turn",
+      count: 3,
+      boxes: boxes.slice(0, 5),
+    });
+    assert.equal(pageMatcher("pageturn")!(index), null);
+    assert.equal(pageMatcher("東京 に行く")!(index)?.count, 1);
+  }
+});
+
+test("Search context does not cut a supplementary character at either edge", () => {
+  const text = "prefix𠮷" + "a".repeat(51) + "needle" + "b".repeat(51) + "𠮷suffix";
+  const boxes = [{ ...word, text }];
+  const index = indexPageText({ ...page, pageText: { ...pageText, boxes } })!;
+  const hit = pageMatcher("needle")!(index)!;
+  assert.equal(hit.before, "…𠮷" + "a".repeat(51));
+  assert.equal(hit.after, "b".repeat(51) + "𠮷…");
+});
+
+test("Long unspaced searches retain source positions and exclude near misses", () => {
+  const prefix = "東".repeat(255);
+  const boxes = [
+    { ...line, text: "No. 7" },
+    { ...word, text: "東 ".repeat(255) + "西" },
+  ];
+  const index = indexPageText({ ...page, pageText: { ...pageText, boxes } })!;
+  assert.equal(pageMatcher(prefix + "南")!(index), null);
+  assert.deepEqual(pageMatcher(prefix + "西")!(index), {
+    before: "No. 7 ",
+    match: boxes[1].text,
+    after: "",
+    count: 1,
+    boxes: [boxes[1]],
+  });
+});
+
+test("Mixed script searches preserve literal Latin boundaries and normalized accents", () => {
+  const boxes = ["第", "二", "章 Café [1].", "東京 12B"].map((text) => ({ ...line, text }));
+  const index = indexPageText({ ...page, pageText: { ...pageText, boxes } })!;
+  assert.deepEqual(pageMatcher("第二章 cafe\u0301 [1]. 東京 12b")!(index)?.boxes, boxes);
+  assert.equal(pageMatcher("第二章Café")!(index), null);
+  assert.equal(pageMatcher("東京12B")!(index), null);
+});

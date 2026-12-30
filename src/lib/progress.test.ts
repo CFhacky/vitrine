@@ -105,3 +105,17 @@ test("invalid saved reading lists stay untouched during page turns", () => {
   assert.deepEqual(write(next), next);
   assert.equal(disk.raw, malformed);
 });
+
+test("an intervening list update invalidates the cached snapshot even at the same length", () => {
+  const disk = cabinet();
+  const write = createProgressWriter(start, disk);
+  const entry = { anchor: "a", shelf: "s", series: "Ash", chapter: "One" };
+  disk.raw = JSON.stringify({ ...start, readLater: [entry] });
+  const first = write(turn(start, "c"));
+  const prior = disk.raw;
+  disk.raw = prior.replace('"anchor":"a"', '"anchor":"b"');
+  assert.notEqual(disk.raw, prior);
+  const second = write(turn(first, "d"));
+  write(turn(second, "e"));
+  assert.deepEqual(JSON.parse(disk.raw).readLater, [{ ...entry, anchor: "b" }]);
+});
