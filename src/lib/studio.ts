@@ -1,3 +1,4 @@
+import { validSpreads, type Spread } from "./volume-spreads.ts";
 import { validMatter, type Matter } from "./volume-matter.ts";
 import { isPrintPreset, type PrintPreset } from "./print-layout.ts";
 import { outputSize, validCrop, type Crop, type Rotation } from "./page-rotation.ts";
@@ -5,13 +6,13 @@ import type { Chapter, Series } from "./library.ts";
 import { referenceFor, resolveChapterReferences, validReference, type ChapterReference } from "./chapter-reference.ts";
 
 export const STUDIO_KEY = "vitrine-studio-v1";
-export type StudioChapter = Chapter & { rotations?: Map<string, Rotation>; crops?: Map<string, Crop> };
+export type StudioChapter = Chapter & { spreads?: Spread[]; rotations?: Map<string, Rotation>; crops?: Map<string, Crop> };
 export type Volume = {
   id: string;
   title: string;
   shelfId: string;
   print?: PrintPreset;
-  items: (ChapterReference & { pageOrder?: string[]; rotations?: [string, Rotation][]; crops?: [string, Crop][] })[];
+  items: (ChapterReference & { spreads?: Spread[]; pageOrder?: string[]; rotations?: [string, Rotation][]; crops?: [string, Crop][] })[];
   matter?: Matter;
 };
 
@@ -34,7 +35,8 @@ export function readVolumes(raw: string | null): Volume[] {
         !item || typeof item.key !== "string" || typeof item.label !== "string" || !validReference(item) ||
         (item.pageOrder !== undefined && !validOrder(item.pageOrder)) ||
         (item.rotations !== undefined && !validRotations(item.pageOrder, item.rotations)) ||
-        (item.crops !== undefined && !validCrops(item.pageOrder, item.crops))) ||
+        (item.crops !== undefined && !validCrops(item.pageOrder, item.crops)) ||
+        (item.spreads !== undefined && !validSpreads(item.pageOrder, item.spreads))) ||
       new Set(p.items.map((i: Volume["items"][number]) => i.key)).size !== p.items.length
     ) ||
     new Set(projects.map(p => p.id)).size !== projects.length
@@ -91,7 +93,8 @@ export function movePage(ids: string[], from: number, to: number) {
 
 // A custom order must remain a permutation of the exact chapter inventory.
 // A stitch, deletion or new import requires explicit review, even at equal length.
-export function orderPages(chapter: Chapter, ids?: string[], turns?: [string, Rotation][], trims?: [string, Crop][]): StudioChapter | null {
+export function orderPages(chapter: Chapter, ids?: string[], turns?: [string, Rotation][], trims?: [string, Crop][], spreads?: Spread[]): StudioChapter | null {
+  if (spreads && !validSpreads(ids, spreads)) return null;
   if (turns && !validRotations(ids, turns)) return null;
   if (trims && !validCrops(ids, trims)) return null;
   if (!ids) return chapter;
@@ -109,13 +112,14 @@ export function orderPages(chapter: Chapter, ids?: string[], turns?: [string, Ro
     if (!size) return null;
     ordered.push(angle || crop ? { ...piece, ...size } : piece);
   }
-  return { ...chapter, pieces: ordered, rotations, crops };
+  return { ...chapter, pieces: ordered, rotations, crops, spreads };
 }
 
-export function setPageOrder(volume: Volume, chapter: Chapter, order: string[], rotations?: Map<string, Rotation>, crops?: Map<string, Crop>): Volume {
+export function setPageOrder(volume: Volume, chapter: Chapter, order: string[], rotations?: Map<string, Rotation>, crops?: Map<string, Crop>, pairs?: Spread[]): Volume {
+  const spreads = pairs?.length ? pairs : undefined;
   const turns = rotations?.size ? [...rotations] : undefined;
   const trims = crops?.size ? [...crops] : undefined;
-  if (chapter.shelfId !== volume.shelfId || !orderPages(chapter, order, turns, trims))
+  if (chapter.shelfId !== volume.shelfId || !orderPages(chapter, order, turns, trims, spreads))
     throw new Error("The pages changed. Reopen the contact sheet.");
   const original = chapter.pieces.every((page, index) => page.id === order[index]);
   return {
@@ -127,7 +131,9 @@ export function setPageOrder(volume: Volume, chapter: Chapter, order: string[], 
       else delete updated.rotations;
       if (trims) updated.crops = trims;
       else delete updated.crops;
-      if (original && !turns && !trims) delete updated.pageOrder;
+      if (spreads) updated.spreads = spreads;
+      else delete updated.spreads;
+      if (original && !turns && !trims && !spreads) delete updated.pageOrder;
       else updated.pageOrder = [...order];
       return updated;
     }),
@@ -164,7 +170,8 @@ export function resolveVolume(volume: Volume, series?: Series, visibleId?: (id: 
     }
     const page = pages + 1;
     pages += source.pieces.length;
-    const chapter = orderPages(source, item.pageOrder, item.rotations, item.crops);
+    const chapter = orderPages(source, item.pageOrder, item.rotations, item.crops, item.spreads);
+    pages -= chapter?.spreads?.length ?? 0;
     if (chapter) ordered.push(chapter);
     else conflicts++;
     return { item, source, chapter, page };

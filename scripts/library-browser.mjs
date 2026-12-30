@@ -642,6 +642,61 @@ try {
   assert.deepEqual((await snapshot(restored)).pages, state.pages);
   await button(restored, "Close history").click();
   console.log("PASS output history distinguishes ZIP64 completion from browser requests, skips failures, restores and clears.");
+  await button(restored, arrange).click();
+  await restored.getByLabel("Join with next").selectOption("rtl");
+  await button(restored, "Page 1, original 1, Right side").waitFor();
+  await button(restored, "Later").click();
+  await restored.getByText("Split the spread before moving its pages apart.").waitFor();
+  await button(restored, "Split spread").click();
+  await button(restored, "Undo").click();
+  await button(restored, "Page 2, original 2, Left side").waitFor();
+  await button(restored, "Apply order").click();
+  await restored.getByText("2 chapters · 13 pages (including text)").waitFor();
+  await button(restored, "Save volume").click();
+  await restored.reload();
+  await button(restored, "Studio").click();
+  await button(restored, "Save files").click();
+  await button(restored, "Pack CBZ").click();
+  const [pairCbz] = await Promise.all([
+    restored.waitForEvent("download"),
+    restored.getByRole("link", {name:"Save CBZ"}).click(),
+  ]);
+  await button(restored, "Close save dialog").click();
+  const spreadZip = await JSZip.loadAsync(await readFile(await pairCbz.path()));
+  const paired = JSON.parse(await spreadZip.file(/manifest\.json$/)[0].async("string"));
+  const spreadPage = paired.chapters[0].pages[1];
+  assert.deepEqual([spreadPage.width,spreadPage.height], [483,360]);
+  assert.equal(spreadPage.spread.direction, "rtl");
+  assert.deepEqual(spreadPage.spread.sources.map(source => source.sha256),
+    ["1-2-1","1-2-2"].map(id => Buffer.from(beforeStudio.pages.find(row => row.id === id).digest).toString("hex")));
+  const joinedPng = await spreadZip.file(spreadPage.file).async("nodebuffer");
+  assert.equal(spreadPage.sha256, createHash("sha256").update(joinedPng).digest("hex"));
+  const seam = await restored.evaluate(async bytes => {
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)],{type:"image/png"}));
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap,0,0);
+    bitmap.close();
+    return [0,241,242].map(x=>Array.from(ctx.getImageData(x,0,1,1).data));
+  },Array.from(joinedPng));
+  assert.deepEqual(seam,[[255,255,255,255],[181,48,29,255],[255,255,255,255]]);
+  await button(restored, "Studio").click();
+  await restored.evaluate(() => {
+    window.showSaveFilePicker = async () => { throw new Error("Use download"); };
+  });
+  const joinedPdf = await readStudioPdf();
+  assert.equal(joinedPdf.getPageCount(),13);
+  assert.equal(joinedPdf.getPage(1).getWidth(),483);
+  await button(restored, "Studio").click();
+  await button(restored, arrange).click();
+  await button(restored, "Split spread").click();
+  await button(restored, "Apply order").click();
+  await restored.getByText("2 chapters · 14 pages (including text)").waitFor();
+  await button(restored, "Save volume").click();
+  assert.deepEqual((await snapshot(restored)).pages, state.pages);
+  console.log("PASS spread placement, undo, save, 483px RTL CBZ seam and hashes, 13-page PDF and lossless split.");
   await button(restored, "Close Studio").click();
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();

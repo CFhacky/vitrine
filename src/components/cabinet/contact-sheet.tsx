@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, RotateCcw, RotateCw, Undo2 } from "lucide-react"
 import { useEffect, useRef, useState } from "react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter } from "@/lib/library";
+import { validSpreads, type Spread } from "@/lib/volume-spreads";
 import { rotatePage, type Crop, type Rotation } from "@/lib/page-rotation";
 import { movePage, orderPages, type StudioChapter } from "@/lib/studio";
 import { CropEditor, CropImage } from "./crop-editor";
@@ -13,7 +14,12 @@ const PER_SHEET = 24;
 type Props = {
   source: Chapter;
   chapter: StudioChapter | null;
-  apply: (ids: string[], rotations: Map<string, Rotation>, crops: Map<string, Crop>) => void;
+  apply: (
+    ids: string[],
+    rotations: Map<string, Rotation>,
+    crops: Map<string, Crop>,
+    pairs: Spread[],
+  ) => void;
 };
 
 export function ContactSheet(props: Props) {
@@ -39,8 +45,10 @@ function PageEditor({ source, chapter, apply }: Props) {
   const [selected, setSelected] = useState(ids[0]);
   const [rotations, setRotations] = useState(() => new Map(chapter?.rotations));
   const [crops, setCrops] = useState(() => new Map(chapter?.crops));
+  const [pairs, setPairs] = useState<Spread[]>(chapter?.spreads ?? []);
+  const [warning, setWarning] = useState("");
   const [history, setHistory] = useState<
-    { ids: string[]; rotations: Map<string, Rotation>; crops: Map<string, Crop> }[]
+    { ids: string[]; rotations: Map<string, Rotation>; crops: Map<string, Crop>; pairs: Spread[] }[]
   >([]);
   const [target, setTarget] = useState("");
   const index = ids.indexOf(selected);
@@ -53,18 +61,28 @@ function PageEditor({ source, chapter, apply }: Props) {
   const page = source.pieces.find((piece) => piece.id === selected);
   const changed = ids.some((id, i) => original.get(id) !== i + 1);
 
+  const pairFor = (id: string) => pairs.find((pair) => pair[0] === id || pair[1] === id);
+  const selectedPair = pairFor(selected);
+  const canJoin = !!ids[index + 1] && !pairFor(ids[index + 1]);
   const selectedButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     selectedButton.current?.scrollIntoView({ block: "nearest" });
   }, [index]);
 
   function select(id: string) {
+    setWarning("");
     setSelected(id);
     setTarget("");
   }
-  function edit(next: string[], turns = rotations, trims = crops) {
-    if (next === ids && turns === rotations && trims === crops) return;
-    setHistory([...history.slice(-19), { ids, rotations, crops }]);
+  function edit(next: string[], turns = rotations, trims = crops, joins = pairs) {
+    if (joins.length && !validSpreads(next, joins)) {
+      setWarning("Split the spread before moving its pages apart.");
+      return;
+    }
+    setWarning("");
+    if (next === ids && turns === rotations && trims === crops && joins === pairs) return;
+    setHistory([...history.slice(-19), { ids, rotations, crops, pairs }]);
+    setPairs(joins);
     setCrops(trims);
     setRotations(turns);
     setIds(next);
@@ -85,8 +103,8 @@ function PageEditor({ source, chapter, apply }: Props) {
       ) : (
         !chapter && (
           <p role="alert">
-            Pages changed. Applying this new order replaces previous crops and rotations for the
-            chapter. Cancel to keep them.
+            Pages changed. Applying this new order replaces previous crops, rotations and spreads
+            for the chapter. Cancel to keep them.
           </p>
         )
       )}
@@ -114,6 +132,8 @@ function PageEditor({ source, chapter, apply }: Props) {
           const url = pieceObjectUrl(id);
           const angle = rotations.get(id) ?? 0;
           const crop = crops.get(id);
+          const pair = pairFor(id);
+          const side = pair && ((pair[0] === id) === (pair[2] === "ltr") ? "Left" : "Right");
           return (
             <button
               key={id}
@@ -125,7 +145,8 @@ function PageEditor({ source, chapter, apply }: Props) {
                 ", original " +
                 original.get(id) +
                 (angle ? ", rotated " + angle + " degrees" : "") +
-                (crop ? ", cropped" : "")
+                (crop ? ", cropped" : "") +
+                (side ? ", " + side + " side" : "")
               }
               onClick={() => select(id)}
             >
@@ -158,7 +179,9 @@ function PageEditor({ source, chapter, apply }: Props) {
                 <span>Unavailable</span>
               )}
               <strong>{start + i + 1}</strong>
-              <small>Original {original.get(id)}</small>
+              <small>
+                {side ? side + " · " : ""}Original {original.get(id)}
+              </small>
             </button>
           );
         })}
@@ -167,6 +190,42 @@ function PageEditor({ source, chapter, apply }: Props) {
         Original {original.get(selected)} is at page {index + 1} of {ids.length}. Rotation{" "}
         {rotations.get(selected) ?? 0}°.
       </p>
+      <div className="vs-tools">
+        {selectedPair ? (
+          <Button
+            tone="quiet"
+            onClick={() =>
+              edit(
+                ids,
+                rotations,
+                crops,
+                pairs.filter((pair) => pair !== selectedPair),
+              )
+            }
+          >
+            Split spread
+          </Button>
+        ) : (
+          <label className="vs-join">
+            Join with next
+            <select
+              value=""
+              disabled={!canJoin}
+              onChange={(e) => {
+                const dir = e.target.value;
+                if (dir === "ltr" || dir === "rtl")
+                  edit(ids, rotations, crops, [...pairs, [selected, ids[index + 1], dir]]);
+              }}
+            >
+              <option value="">Separate pages</option>
+              <option value="ltr">Selected on left</option>
+              <option value="rtl">Selected on right</option>
+            </select>
+          </label>
+        )}
+        <small>Spreads keep original scale and center both pages on white.</small>
+      </div>
+      {warning && <p role="alert">{warning}</p>}
       <form
         className="vs-tools"
         onSubmit={(e) => {
@@ -240,6 +299,8 @@ function PageEditor({ source, chapter, apply }: Props) {
             setIds(history[history.length - 1].ids);
             setRotations(history[history.length - 1].rotations);
             setCrops(history[history.length - 1].crops);
+            setPairs(history[history.length - 1].pairs);
+            setWarning("");
             setHistory(history.slice(0, -1));
             setTarget("");
           }}
@@ -258,7 +319,7 @@ function PageEditor({ source, chapter, apply }: Props) {
           <Button tone="quiet">Cancel</Button>
         </Dialog.Close>
         <Dialog.Close asChild>
-          <Button disabled={!current} onClick={() => apply(ids, rotations, crops)}>
+          <Button disabled={!current} onClick={() => apply(ids, rotations, crops, pairs)}>
             Apply order
           </Button>
         </Dialog.Close>

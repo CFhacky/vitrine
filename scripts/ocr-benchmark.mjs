@@ -1,5 +1,7 @@
 // Offline evaluation only. Requires npm ci, Chromium/Chrome and local Tesseract 5.
-// node scripts/ocr-benchmark.mjs [--details] [--require-all]
+// node scripts/ocr-benchmark.mjs [--details] [--require-all] [--detect|--holdout]
+// --detect compares pixel-only detection with supplied crops on the development set.
+// --holdout measures only detection on the independently rendered test set.
 // TESSDATA_PREFIX can point to a local tessdata directory. No network, cabinet,
 // external image input or persistent index. Every illustration is drawn below.
 // Use eng, fra, spa, jpn and jpn_vert data with DejaVu Sans and Noto Sans CJK JP
@@ -14,6 +16,8 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chromium } from "playwright";
 import { score, parseWords } from "./ocr-metrics.mjs";
+import { detectBalloons } from "./ocr-balloon.mjs";
+import { segmentPage, holdoutPage } from "./ocr-detect-pages.mjs";
 
 const lines = {
   eng: ["The harbor lights", "We leave at dawn", "Find the blue map", "Look to the east"],
@@ -47,7 +51,8 @@ async function illustrate({ lang, lines, small }) {
   const vertical = lang === "jpn_vert";
   const japanese = lang.startsWith("jpn");
   const truth = [],
-    regions = [];
+    regions = [],
+    balloons = [];
   ctx.fillStyle = "#f5ecda";
   ctx.fillRect(0, 0, c.width, c.height);
   // Two seascapes with a moon, cliffs, sails, reflections and visible gutters.
@@ -139,7 +144,10 @@ async function illustrate({ lang, lines, small }) {
     ctx.strokeStyle = "#16202c";
     ctx.lineWidth = 5;
     ctx.beginPath();
-    ctx.ellipse(x, y, vertical ? 85 : 252, vertical ? 235 : 91, 0, 0, Math.PI * 2);
+    const w = vertical ? 85 : 252,
+      h = vertical ? 235 : 91;
+    balloons.push([x - w, y - h, x + w, y + h]);
+    ctx.ellipse(x, y, w, h, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = small ? "#666063" : "#101523";
@@ -179,7 +187,7 @@ async function illustrate({ lang, lines, small }) {
     crop.getContext("2d").drawImage(decoded, x, y, w, h, 0, 0, w, h);
     return { x, y, base64: crop.toDataURL().split(",")[1] };
   });
-  return { base64: url.split(",")[1], truth, crops };
+  return { base64: url.split(",")[1], truth, crops, balloons };
 }
 
 const installed = tesseract(["--list-langs"]).split(/\r?\n/).slice(1);
@@ -201,32 +209,56 @@ try {
     }),
   );
   const page = await browser.newPage({ offline: true });
+  const holdout = process.argv.includes("--holdout");
+  const strategies = holdout ? ["detected"] : ["auto", "layout", "known-regions"];
+  if (!holdout && process.argv.includes("--detect")) strategies.push("detected");
+  const detector = await browser.newPage({ offline: true });
+  await detector.addScriptTag({ content: "window.detectBalloons = " + detectBalloons.toString() });
   const results = [];
   for (const [lang, text] of Object.entries(lines)) {
     if (missing.includes(lang)) continue;
     for (const small of [false, true]) {
-      const { base64, truth, crops } = await page.evaluate(illustrate, {
-        lang,
-        lines: text,
-        small,
-      });
+      const { base64, truth, crops, balloons } = await page.evaluate(
+        holdout ? holdoutPage : illustrate,
+        {
+          lang,
+          lines: text,
+          small,
+        },
+      );
       const image = Buffer.from(base64, "base64");
-      for (const strategy of ["auto", "layout", "known-regions"]) {
+      for (const strategy of strategies) {
         const vertical = lang === "jpn_vert";
         const psm = strategy === "auto" ? 3 : vertical ? 5 : strategy === "layout" ? 11 : 7;
-        const regions = strategy === "known-regions" ? crops : [{ x: 0, y: 0, base64 }];
         const start = performance.now();
-        const words = regions.flatMap(({ x, y, base64 }, i) => {
+        const detection =
+          strategy === "detected"
+            ? await detector.evaluate(
+                segmentPage,
+                "data:image/" + (small ? "jpeg" : "png") + ";base64," + base64,
+              )
+            : null;
+        const regions = detection
+          ? detection.crops
+          : strategy === "known-regions"
+            ? crops
+            : [{ x: 0, y: 0, base64 }];
+        const words = regions.flatMap(({ x, y, base64, vertical: column }, i) => {
+          const mode = detection ? (column ? 5 : 7) : psm;
+          const language =
+            detection && lang.startsWith("jpn") ? (column ? "jpn_vert" : "jpn") : lang;
+          if (!installed.includes(language))
+            throw Error("Missing detected orientation data: " + language);
           const tsv = tesseract(
             [
               "stdin",
               "stdout",
               "-l",
-              lang,
+              language,
               "--dpi",
               "150",
               "--psm",
-              String(psm),
+              String(mode),
               "-c",
               "tessedit_create_tsv=1",
             ],
@@ -239,11 +271,23 @@ try {
           }));
         });
         const ms = Math.round(performance.now() - start);
+        const region = (box) => ({ text: "x", box });
         const result = {
+          set: holdout ? "holdout" : "development",
           lang,
           sample: small ? "small-jpeg" : "clean-png",
           strategy,
-          psm,
+          ...(detection
+            ? {
+                detectionMs: detection.detectionMs,
+                expectedRegions: balloons.length,
+                proposals: regions.length,
+                matchedRegions: score(
+                  balloons.map(region),
+                  regions.map((r) => region(r.box)),
+                ).located,
+              }
+            : { psm }),
           ms,
           ...score(truth, words, lang.startsWith("jpn")),
         };
@@ -256,6 +300,9 @@ try {
                   imageHash: createHash("sha256").update(image).digest("hex"),
                   truth,
                   words,
+                  ...(detection
+                    ? { balloons, boxes: regions.map(({ base64: _bytes, ...row }) => row) }
+                    : {}),
                 }
               : result,
           ),
@@ -263,7 +310,7 @@ try {
       }
     }
   }
-  for (const strategy of ["auto", "layout", "known-regions"]) {
+  for (const strategy of strategies) {
     const rows = results.filter((row) => row.strategy === strategy);
     const total = (key, unit) =>
       rows.filter((row) => !unit || row.unit === unit).reduce((n, row) => n + row[key], 0);
@@ -271,6 +318,15 @@ try {
     console.log(
       JSON.stringify({
         summary: strategy,
+        set: holdout ? "holdout" : "development",
+        ...(strategy === "detected"
+          ? {
+              proposals: total("proposals"),
+              matchedRegions: total("matchedRegions"),
+              expectedRegions: total("expectedRegions"),
+              meanDetectionMs: total("detectionMs") / rows.length,
+            }
+          : {}),
         pages: rows.length,
         medianMs: (times[times.length / 2 - 1] + times[times.length / 2]) / 2,
         cerPercent: Number(((100 * total("errors")) / total("chars")).toFixed(1)),

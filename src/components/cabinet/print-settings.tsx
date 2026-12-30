@@ -1,10 +1,11 @@
-import type { Chapter } from "@/lib/library";
+import type { StudioChapter as Chapter } from "@/lib/studio";
+import { outputPages } from "@/lib/volume-spreads";
 import { MARGINS_MM, printPlacement, type PrintPreset } from "@/lib/print-layout";
 
 function printEstimate(chapters: Chapter[], print: PrintPreset) {
   let min = Infinity;
   for (const chapter of chapters) {
-    for (const { width, height } of chapter.pieces) {
+    for (const { width, height } of outputPages(chapter)) {
       if (![width, height].every((n) => Number.isFinite(n) && n > 0))
         return "Some dimensions are unknown.";
       min = Math.min(min, printPlacement(width, height, print).ppi);

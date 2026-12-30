@@ -260,6 +260,7 @@ try {
     ]) {
       const sheet = pdf.addPage([w, h]);
       sheet.drawRectangle({ x: 0, y: 0, width: w, height: h, color });
+      if (w === 160) sheet.drawText("Garnet", { x: 16, y: 120, size: 12 });
     }
     const book = {
       name: "Mineral Chapter 7.pdf",
@@ -286,6 +287,19 @@ try {
               const ctx = new OffscreenCanvas(1, 1).getContext("2d");
               ctx.drawImage(image, 0, 0);
               image.close();
+              if (row.order === 1) {
+                const box = row.pageText?.boxes[0];
+                if (
+                  row.pageText?.source !== "pdf" ||
+                  row.pageText.digest !== row.sourceDigest ||
+                  box?.text !== "Garnet" ||
+                  Math.abs(box.x - 0.1) > 0.001 ||
+                  Math.abs(box.y - 0.45) > 0.001 ||
+                  box.w < 0.2 ||
+                  Math.abs(box.h - 0.05) > 0.001
+                )
+                  throw Error("PDF text layer or coordinates incorrect");
+              } else if (row.pageText) throw Error("Unexpected text on image-only page");
               return [
                 row.width,
                 row.height,

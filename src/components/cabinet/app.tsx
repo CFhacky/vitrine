@@ -5,6 +5,7 @@ import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting
 import { type WaitingImport } from "@/lib/waiting-imports";
 import { pageDigest } from "@/lib/page-digest";
 import type { StudioChapter } from "@/lib/studio";
+import { renderSpread, spreadLookup } from "@/lib/volume-spreads";
 import { createMatterPage, MATTER_WIDTH, MATTER_HEIGHT, type Matter } from "@/lib/volume-matter";
 import { editedStill } from "@/lib/page-rotation";
 import { Studio } from "./studio";
@@ -1334,6 +1335,7 @@ function ReadyCabinet() {
   async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter): Promise<NamedFile[]> {
     // A stored chapter can span multiple source URLs. Keep Studio's exact
     // boundaries and page order, including custom placements.
+    const spreads = spreadLookup(assembly ?? []);
     const placements = new Map<string, StudioChapter>();
     for (const chapter of assembly ?? [])
       for (const page of chapter.pieces) placements.set(page.id, chapter);
@@ -1380,7 +1382,19 @@ function ReadyCabinet() {
 
       for (const piece of ordered) {
         const index = manifestPages.length;
-        if (!piece) continue;
+        if (!piece || spreads.ends.has(piece.id)) continue;
+        const spread = spreads.starts.get(piece.id);
+        if (spread && chapter) {
+          const joined = await renderSpread(chapter, spread, pieceBlob);
+          const { blob, width, height } = joined;
+          const file = archivePath(series, folder, pageFile(index, blob.type));
+          files.push({name:file,blob});
+          manifestPages.push({
+            index:index+1, file, title:"Spread " + (index+1), width, height, mime:blob.type, bytes:blob.size,
+            sha256:await pageDigest(blob), sourceUrl:"", spread:joined.spread,
+          });
+          continue;
+        }
         const original = pieceBlob(piece.id);
         if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
         const rotation = chapter?.rotations?.get(piece.id);
@@ -1515,17 +1529,21 @@ function ReadyCabinet() {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "vitrine";
+    const spreads = spreadLookup(volume?.chapters ?? []);
     const rotations = new Map(volume?.chapters.flatMap(ch => [...(ch.rotations ?? [])]));
     const crops = new Map(volume?.chapters.flatMap(ch => [...(ch.crops ?? [])]));
     const loadPages = async (chapters: typeof chosen) => {
       const pages: { bytes: Uint8Array; mime: string; chapter?: string }[] = [];
       for (const item of chapters) {
         for (const piece of item.pieces) {
+          if (spreads.ends.has(piece.id)) continue;
           const original = pieceBlob(piece.id);
           if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
           const angle = rotations.get(piece.id);
           const crop = crops.get(piece.id);
-          const blob = angle || crop ? (await editedStill(original, angle, crop)).blob : original;
+          const spread = spreads.starts.get(piece.id);
+          const blob = spread ? (await renderSpread(item, spread, pieceBlob)).blob :
+            angle || crop ? (await editedStill(original, angle, crop)).blob : original;
           pages.push({
             chapter: piece === item.pieces[0] ? item.label : undefined,
             bytes: new Uint8Array(await blob.arrayBuffer()),

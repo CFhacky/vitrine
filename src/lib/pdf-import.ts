@@ -1,4 +1,5 @@
-import { getDocument, GlobalWorkerOptions, AnnotationMode } from "pdfjs-dist";
+import { addTextBox, type TextBox } from "./page-text";
+import { Util, getDocument, GlobalWorkerOptions, AnnotationMode } from "pdfjs-dist";
 import worker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { addPiecesBatch, ensureShelf, type PieceInput } from "./cabinet-store";
 import { chapterLabel, seriesTitle } from "./library";
@@ -74,6 +75,30 @@ export async function importPdf(
         totalBytes += blob.size;
         if (totalBytes > 256 * MiB)
           throw Error("Rendered pages exceed 256 MiB. Use a smaller PDF.");
+        // Text is optional. Keep a usable render even when an embedded font
+        // lacks Unicode mapping or the text stream cannot be decoded.
+        const boxes: TextBox[] = [];
+        const content = await page.getTextContent().catch(() => null);
+        for (const item of content?.items ?? []) {
+          if (boxes.length === 5000) break;
+          if (!("str" in item) || !item.str.trim()) continue;
+          const [a, b, c, d, x, y] = Util.transform(viewport.transform, item.transform);
+          const len = Math.hypot(a, b);
+          if (!len) continue;
+          const dx = (a / len) * item.width * viewport.scale,
+            dy = (b / len) * item.width * viewport.scale;
+          const xs = [x, x + dx, x + c, x + c + dx],
+            ys = [y, y + dy, y + d, y + d + dy];
+          addTextBox(
+            boxes,
+            item.str,
+            Math.min(...xs) / canvas.width,
+            Math.min(...ys) / canvas.height,
+            Math.max(...xs) / canvas.width,
+            Math.max(...ys) / canvas.height,
+          );
+        }
+        const sourceDigest = await pageDigest(blob);
         pages.push({
           title: label + " Page " + i,
           artist: "",
@@ -87,7 +112,10 @@ export async function importPdf(
           height: canvas.height,
           mime: blob.type,
           blob,
-          sourceDigest: await pageDigest(blob),
+          sourceDigest,
+          ...(boxes.length
+            ? { pageText: { digest: sourceDigest, source: "pdf" as const, boxes } }
+            : {}),
           ...(i === 1 ? { pdfSource: { blob: original, name: file.name, digest } } : {}),
         });
       } finally {

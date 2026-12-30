@@ -1,4 +1,5 @@
 import type { StudioChapter } from "./studio.ts";
+import { spreadLookup, spreadSize } from "./volume-spreads.ts";
 import { outputSize } from "./page-rotation.ts";
 import { pageDigest } from "./page-digest.ts";
 import { printPlacement, type PrintPreset } from "./print-layout.ts";
@@ -12,6 +13,7 @@ type Finding = {
   height?: number;
   ppi?: number;
   rotation: number;
+  side?: "left" | "right";
   checksum: "matched" | "changed" | "no baseline" | "unchecked";
   issues: string[];
 };
@@ -50,17 +52,31 @@ export async function reviewVolume({
 }) {
   const rows: Finding[] = [];
   const seen = new Map<string, number>();
+  const spreads = spreadLookup(chapters);
+  let page = pageOffset;
   for (const [i, chapter] of chapters.entries()) {
     for (const [j, piece] of chapter.pieces.entries()) {
       signal.throwIfAborted();
+      const second = spreads.ends.has(piece.id);
+      if (!second) page++;
+      const pair = spreads.starts.get(second ? chapter.pieces[j - 1].id : piece.id);
+      const joined = pair
+        ? spreadSize(chapter.pieces[second ? j - 1 : j], chapter.pieces[second ? j : j + 1])
+        : null;
       const row: Finding = {
-        page: pageOffset + rows.length + 1,
+        page,
+        side: pair ? ((pair[2] === "ltr") !== second ? "left" : "right") : undefined,
         section: i + 1,
         position: j + 1,
         issues: [],
         rotation: chapter.rotations?.get(piece.id) ?? 0,
         checksum: "unchecked",
       };
+      if (
+        joined &&
+        (joined.width * joined.height > 48_000_000 || Math.max(joined.width, joined.height) > 16384)
+      )
+        row.issues.push("Spread exceeds editing limits.");
       const { blob, digest } = original(piece.id);
       if (!blob) row.issues.push("Original unavailable.");
       else {
@@ -92,7 +108,9 @@ export async function reviewVolume({
             )
               row.issues.push("Exceeds editing limits.");
             if (print) {
-              row.ppi = Math.floor(printPlacement(row.width, row.height, print).ppi);
+              row.ppi = Math.floor(
+                printPlacement(joined?.width ?? row.width, joined?.height ?? row.height, print).ppi,
+              );
               if (row.ppi < minimumPpi) row.issues.push(row.ppi + " ppi at selected paper size.");
             }
           }

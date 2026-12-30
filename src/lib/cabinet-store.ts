@@ -1,3 +1,4 @@
+import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
 import { pageDigest } from "./page-digest";
@@ -30,6 +31,7 @@ export type Piece = {
   bytes: number;
   order: number;
   sourceDigest?: string;
+  pageText?: PageText;
   pdfSource?: { blob: Blob; name: string; digest: string };
   imageRevision?: string;
   imageHistory?: SavedImage[];
@@ -325,6 +327,7 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
       id: crypto.randomUUID(),
       shelfId,
       sourceDigest: input.sourceDigest,
+      ...(input.pageText && {pageText:input.pageText}),
       ...(input.pdfSource && {pdfSource:input.pdfSource}),
       imageRevision: input.imageRevision,
       imageHistory: input.imageHistory,
@@ -688,6 +691,16 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
   publish({...snapshot,pieces:snapshot.pieces.map(p =>
     p.id === piece.id ? {...piece,order:p.order} : p
   )});
+}
+
+export async function savePageText(guard: Piece, pageText: PageText) {
+  if (!validPageText(pageText) || pageText.digest !== guard.sourceDigest)
+    throw Error("Text does not match the page.");
+  await changeImage(guard, row => {
+    if (row.pageText?.digest === pageText.digest && row.pageText.source === "pdf")
+      throw Error("This page already has PDF text.");
+    return {...row, pageText};
+  });
 }
 
 export async function replaceDamagedImage(guard: ImageGuard, originalHash:string, file:File) {

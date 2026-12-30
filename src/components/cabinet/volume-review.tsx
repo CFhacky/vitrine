@@ -78,8 +78,9 @@ function CheckPages({ chapters, print, pageOffset }: Props) {
     <>
       <Dialog.Title className="vt-heading">Check volume pages</Dialog.Title>
       <Dialog.Description>
-        Review {total} artwork pages in export order, excluding generated text pages. Checks the current originals for unreadable images,
-        repeated bytes and changed checksums. No pages are removed.
+        Review {total} artwork pages in export order, excluding generated text pages. Checks the
+        current originals for unreadable images, repeated bytes and changed checksums. No pages are
+        removed.
       </Dialog.Description>
       {print && (
         <label>
@@ -117,9 +118,12 @@ function CheckPages({ chapters, print, pageOffset }: Props) {
           .filter((row) => row.issues.length)
           .slice(0, 100)
           .map((row) => (
-            <li key={row.page} className="border-b border-line py-2">
-              <strong>Page {row.page}</strong> · Chapter {row.section} in volume, page{" "}
-              {row.position}
+            <li key={row.section + '-' + row.position} className="border-b border-line py-2">
+              <strong>
+                Page {row.page}
+                {row.side ? ", " + row.side : ""}
+              </strong>{" "}
+              · Chapter {row.section} in volume, page {row.position}
               <p>{row.issues.join(" ")}</p>
             </li>
           ))}

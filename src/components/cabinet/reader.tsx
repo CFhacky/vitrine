@@ -1,6 +1,7 @@
 import { MAX_READER_TRIM, validReaderTrim } from "@/lib/reader-trim";
 import { pageTargets } from "@/lib/page-targets";
 import { noteSources } from "@/lib/notebook";
+import { TextSearch } from "./text-search";
 import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2, Minus, Plus } from "lucide-react";
@@ -220,6 +221,12 @@ export function ReadView({
     return () => window.removeEventListener("keydown", keyboard, true);
   });
 
+  function jumpToPage(id: string) {
+    const target = pieces.findIndex(piece => piece.id === id);
+    if (target >= 0) jump(target);
+    else onNoteJump?.(id);
+  }
+
   if (!current) return null;
   const zoomButtons = (
     <div className="vr-zoom" role="group" aria-label="Page zoom">
@@ -246,7 +253,8 @@ export function ReadView({
         </button>
         <Notebook current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
           parts={sources.leaves} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
-          onJump={id=>{const target=pieces.findIndex(p=>p.id===id);if (target>=0) jump(target); else onNoteJump?.(id);}}/>
+          onJump={jumpToPage}/>
+        <TextSearch current={current} onJump={jumpToPage}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
         <button ref={settingsButton} onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>

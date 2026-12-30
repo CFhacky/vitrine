@@ -1,3 +1,4 @@
+import { validPageText } from "./page-text.ts";
 import type { Piece, Shelf } from "./cabinet-store.ts";
 import type { AuditFinding } from "./cabinet-audit.ts";
 
@@ -37,6 +38,7 @@ function invalidPage(value: unknown, seen = new Set<object>(), depth = 0): strin
   if (value.order !== undefined && !numeric(value.order)) return "order";
   if (value.tags !== undefined && (!Array.isArray(value.tags) || value.tags.some(t => typeof t !== "string"))) return "tags";
   if (!(value.blob instanceof Blob)) return "image blob";
+  if (value.pageText !== undefined && !validPageText(value.pageText)) return "page text";
   const pdf = value.pdfSource;
   if (pdf !== undefined && (!object(pdf) || !(pdf.blob instanceof Blob) || !pdf.blob.size ||
       !text(pdf.name) || !text(pdf.digest) || !/^[a-f0-9]{64}$/.test(pdf.digest))) return "PDF source";

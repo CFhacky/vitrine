@@ -95,3 +95,11 @@ Link alternate editions in series details. Each edition keeps its own pages and 
 Choose a local, unencrypted PDF up to 128 MiB and 300 pages. Vitrine renders PNGs at up to twice the page dimensions, 12 megapixels and 6,000 pixels per side. Limits are 32 MiB per render and 256 MiB combined. Annotations and interactive forms are excluded. Check unusual fonts and artwork against your original. **Keep your own PDF.** Original PDFs in the backup panel recovers the source attached to the first page. Deleting that page can remove the attachment.
 
 Studio can add a front and back page of text rendered as images using local fonts. Export history keeps up to 50 entries, can be cleared and is included in backups. Check the downloads folder for requested downloads.
+
+## Search page text
+
+In the reader choose **Search page text**. New PDF imports can supply searchable text automatically. For a verified image without text, choose **Recognize this page** to run the bundled English model locally. Recognition can be cancelled. Search across saved pages and preview highlighted lines or words before jumping. A new image checksum hides old results.
+
+Recognition is approximate. Check quotations against the page. Text, including potentially hidden PDF content, stays with the private cabinet and travels in backups. OCR accepts images up to 48 megapixels, reducing them to at most 8 megapixels and 3,000 pixels per side. Search retains up to 5,000 regions per page and 512 characters per region.
+
+In Studio's contact sheet, join adjacent pages horizontally and choose reading direction. The output uses one page for the pair. Split the pair to return to separate pages. The original images stay unchanged.

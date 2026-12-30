@@ -1,0 +1,102 @@
+import { pieceBlob, savePageText, type Piece } from "./cabinet-store";
+import { pageDigest } from "./page-digest";
+import { addTextBox, type TextBox } from "./page-text";
+import workerUrl from "tesseract.js/dist/worker.min.js?url";
+import coreUrl from "tesseract.js-core/tesseract-core-lstm.wasm.js?url";
+import modelUrl from "@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url";
+
+function localAsset(path: string) {
+  const url = new URL(path, document.baseURI);
+  if (url.origin !== location.origin) throw Error("OCR requires local assets.");
+  return url.href;
+}
+
+export async function recognizePage(
+  current: Piece,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+) {
+  signal.throwIfAborted();
+  const blob = pieceBlob(current.id);
+  if (!blob || !current.sourceDigest || (await pageDigest(blob)) !== current.sourceDigest)
+    throw Error(
+      "Verify this image before recognizing text. The checksum is missing or does not match.",
+    );
+  if (current.pageText?.source === "pdf" && current.pageText.digest === current.sourceDigest)
+    throw Error("This page already contains PDF text.");
+  signal.throwIfAborted();
+  progress("Preparing image");
+  const canvas = document.createElement("canvas");
+  const image = await createImageBitmap(blob);
+  try {
+    if (image.width * image.height > 48_000_000)
+      throw Error("OCR supports pages up to 48 megapixels.");
+    const scale = Math.min(
+      1,
+      3000 / Math.max(image.width, image.height),
+      Math.sqrt(8_000_000 / (image.width * image.height)),
+    );
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw Error("Cannot prepare image.");
+    ctx.fillStyle = "white";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  } finally {
+    image.close();
+  }
+  signal.throwIfAborted();
+  progress("Loading local English model");
+  const { createWorker, OEM, PSM } = await import("tesseract.js");
+  signal.throwIfAborted();
+  const stop = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+  let rejectJob!: (reason: unknown) => void;
+  const failure = new Promise<never>((_, reject) => {
+    rejectJob = reject;
+  });
+  const abort = () => rejectJob(stop.reason);
+  stop.addEventListener("abort", abort, { once: true });
+  // Vite hashes the single English asset. Put the filename appended by the
+  // Tesseract language loader in a URL fragment so it fetches exactly this file.
+  // The core loader checks the last two characters, including Vite's dev query.
+  const pending = createWorker("eng", OEM.LSTM_ONLY, {
+    workerPath: localAsset(workerUrl),
+    corePath: localAsset(coreUrl) + "#local.js",
+    langPath: localAsset(modelUrl) + "#model",
+    workerBlobURL: false,
+    cacheMethod: "none",
+    errorHandler: () => rejectJob(Error("Local OCR failed.")),
+    logger: ({ status, progress: fraction }) => {
+      if (!stop.aborted && status === "recognizing text")
+        progress("Recognizing text " + Math.round(fraction * 100) + "%");
+    },
+  });
+  try {
+    const worker = await Promise.race([pending, failure]);
+    await Promise.race([worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT }), failure]);
+    const result = await Promise.race([worker.recognize(canvas, {}, { blocks: true }), failure]);
+    const boxes: TextBox[] = [];
+    for (const block of result.data.blocks ?? [])
+      for (const paragraph of block.paragraphs)
+        for (const line of paragraph.lines)
+          for (const word of line.words) {
+            const { x0, y0, x1, y1 } = word.bbox;
+            addTextBox(
+              boxes,
+              word.text,
+              x0 / canvas.width,
+              y0 / canvas.height,
+              x1 / canvas.width,
+              y1 / canvas.height,
+            );
+          }
+    stop.throwIfAborted();
+    if (!boxes.length) throw Error("No English text found.");
+    await savePageText(current, { digest: current.sourceDigest, source: "ocr", boxes });
+  } finally {
+    stop.removeEventListener("abort", abort);
+    void pending.then((worker) => worker.terminate()).catch(() => {});
+    canvas.width = canvas.height = 0;
+  }
+}

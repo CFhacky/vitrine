@@ -83,3 +83,15 @@ test("review flags dimension changes and excessive page sizes, keeping later pag
   assert.match(report.rows[0].issues[0], /48 megapixels/);
   assert.ok(report.rows[3].issues.includes("Recorded dimensions differ."));
 });
+
+test("review reports both members of a spread at one physical page and print resolution", async () => {
+  const report = await reviewVolume({
+    ...base,
+    chapters: [{...chapter, spreads: [["secret-b", "secret-c", "rtl"]]}],
+    pageOffset: 1,
+    print: { paper: "Letter", orientation: "portrait", marginMm: 0 },
+  });
+  assert.deepEqual(report.rows.map(row => row.page), [2, 3, 3, 4]);
+  assert.deepEqual(report.rows.map(row => row.side), [undefined, "right", "left", undefined]);
+  assert.deepEqual(report.rows.map(row => row.ppi), [27, 47, 47, 27]);
+});

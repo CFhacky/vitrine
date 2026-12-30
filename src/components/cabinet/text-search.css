@@ -1,0 +1,29 @@
+.vt-search {
+  overflow-wrap: anywhere;
+}
+.vt-search li {
+  border-top: 1px solid var(--color-line);
+  padding-block: 12px;
+}
+.vt-search h3 {
+  font-weight: 600;
+}
+.vt-search mark {
+  background: #ffe09e;
+  color: #1b1812;
+}
+.vt-search-image {
+  position: relative;
+  overflow: hidden;
+}
+.vt-search-image img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.vt-search-image span {
+  position: absolute;
+  background: #ffcb005e;
+  outline: 2px solid #ffdb46;
+  box-shadow: 0 0 0 3px #161115;
+}

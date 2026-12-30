@@ -94,3 +94,6 @@
   .vs-matter { display:flex; flex-direction:column; flex:none; }
   .vs-matter canvas { height:40dvh; }
 }
+
+.vs-tools .vs-join { margin:0; flex:1; min-width:0; }
+.vs-tools .vs-join select { flex:1; min-width:155px; }

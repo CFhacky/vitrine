@@ -179,7 +179,7 @@ export function Studio({series, busy, onPdf, onSave}: {
                 return <li className="vs-entry" key={item.key}>
                   {cover && <img src={cover} alt="" loading="lazy" style={{transform:"rotate(" + (chapter?.rotations?.get(chapter.pieces[0].id) ?? 0) + "deg)"}}/>}
                   <div><strong>{item.label}</strong>
-                    <small>{chapter ? "p. " + ((page ?? 0) + front) + " · " + chapter.pieces.length + " pp." : source ? "Review order" : "Missing"}</small>
+                    <small>{chapter ? "p. " + ((page ?? 0) + front) + " · " + (chapter.pieces.length - (chapter.spreads?.length ?? 0)) + " pp." : source ? "Review order" : "Missing"}</small>
                     {!source && active && <select value="" aria-label={"Relink " + item.label}
                       onChange={event => {
                         const to = active.chapters.find(candidate => candidate.key === event.target.value);
@@ -192,10 +192,10 @@ export function Studio({series, busy, onPdf, onSave}: {
                           {i+1}. {candidate.label} · {candidate.pieces.length} pages
                         </option>)}
                     </select>}
-                    {chapter && item.pageOrder && <small>{item.crops || item.rotations ? "Edited pages" : "Custom order"}</small>}
+                    {chapter && item.pageOrder && <small>{item.crops || item.rotations || item.spreads ? "Edited pages" : "Custom order"}</small>}
                   </div>
                   {source && <ContactSheet source={source} chapter={chapter}
-                    apply={(ids, rotations, crops) => edit(setPageOrder(project, source, ids, rotations, crops))} />}
+                    apply={(ids, rotations, crops, pairs) => edit(setPageOrder(project, source, ids, rotations, crops, pairs))} />}
                   <button disabled={!index} aria-label={"Move " + item.label + " up"}
                     onClick={() => edit(moveChapter(project,index,-1))}><ArrowUp size={17}/></button>
                   <button disabled={index === rows.length-1} aria-label={"Move " + item.label + " down"}

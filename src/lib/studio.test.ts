@@ -171,3 +171,33 @@ test("explicit relinking preserves custom edits and rejects a conflicting placem
   assert.throws(()=>relinkVolumeChapter(custom,0,{...original,shelfId:"other"}));
   assert.throws(()=>readVolumes(JSON.stringify([{...custom,id:"saved",items:[{...custom.items[0],referenceVersion:3}]}])));
 });
+
+test("spread positions use edited dimensions, preserve originals and shift following chapters", async () => {
+  const { outputPages } = await import("./volume-spreads.ts");
+  const source = placed(["a","b","c"]);
+  Object.assign(source.pieces[0], {width:900,height:1600});
+  Object.assign(source.pieces[1], {width:1000,height:1500});
+  const crop = {width:900,height:1600,left:7,right:38,top:5,bottom:75};
+  const joined = setPageOrder(draft, source, ["a","b","c"], new Map([["a",90]]), new Map([["a",crop]]), [["a","b","ltr"]]);
+  const [saved] = readVolumes(JSON.stringify([{...joined,id:"v"}]));
+  const result = resolveVolume(saved,withPages(source));
+  assert.equal(result.pages,6);
+  assert.deepEqual(result.rows.map(row => row.page), [1,3,6]);
+  const output = outputPages(result.chapters[0]);
+  assert.deepEqual(output.map(piece=>piece.id),["a","c"]);
+  assert.deepEqual([output[0].width,output[0].height],[2520,1500]);
+  assert.deepEqual([source.pieces[0].width,source.pieces[0].height], [900,1600]);
+  assert.deepEqual(setPageOrder(saved, source, ["a","b","c"]).items, draft.items);
+});
+
+test("spread pairs must be adjacent, directed and disjoint before restore or save", async () => {
+  const { validateBackupPreferences } = await import("./backup-preferences.ts");
+  for (const spreads of [null, {}, [], [null], [["c","a"]], [["c","a","unknown"]], [["c","b","rtl"]],
+    [["a","c","ltr"]], [["x","c","rtl"]], [["c","a","rtl"],["a","b","ltr"]]]) {
+    const item = { ...custom.items[0], spreads };
+    const raw = JSON.stringify([{ ...custom, items:[item], id:"v" }]);
+    assert.throws(() => readVolumes(raw));
+    assert.throws(() => validateBackupPreferences({ "vitrine-studio-v1": raw }));
+  }
+  assert.throws(() => setPageOrder(custom, original, ["a","b","c"], undefined, undefined, [["a","c","rtl"]]));
+});

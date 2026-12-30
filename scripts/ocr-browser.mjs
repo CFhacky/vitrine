@@ -1,0 +1,224 @@
+// npm ci && node scripts/ocr-browser.mjs. Uses Chrome or VITRINE_BROWSER=chromium.
+import { strict as assert } from "node:assert";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { build } from "vite";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const dir = await mkdtemp(join(root, ".ocr-test-"));
+const origin = "https://vitrine.test";
+let browser;
+try {
+  await writeFile(
+    join(dir, "index.html"),
+    '<!doctype html><script type="module" src="./entry.ts"></script>',
+  );
+  await writeFile(
+    join(dir, "entry.ts"),
+    `
+    import { bootCabinet, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
+    import { pageDigest } from "../src/lib/page-digest";
+    import { recognizePage } from "../src/lib/local-ocr";
+    bootCabinet().then(() => {
+      window.test = {addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
+    });
+  `,
+  );
+  await build({
+    root: dir,
+    logLevel: "error",
+    configFile: false,
+    resolve: { alias: { "@": join(root, "src") } },
+  });
+  browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
+  const context = await browser.newContext({ serviceWorkers: "block", offline: true });
+  const errors = [],
+    paths = new Set();
+  // Intercept the worker's own requests too. No server, external model, or warm cache.
+  await context.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (
+      url.origin !== origin ||
+      !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
+    ) {
+      errors.push(`Unexpected request: ${url.origin}${url.pathname}`);
+      return route.abort();
+    }
+    paths.add(url.pathname);
+    return route.fulfill({
+      path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
+    });
+  });
+  const page = await context.newPage();
+  page.on("pageerror", (error) => errors.push(error.message));
+  async function load(reload = false) {
+    if (reload) await page.reload();
+    else await page.goto(origin);
+    await page.waitForFunction(() => !!window.test);
+    const { error, pieces } = await page.evaluate(() => window.test.getCabinetSnapshot());
+    assert.equal(error, null);
+    return pieces;
+  }
+  assert.deepEqual(await load(), []);
+  const { piece, truth } = await page.evaluate(async () => {
+    const { pageDigest, addPiece } = window.test;
+    const canvas = document.createElement("canvas");
+    // Exercise downscaling while keeping the expected coordinates in page units.
+    const width = 2000,
+      height = 3000;
+    canvas.width = width * 1.5;
+    canvas.height = height * 1.5;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(1.5, 1.5);
+    ctx.fillStyle = "#fffef9";
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = "#28717a";
+    ctx.fillRect(160, 650, 1680, 1660);
+    ctx.fillStyle = "#ffd675";
+    ctx.beginPath();
+    ctx.arc(1280, 1160, 280, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#182835";
+    ctx.beginPath();
+    ctx.moveTo(160, 2210);
+    ctx.lineTo(810, 1210);
+    ctx.lineTo(1300, 1960);
+    ctx.lineTo(1840, 1620);
+    ctx.lineTo(1840, 2310);
+    ctx.lineTo(160, 2310);
+    ctx.fill();
+    // Measure the ink extents before rasterizing. Only the PNG reaches the recognizer.
+    ctx.font = "bold 110px sans-serif";
+    function word(text, x, y) {
+      const m = ctx.measureText(text);
+      ctx.fillText(text, x, y);
+      return {
+        text,
+        x: (x - m.actualBoundingBoxLeft) / width,
+        y: (y - m.actualBoundingBoxAscent) / height,
+        w: (m.actualBoundingBoxLeft + m.actualBoundingBoxRight) / width,
+        h: (m.actualBoundingBoxAscent + m.actualBoundingBoxDescent) / height,
+      };
+    }
+    const truth = [
+      word("MOON", 400, 410),
+      word("VALLEY", 800, 410),
+      word("NIGHT", 670, 2740),
+      word("FALLS", 1090, 2740),
+    ];
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const piece = await addPiece({
+      blob,
+      width: canvas.width,
+      height: canvas.height,
+      mime: blob.type,
+      sourceDigest: await pageDigest(blob),
+      title: "Synthetic landscape",
+      artist: "",
+      tags: [],
+      notes: "",
+      sourcePage: "",
+      imageUrl: "",
+      host: "",
+      shelfId: "unsorted",
+      order: 0,
+    });
+    return { piece, truth };
+  });
+  async function recognize(cancel) {
+    await page.evaluate((cancel) => {
+      const { recognizePage, getCabinetSnapshot } = window.test;
+      const controller = new AbortController();
+      const events = [];
+      const start = performance.now();
+      window.outcome = null;
+      recognizePage(getCabinetSnapshot().pieces[0], controller.signal, (event) => {
+        events.push(event);
+        if (cancel && event.startsWith("Recognizing text")) controller.abort();
+      }).then(
+        () => {
+          window.outcome = { events, ms: Math.round(performance.now() - start) };
+        },
+        (error) => {
+          window.outcome = { events, error: error.name, message: error.message };
+        },
+      );
+    }, cancel);
+    await page.waitForFunction(() => window.outcome, null, { timeout: 60000 });
+    return page.evaluate(() => window.outcome);
+  }
+  // Refuse a stale digest and never overwrite a native PDF text layer.
+  const refusals = await page.evaluate(async (piece) => {
+    const outcomes = [];
+    for (const patch of [
+      { sourceDigest: "f".repeat(64) },
+      {
+        pageText: {
+          digest: piece.sourceDigest,
+          source: "pdf",
+          boxes: [{ text: "Existing", x: 0, y: 0, w: 0.1, h: 0.1 }],
+        },
+      },
+    ]) {
+      try {
+        await window.test.recognizePage(
+          { ...piece, ...patch },
+          new AbortController().signal,
+          () => {},
+        );
+        outcomes.push("unexpected success");
+      } catch (error) {
+        outcomes.push(error.message);
+      }
+    }
+    return outcomes;
+  }, piece);
+  assert.match(refusals[0], /checksum/i);
+  assert.match(refusals[1], /PDF text/i);
+  assert.ok(![...paths].some((path) => path.includes("traineddata")));
+  const cancelled = await recognize(true);
+  assert.match(cancelled.events.at(-1), /^Recognizing text/);
+  assert.equal(cancelled.error, "AbortError", JSON.stringify(cancelled));
+  assert.deepEqual(await load(true), [piece]);
+  const run = await recognize(false);
+  assert.equal(run.error, undefined, JSON.stringify(run));
+  assert.ok(run.events.length);
+  const [recognized] = await page.evaluate(() => window.test.getCabinetSnapshot().pieces);
+  const { pageText, ...metadata } = recognized;
+  assert.deepEqual(metadata, piece);
+  assert.equal(pageText.source, "ocr");
+  assert.equal(pageText.digest, piece.sourceDigest);
+  const boxes = pageText.boxes;
+  assert.deepEqual(
+    boxes.map((box) => box.text),
+    truth.map((box) => box.text),
+  );
+  const overlaps = truth.map((label, index) => {
+    const { x, y, w, h } = boxes[index];
+    assert.ok(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1 && y + h <= 1);
+    const intersection =
+      Math.max(0, Math.min(x + w, label.x + label.w) - Math.max(x, label.x)) *
+      Math.max(0, Math.min(y + h, label.y + label.h) - Math.max(y, label.y));
+    return intersection / (w * h + label.w * label.h - intersection);
+  });
+  assert.ok(Math.min(...overlaps) > 0.7, JSON.stringify({ boxes, truth }));
+  assert.deepEqual(await load(true), [recognized]);
+  assert.equal(
+    await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
+    piece.sourceDigest,
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    JSON.stringify({
+      words: boxes.length,
+      minIoU: Math.min(...overlaps),
+      ms: run.ms,
+      assets: [...paths],
+    }),
+  );
+} finally {
+  await browser?.close();
+  await rm(dir, { recursive: true, force: true });
+}
