@@ -1,0 +1,100 @@
+name: Vitrine dashboard
+'on':
+  pull_request_target:
+    types: [synchronize, reopened, closed, ready_for_review]
+    branches: [main]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vitrine-dashboard.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+concurrency:
+  group: vitrine-dashboard
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: github.event_name != 'pull_request_target' || (github.event.number == 1 && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Refresh issue 2 from the recorded PR evidence
+        uses: actions/github-script@v7
+        with:
+          script: |
+            function render(md,sha,commits,items,state,merged) {
+             const url='https://github.com/CFhacky/vitrine', map=url+'/blob/'+sha+'/ROADMAP.md'
+             const clean=s=>s.replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/https?:\/\/\S+/g,'').replace(/[\x00-\x1f<>@|*#\[\]\x60]/g,' ').replace(/\s+/g,' ').trim()
+             const short=(s,n)=>s.length>n?s.slice(0,n-1).replace(/\s+\S*$/,'')+'…':s
+             const stamp=iso=>new Date(Date.parse(iso)-18000000).toISOString().slice(0,19).replace('T',' ')
+             const top=items[0], date=top.date.slice(0,10), rows=[], workers=new Map(), periods=[], solo=new Map()
+             let day='',section='',test=''
+             for(const l of md.split(/\r?\n/)){
+              if(/^### /.test(l)){day=l.match(/\d{4}-\d\d-\d\d/)?.[0]||'';section=clean(l.slice(4).split(/\d{4}-\d\d-\d\d/)[0]).replace(/[, ·]+$/,'');continue}
+              if(/^\| (0\.|1\.0)/.test(l)&&l.split('|').length===5)rows.push('| '+l.split('|').slice(1,4).map(clean).join(' | ')+' |')
+              if(!day||!l.startsWith('- '))continue
+              const matches=[...l.matchAll(/\*\*([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)\*\*\s*(\d\d:\d\d:\d\d)[–-](\d\d:\d\d:\d\d)/g)]
+              if(!matches.length)continue
+              const detail=clean(l.slice(matches.at(-1).index+matches.at(-1)[0].length).replace(/^([,\s]*(and )?\d\d:\d\d:\d\d[–-]\d\d:\d\d:\d\d)*/,'').replace(/^[ .,:–-]+/,'').replace(/^observed\. /,''))
+              if(/\d+ (Node |integrated )?tests/i.test(detail)&&/pass/i.test(detail))test=short(detail,310)
+              if(day!==date)continue
+              for(const [i,m] of matches.entries()){
+                const segment=l.slice(m.index,matches[i+1]?.index)
+                for(const [,a,b] of segment.matchAll(/(\d\d:\d\d:\d\d)[–-](\d\d:\d\d:\d\d)/g)){
+                  if(a>=b||b>'23:59:59')continue
+                  const id=m[1],record={id,a,b,detail:(matches.length>1?'Group report · ':'')+short(detail||section,175)}
+                  periods.push(record)
+                  if(matches.length===1&&(!solo.has(id)||solo.get(id).b<b))solo.set(id,record)
+                  if(!workers.has(id)||workers.get(id).b<=b)workers.set(id,record)
+                }
+              }
+             }
+             const recent=[...workers.values()].filter(p=>Date.parse(top.date)-Date.parse(date+'T'+p.b+'Z')<3600000).sort((a,b)=>b.b.localeCompare(a.b)).slice(0,8)
+             for(const p of recent)if(p.detail.startsWith('Group')&&solo.has(p.id))p.detail='Last individual report at '+stamp(date+'T'+solo.get(p.id).b+'Z').slice(11)+' · '+solo.get(p.id).detail
+             const local=t=>stamp(date+'T'+t+'Z').slice(11)
+             let overlap=''
+             for(const t of [...new Set(periods.map(p=>p.a))].sort().reverse()){
+               let group=periods.filter(p=>p.a<=t&&t<p.b)
+               if(new Set(group.map(p=>p.id)).size>=2){overlap=local(t)+'–'+local(group.map(p=>p.b).sort()[0])+' · '+[...new Set(group.map(p=>p.id))].join(', ');break}
+             }
+             const last=recent[0]?.b
+             const expiry=last?stamp(new Date(Date.parse(date+'T'+last+'Z')+900000).toISOString()):''
+             const link=x=>'['+x.slice(0,7)+']('+url+'/commit/'+x+')'
+             const status=merged?'Merged':state==='closed'?'Closed':'Open'
+             return ['<!-- vitrine-board-v1 -->','## Vitrine  /  1.0 readiness',
+             '**'+status+' [PR #1]('+url+'/pull/1)  ·  '+commits+' commits  ·  '+link(sha)+'  ·  '+stamp(top.date)+' Jamaica time**','',
+             '> **Last worker report** '+(last?stamp(date+'T'+last+'Z')+'  ·  Treat as stale after **'+expiry+'** unless replaced.':'No timestamped work for this revision date.'),
+             '> Times show recorded work, including test waits. Current connections are unknown. If the [branch tip]('+url+'/pull/1/commits) differs from the revision above, refresh and check [dashboard runs]('+url+'/actions/workflows/vitrine-dashboard.yml).','',
+             '### Who worked on what','', '**Latest recorded overlap** '+(overlap||'No overlapping intervals found for this date.'),'',
+             '| Worker | Jamaica time | Last reported work |','|---|---|---|',
+             ...recent.map(p=>'| '+p.id+' | '+local(p.a)+'–'+local(p.b)+' | '+p.detail+' |'),
+             ...(recent.length?[]:['| — | — | No timestamped report available |']),'',
+             '### Latest changes','',...items.slice(0,5).map(x=>'- '+link(x.sha)+' · '+short(clean(x.subject),135)),
+             '', '#### Latest test report in the ledger','',test||'See the evidence ledger for individual checks.', '',
+             '### Delivered and outstanding','', '| Release | Demonstrated | Still required |','|---|---|---|',...rows.slice(0,12),
+             ...(rows.length?[]:['| — | See roadmap | Release table unavailable |']),'',
+             '[Full evidence and open tasks]('+map+') · [Preview guide]('+url+'/blob/'+sha+'/COLLECTOR-PREVIEW.md) · [Development history]('+url+'/pull/1/commits)','',
+             'Updated on PR changes. Refresh this issue to see new checkpoints. Test results are reported by the development team. Release acceptance requires independent review.'
+             ].join('\n')
+            }
+            const repo=context.repo
+            const pull={...repo,pull_number:1}
+            const issue={...repo,issue_number:2}
+            const {data:p}=await github.rest.pulls.get(pull)
+            if(p.head.repo?.full_name!=='CFhacky/vitrine'||p.head.ref!=='codex/vitrine-collector-preview')throw Error('Unexpected source')
+            const sha=p.head.sha
+            const {data:f}=await github.rest.repos.getContent({...repo,path:'ROADMAP.md',ref:sha})
+            if(!f.content||f.encoding!=='base64')throw Error('Cannot read release ledger')
+            const md=Buffer.from(f.content,'base64').toString('utf8')
+            const {data:cs}=await github.rest.repos.listCommits({...repo,sha,per_page:5})
+            const items=cs.map(c=>({date:c.commit.committer.date,sha:c.sha,subject:c.commit.message.split('\n')[0]}))
+            if(items[0]?.sha!==sha)throw Error('Revision mismatch')
+            const body=render(md,sha,p.commits,items,p.state,p.merged)
+            const {data:old}=await github.rest.issues.get(issue)
+            if(old.id!==7391299463||!old.body?.startsWith('<!-- vitrine-board-v1 -->'))throw Error('Dashboard identity mismatch')
+            if((await github.rest.pulls.get(pull)).data.head.sha!==sha)return
+            if(old.body!==body)await github.rest.issues.update({...issue,body})
+            if((await github.rest.issues.get(issue)).data.body!==body)throw Error('Readback mismatch')
+            core.info('Verified dashboard for '+sha)
