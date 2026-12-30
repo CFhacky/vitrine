@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { Piece } from "./cabinet-store.ts";
 import { pageDigest } from "./page-digest.ts";
-import { applyTransfer, copyHeldPage, copyUndoPage, deleteAndRetain, prepareTransfers } from "./pdf-retention.ts";
+import { applyTransfer, copyHeldPage, copyUndoPage, deleteAndRetain, pdfSourceKey, prepareTransfers, withoutExistingSources } from "./pdf-retention.ts";
 
 function page(id: string): Piece & { blob: Blob } {
   return {
@@ -173,4 +173,18 @@ test("Undo keeps damaged bytes and their audit digests while held-page release s
     );
     assert.equal(await saved.imageHistory![0].blob!.text(), "!");
   }
+});
+
+test("Undo removes only a PDF inherited by another page of the same source", async () => {
+  const row = await fixture();
+  const owner = row.originals![1];
+  const source = owner.pdfSource!;
+  const unrelated = new Set([
+    pdfSourceKey("different chapter", source.digest),
+    pdfSourceKey(owner.sourcePage, "0".repeat(64)),
+  ]);
+  assert.equal(withoutExistingSources(row, unrelated).originals![1].pdfSource, source);
+  unrelated.add(pdfSourceKey(owner.sourcePage, source.digest));
+  assert.equal(withoutExistingSources(row, unrelated).originals![1].pdfSource, undefined);
+  assert.equal(owner.pdfSource, source);
 });

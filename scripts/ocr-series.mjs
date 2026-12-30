@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 export async function exerciseSeries(page, load, count) {
   assert(Number.isInteger(count) && count > 0 && count <= 500, "Choose 1–500 pages");
   const baseline = await load(true);
-  await page.evaluate(() => {
+  const batch = process.argv.includes("--chapter");
+  await page.evaluate((batch) => {
+    if (batch) window.chapter = window.test.chapterRecognizer();
     const live = new Set();
     window.workerCounts = { started: 0, peak: 0, live: 0 };
     // Count real browser workers without substituting fake OCR results.
@@ -24,7 +26,7 @@ export async function exerciseSeries(page, load, count) {
         window.workerCounts.live = live.size;
       }
     };
-  });
+  }, batch);
   const expected = new Map();
   const times = [];
   for (let i = 0; i < count; i++) {
@@ -50,7 +52,7 @@ export async function exerciseSeries(page, load, count) {
         shelfId: "unsorted", order: i + 1,
       });
       const start = performance.now();
-      await recognizePage(piece, new AbortController().signal, () => {});
+      await recognizePage(piece, new AbortController().signal, () => {}, undefined, window.chapter);
       const saved = getCabinetSnapshot().pieces.find((row) => row.id === piece.id);
       return {
         id: piece.id, digest: piece.sourceDigest, phrase,
@@ -58,13 +60,17 @@ export async function exerciseSeries(page, load, count) {
         ms: Math.round(performance.now() - start), workers: window.workerCounts,
       };
     }, i);
-    assert.equal(result.workers.live, 0, "Recognized page still has an active worker");
+    assert.equal(result.workers.live, batch && (i + 1) % 8 ? 1 : 0);
     assert.equal(result.actual, result.phrase);
     times.push(result.ms);
     expected.set(result.id, result);
   }
-  const workers = await page.evaluate(() => window.workerCounts);
-  assert.equal(workers.started, count);
+  const workers = await page.evaluate(() => {
+    window.chapter?.close();
+    return window.workerCounts;
+  });
+  assert.equal(workers.live, 0);
+  assert.equal(workers.started, batch ? Math.ceil(count / 8) : count);
   assert.equal(workers.peak, 1);
   const restored = await load(true);
   assert.equal(restored.length, baseline.length + count);

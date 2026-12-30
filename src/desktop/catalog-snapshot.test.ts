@@ -15,6 +15,7 @@ import {
   rm,
   writeFile,
   stat,
+  symlink,
   type FileHandle,
 } from "node:fs/promises";
 import { readdirSync, writeFileSync } from "node:fs";
@@ -88,6 +89,83 @@ test("independent offline snapshot includes history, committed WAL, references a
   }
 });
 
+test("nested backup attempts preserve a detached snapshot and allow sibling destinations", async (t) => {
+  const { db, dest } = await fixture(t);
+  const first = await db.snapshot(dest);
+  // A renamed, detached copy has no connection to the open catalog.
+  const preserved = join(dest, "saved");
+  await rename(first.directory, preserved);
+  const objects = join(preserved, "objects");
+  const before = await verifyRecoverySnapshot(preserved, first.catalogDigest);
+  const names = (await readdir(objects)).sort();
+  const alias = join(dest, "alias");
+  await symlink(objects, alias, "junction");
+  for (const folder of [objects, preserved, alias]) {
+    await assert.rejects(db.snapshot(folder), /outside/);
+  }
+  assert.deepEqual((await readdir(objects)).sort(), names);
+  assert.deepEqual((await readdir(preserved)).sort(), ["catalog.sqlite", "objects"]);
+
+  const sibling = join(dest, "saved-2");
+  await mkdir(sibling);
+  const second = await db.snapshot(sibling);
+  assert.deepEqual(await verifyRecoverySnapshot(second.directory, second.catalogDigest), before);
+  assert.deepEqual(await verifyRecoverySnapshot(preserved, first.catalogDigest), before);
+});
+
+test("new catalog initialization cannot reuse another snapshot's object directory", async (t) => {
+  const { db, dest, input } = await fixture(t);
+  const { directory, catalogDigest } = await db.snapshot(dest);
+  const objects = join(directory, "objects");
+  const alias = join(dest, "shortcut");
+  await symlink(objects, alias, "junction");
+  for (const path of [objects, alias]) {
+    await assert.rejects(
+      openLocalLibrary(path, input).then((library) => library.close()),
+      /outside/,
+    );
+  }
+  const sibling = join(dest, "catalog");
+  await mkdir(sibling);
+  const writer = await openLocalLibrary(sibling, input);
+  try {
+    assert.equal(await writer.ingest(["a.png"], "copy"), 1);
+  } finally {
+    writer.close();
+  }
+  assert.equal((await verifyRecoverySnapshot(directory, catalogDigest)).objects, 2);
+});
+
+test("a cancelled snapshot keeps its staged files separate from a retry", async (t) => {
+  const { db, dest } = await fixture(t);
+  const stop = new AbortController();
+  await assert.rejects(db.snapshot(dest, { signal: stop.signal, onCopy: () => stop.abort() }), {
+    name: "AbortError",
+  });
+  const [name] = await readdir(dest);
+  const partial = join(dest, name);
+  const objects = join(partial, "objects");
+  const names = await readdir(objects);
+  await assert.rejects(db.snapshot(objects), /outside/);
+  assert.deepEqual(await readdir(objects), names);
+  assert.deepEqual((await readdir(partial)).sort(), [".pending.sqlite", "objects"]);
+  const retry = await db.snapshot(dest);
+  assert.equal((await verifyRecoverySnapshot(retry.directory, retry.catalogDigest)).objects, 2);
+});
+
+test("a disconnected v2 snapshot still excludes its bound source and subfolders", async (t) => {
+  const { root, input, dest } = await fixture(t);
+  const offline = await openLocalLibrary(root);
+  t.after(() => offline.close());
+  const nested = join(input, "albums");
+  await mkdir(nested);
+  await assert.rejects(offline.snapshot(nested), /outside/);
+  await assert.rejects(offline.snapshot(input), /outside/);
+  assert.deepEqual(await readdir(nested), []);
+  const saved = await offline.snapshot(dest);
+  assert.equal((await verifyRecoverySnapshot(saved.directory, saved.catalogDigest)).objects, 2);
+});
+
 test("cancellation, damaged originals and replaced staging files cannot publish a catalog", async (t) => {
   const { db, root, input, dest } = await fixture(t);
   for (const parent of [input, root, join(root, "objects")])
@@ -113,6 +191,26 @@ test("cancellation, damaged originals and replaced staging files cannot publish 
   for (const folder of await readdir(dest))
     assert.equal((await readdir(join(dest, folder))).includes("catalog.sqlite"), false);
   assert.equal(db.list().length, 3);
+});
+
+test("an unexpected staging object prevents publication and survives the retry", async (t) => {
+  const { db, dest } = await fixture(t);
+  let extra = "";
+  await assert.rejects(
+    db.snapshot(dest, {
+      onCopy(count) {
+        if (count !== 1) return;
+        extra = join(dest, readdirSync(dest)[0], "objects", ".incoming-elsewhere");
+        writeFileSync(extra, "other writer", { flag: "wx" });
+      },
+    }),
+    /Unexpected files in snapshot objects/,
+  );
+  const [partial] = await readdir(dest);
+  assert.deepEqual((await readdir(join(dest, partial))).sort(), [".pending.sqlite", "objects"]);
+  const saved = await db.snapshot(dest);
+  assert.equal((await verifyRecoverySnapshot(saved.directory, saved.catalogDigest)).objects, 2);
+  assert.equal(await readFile(extra, "utf8"), "other writer");
 });
 
 test("a queue change after SQLite backup remains local to the live catalog", async (t) => {

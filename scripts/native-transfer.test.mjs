@@ -6,6 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
+import { openResumableBook } from "../src/desktop/offline-resume.ts";
+import { TRANSFER_POSITION_KEY } from "../src/lib/backup-preferences.ts";
 import { decodeBackup } from "../src/lib/backup.ts";
 
 const command = fileURLToPath(new URL("native-import.mjs", import.meta.url));
@@ -92,6 +95,28 @@ test("native transfers verify the published handle and preserve foreign replacem
   }
   run("", 0, "stage", input, catalog);
   run("", 0, "resume", input, catalog);
+  const db = await openLocalLibrary(catalog);
+  let saved;
+  try {
+    saved = await db.snapshot(root);
+  } finally {
+    db.close();
+  }
+  const book = await openResumableBook(catalog);
+  try {
+    await book.read(1);
+    book.remember(1);
+  } finally {
+    book.close();
+  }
+  const objects = join(saved.directory, "objects");
+  run("", 1, "transfer-position", catalog, join(objects, "private-copy.vitrine"), "Book");
+  run("", 1, "stage", input, join(objects, "private-catalog"));
+  const positioned = join(root, "position.vitrine");
+  run("", 0, "transfer-position", catalog, positioned, "Book");
+  const copy = await decodeBackup(new Blob([await readFile(positioned)]));
+  assert.deepEqual(JSON.parse(copy.preferences[TRANSFER_POSITION_KEY]).history, [copy.pages[0].id]);
+  assert.equal((await verifyRecoverySnapshot(saved.directory, saved.catalogDigest)).objects, 1);
   for (const mode of ["coarse", "stop", "swap", "stat"]) {
     const output = join(root, mode);
     await mkdir(output);

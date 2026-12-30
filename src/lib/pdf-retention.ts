@@ -77,11 +77,18 @@ export function attachments(page: Piece) {
   return JSON.stringify(ids);
 }
 
+// A byte-identical PDF can be imported under two different chapter labels.
+// Deletion only transfers the original within one sourcePage. An attachment
+// on another chapter cannot replace this chapter's original during Undo.
+export function pdfSourceKey(sourcePage: string, digest: string) {
+  return JSON.stringify([sourcePage, digest]);
+}
+
 // During Undo don't write another copy of a source inherited by a survivor.
 export function withoutExistingSources<T extends Piece>(page: T, existing: Set<string>): T {
   if (!existing.size) return page;
   const copy = { ...page };
-  if (copy.pdfSource && existing.has(copy.pdfSource.digest)) delete copy.pdfSource;
+  if (copy.pdfSource && existing.has(pdfSourceKey(copy.sourcePage, copy.pdfSource.digest))) delete copy.pdfSource;
   if (copy.originals)
     copy.originals = copy.originals.map((child) => withoutExistingSources(child, existing));
   return copy;

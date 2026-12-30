@@ -39,6 +39,8 @@ export function FolderImport({
   const [notice, setNotice] = useState("");
   const [issue, setIssue] = useState("");
   const opener = useRef<HTMLButtonElement | null>(null);
+  const grouping = useRef<HTMLSelectElement>(null);
+  const regrouping = useRef(false);
   const actions = useRef<HTMLDivElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
   const problem = useRef<HTMLParagraphElement>(null);
@@ -60,7 +62,12 @@ export function FolderImport({
   const previous = useRef(stage);
   useLayoutEffect(() => {
     if (stage === "saving") status.current?.focus();
-    if (stage === "checking" || stage === "done") actions.current?.querySelector("button")?.focus();
+    if (stage === "checking" || stage === "done") {
+      const action = actions.current?.querySelector("button");
+      action?.focus();
+      // Keep progress above Cancel visible when the actions wrap.
+      if (stage === "checking") action?.scrollIntoView({ block: "end" });
+    }
     if (stage === "preview") {
       const retry =
         previous.current === "checking" || previous.current === "saving"
@@ -68,6 +75,15 @@ export function FolderImport({
           : null;
       const feedback = problem.current ?? status.current;
       const panel = feedback?.closest('[role="dialog"]');
+      // Restore the rebuilt selector only if regrouping left focus on the dialog or body.
+      if (
+        regrouping.current &&
+        !feedback?.textContent &&
+        (document.activeElement === panel || document.activeElement === document.body)
+      ) {
+        grouping.current?.focus();
+      }
+      regrouping.current = false;
       // Keep retry focused when both fit. On short screens, show the
       // reason the import stopped first, then Tab to the actions.
       if (
@@ -92,6 +108,7 @@ export function FolderImport({
     const abort = new AbortController();
     controller.current = abort;
     selection.current = [];
+    regrouping.current = !!mode;
     setArchive(Array.isArray(source) ? !!source[0]?.archive : true);
     setView("");
     setPlan(null);
@@ -287,6 +304,7 @@ export function FolderImport({
                   <label className="min-w-0">
                     Group as{" "}
                     <select
+                      ref={grouping}
                       disabled={busy}
                       value={plan.layout}
                       onChange={(event) =>

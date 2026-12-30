@@ -9,7 +9,9 @@ body:has(.vr) { overflow:hidden; }
 .vr svg { width:20px; height:20px; stroke-width:1.65; }
 .vr input { accent-color:#e88956; min-width:0; }
 .vr input[type=range] { flex:1; height:40px; margin:0 .6rem; }
-.vr output { font-size:.9rem; font-variant-numeric:tabular-nums; }
+/* A large facing-page count must not squeeze the focused slider to zero. */
+.vr footer input[type=range] { min-width:min(28vw,96px); margin-inline:min(.6rem,1.5vw); }
+.vr output { font-size:.9rem; font-variant-numeric:tabular-nums; line-height:1.2; text-align:center; overflow-wrap:anywhere; }
 .vr footer[data-rtl=true], .vr-pages[data-rtl=true] { flex-direction:row-reverse; }
 .vr-options { position:absolute; z-index:11; top:calc(48px + env(safe-area-inset-top)); right:1rem; background:#242628; border:1px solid #414346; box-shadow:0 12px 36px #0006; padding:1rem; width:min(20rem, 100% - 2rem); max-height:calc(100% - 65px); overflow:auto; }
 .vr-options strong { font:1.5rem var(--font-display); }

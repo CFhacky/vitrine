@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recognizeInWorker } from "./ocr-worker.ts";
+import { createChapterWorker, recognizeInWorker } from "./ocr-worker.ts";
 
 const actions = ["load", "loadLanguage", "initialize", "setParameters", "recognize"];
 const input = {
@@ -17,10 +17,10 @@ test("cancel a deferred OCR job at each stage without waiting for a worker reply
     const sent: string[] = [];
     let terminated = 0;
     const worker = {
-      postMessage({ action }: { action: string }) {
+      postMessage({ action, jobId }: { action: string; jobId: string }) {
         sent.push(action);
         if (action === phase) return controller.abort();
-        worker.onmessage?.({ data: { action, status: "resolve" } });
+        worker.onmessage?.({ data: { action, jobId, status: "resolve" } });
       },
       onmessage: null as null | ((event: unknown) => void),
       terminate() {
@@ -43,9 +43,9 @@ test("cancel a deferred OCR job at each stage without waiting for a worker reply
 test("a rejected OCR model terminates its owner and reports a local error", async () => {
   let stopped = 0;
   const worker = {
-    postMessage({ action }: { action: string }) {
+    postMessage({ action, jobId }: { action: string; jobId: string }) {
       const status = action === "loadLanguage" ? "reject" : "resolve";
-      worker.onmessage?.({ data: { action, status } });
+      worker.onmessage?.({ data: { action, jobId, status } });
     },
     onmessage: null as null | ((event: unknown) => void),
     terminate() {
@@ -111,16 +111,16 @@ test("transfer only the prepared image and release the worker on a late crash or
       onmessage: null as null | ((event: unknown) => void),
       onerror: null as null | ((event: Event) => void),
       postMessage(
-        message: { action: string; payload: { image?: Uint8Array } },
+        message: { action: string; jobId: string; payload: { image?: Uint8Array } },
         transfer: ArrayBuffer[] = [],
       ) {
-        const { action, payload } = structuredClone(message, { transfer });
+        const { action, jobId, payload } = structuredClone(message, { transfer });
         if (action === "recognize") {
           received = payload.image;
           if (phase === "error") return worker.onerror?.(new Event("error"));
           if (phase === "abort") return controller.abort();
         }
-        worker.onmessage?.({ data: { action, status: "resolve", data: { blocks: [] } } });
+        worker.onmessage?.({ data: { action, jobId, status: "resolve", data: { blocks: [] } } });
       },
       terminate() {
         stopped++;
@@ -146,4 +146,53 @@ test("transfer only the prepared image and release the worker on a late crash or
     assert.equal(stopped, 1);
     assert.equal(worker.onmessage, null);
   }
+});
+
+test("chapter workers reject overlapping calls and ignore the previous page's late reply", async () => {
+  const sent: string[] = [];
+  let stopped = 0;
+  let starts = 0;
+  const session = createChapterWorker(() => {
+    starts++;
+    const worker = {
+      onmessage: null as null | ((event: unknown) => void),
+      postMessage({ action, jobId }: { action: string; jobId: string }) {
+        sent.push(action);
+        const reply = (id: string) =>
+          worker.onmessage?.({ data: { action, jobId: id, status: "resolve", data: { text: id } } });
+        if (action === "recognize") reply("recognize-0");
+        reply(jobId);
+      },
+      terminate() { stopped++; },
+    };
+    return worker as unknown as Worker;
+  });
+  const signal = new AbortController().signal;
+  const run = () => session.recognize(input, signal, assert.fail);
+  const first = run();
+  await assert.rejects(run(), /already running/);
+  assert.equal((await first).text, "recognize-0");
+  await assert.rejects(session.recognize({ ...input, code: "fra" }, signal, assert.fail), /language changed/);
+  for (let i = 1; i < 8; i++) assert.equal((await run()).text, "recognize-" + i);
+  assert.equal(starts, 1);
+  assert.equal(stopped, 1);
+  assert.deepEqual(sent, [...actions, ...Array(7).fill("recognize")]);
+  assert.equal((await run()).text, "recognize-0");
+  assert.equal(starts, 2);
+  session.close();
+  session.close();
+  await assert.rejects(run(), { name: "AbortError" });
+  assert.equal(stopped, 2);
+});
+
+test("closing a chapter retires a stalled worker and settles its active page", async () => {
+  let retired = 0;
+  const session = createChapterWorker(() => ({
+    postMessage() {},
+    terminate() { retired++; },
+  }) as unknown as Worker);
+  const result = session.recognize(input, new AbortController().signal, assert.fail);
+  session.close();
+  await assert.rejects(result, { name: "AbortError" });
+  assert.equal(retired, 1);
 });

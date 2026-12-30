@@ -1,5 +1,5 @@
 import { openV1Database, storageSession } from "./import-journal.ts";
-import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
+import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, pdfSourceKey, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
@@ -647,7 +647,7 @@ function requireFreeIds(store: IDBObjectStore, ids: Set<string>, write: () => vo
       try {
         const rows = read.result as StoredPiece[];
         for (const row of rows) {
-          if(sources) walkPages(row, part=>{ if(part.pdfSource) sources.add(part.pdfSource.digest); });
+          if(sources) walkPages(row, part=>{ if(part.pdfSource) sources.add(pdfSourceKey(part.sourcePage, part.pdfSource.digest)); });
           if (pageTargets(row).some((target) => ids.has(target.id))) {
             throw Error("This page ID is already in use. Reload and check the notebook.");
           }
@@ -720,11 +720,27 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
   const joined = snapshot.pieces.filter(piece => replaced.has(piece.id));
   if (joined.length !== replaced.size) throw Error("Page changed. Reload the chapter.");
   if (joined.length) {
-    const first = new Map(joined.map(piece => [piece.originals?.[0]?.id, piece]));
-    rows = rows.map(row => {
-      const parent = first.get(row.piece.id);
-      return parent ? { ...row, piece: restoreTargets(row.piece, parent) } : row;
-    });
+    // A later deletion can transfer a PDF into a nested original after the
+    // stitch Undo entry was captured. Refresh just those changed originals
+    // before the write lock. guardReplacement rechecks ownership on commit.
+    const originals = new Map(joined.flatMap(parent =>
+      (parent.originals ?? []).map(original => [original.id, { original, parent }] as const)));
+    const split = [];
+    for (let row of rows) {
+      const current = originals.get(row.piece.id);
+      if (!current) throw Error("Original changed. Reload the chapter.");
+      originals.delete(row.piece.id);
+      const { original, parent } = current;
+      if (attachments(original) !== attachments(row.piece)) {
+        const { blob, ...piece } = original;
+        row = await captureOriginal(piece, blob);
+      }
+      split.push(parent.originals?.[0] === original
+        ? { ...row, piece: restoreTargets(row.piece, parent) }
+        : row);
+    }
+    if (originals.size) throw Error("Missing original. Reload the chapter.");
+    rows = split;
   }
   const database = await openDb();
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
