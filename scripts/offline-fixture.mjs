@@ -9,7 +9,7 @@ import { openLocalLibrary } from "../src/desktop/local-library.ts";
 import { openOfflineBook } from "../src/desktop/offline-book.ts";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
 
-export async function withOfflineFixture(check) {
+export async function withOfflineFixture(check, { damagedImages = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "vitrine-offline-fixture-"));
   const source = join(root, "source"),
     storage = join(root, "managed");
@@ -46,12 +46,31 @@ export async function withOfflineFixture(check) {
     await writeFile(join(source, "ch2/private-3.png"), blue);
     await writeFile(join(source, "ch10/private-10.png"), blue);
     await writeFile(join(source, "ch10/private-11.png"), wide);
+    if (damagedImages) {
+      // The GIF's real frame is 3×2. Some decoders enlarge a forged 1×1
+      // canvas to match it. Others tolerate a PNG missing its final IEND.
+      const gif = Buffer.from(
+        "R0lGODdhAwACAIEAAP8AAAAAAAAAAAAAACwAAAAAAwACAAAIBgABCBwYEAA7",
+        "base64",
+      );
+      const undersized = Buffer.from(gif);
+      undersized.writeUInt16LE(1, 6);
+      undersized.writeUInt16LE(1, 8);
+      await writeFile(join(source, "ch10/private-12.gif"), undersized);
+      await writeFile(join(source, "ch10/private-13.png"), red.subarray(0, -12));
+      await writeFile(join(source, "ch10/private-14.gif"), gif);
+    }
     const writer = await openLocalLibrary(storage, source);
     try {
       await writer.ingest(
         ["ch10/private-10.png", "ch2/private-2.png", "ch10/private-11.png"],
         "copy",
       );
+      if (damagedImages)
+        await writer.ingest(
+          ["ch10/private-12.gif", "ch10/private-13.png", "ch10/private-14.gif"],
+          "copy",
+        );
       await writer.ingest(["ch2/private-3.png"], "reference");
     } finally {
       writer.close();
@@ -60,7 +79,9 @@ export async function withOfflineFixture(check) {
     book = await openOfflineBook(storage);
     assert.deepEqual(
       book.pages.map((p) => p.requiresSource),
-      [false, true, false, false],
+      damagedImages
+        ? [false, true, false, false, false, false, false]
+        : [false, true, false, false],
     );
 
     // Only this top frame, only one numeric ordinal. No arbitrary paths,
@@ -91,7 +112,10 @@ export async function withOfflineFixture(check) {
       window.fixtureBlob = async (ordinal) => {
         const response = await window.readFixturePage(ordinal);
         if (response.error) throw Error(response.error);
-        if (Object.keys(response).sort().join() !== "data,mime" || response.mime !== "image/png")
+        if (
+          Object.keys(response).sort().join() !== "data,mime" ||
+          response.mime !== (ordinal === 7 ? "image/gif" : "image/png")
+        )
           throw Error("Unexpected fixture response");
         const bytes = Uint8Array.from(atob(response.data), (char) => char.charCodeAt(0));
         return new Blob([bytes], { type: response.mime });

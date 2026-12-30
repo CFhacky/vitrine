@@ -87,7 +87,44 @@ test("A marker from a separate identical catalog stays unresolved", async (t) =>
   await book.read(1);
   book.remember(1);
   await copyFile(a.marker, b.marker);
-  assert.deepEqual((await b.open()).resume(), { status: "unavailable" });
+  const copied = await b.open();
+  assert.deepEqual(copied.resume(), { status: "unavailable" });
+  await copied.read(2);
+  assert.throws(() => copied.remember(2), /Could not save/);
+  assert.deepEqual(await readFile(b.marker), await readFile(a.marker));
+});
+
+test("manual reads cannot overwrite a marker with a valid shape but the wrong digest", async (t) => {
+  const { open, marker } = await fixture(t);
+  const first = await open();
+  await first.read(1);
+  first.remember(1);
+  const saved = await readFile(marker, "utf8");
+  const damaged = saved.slice(0, -1) + (saved.endsWith("0") ? "1" : "0");
+  await writeFile(marker, damaged);
+  const fresh = await open();
+  await fresh.read(2);
+  assert.throws(() => fresh.remember(2), /Could not save/);
+  assert.deepEqual(fresh.resume(), { status: "unavailable" });
+  assert.equal(await readFile(marker, "utf8"), damaged);
+  await writeFile(marker, saved);
+  assert.deepEqual(fresh.resume(), { status: "ready", ordinal: 1 });
+  await fresh.read(2);
+  fresh.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});
+
+test("a pinned book cannot overwrite another window's bookmark for a newly added page", async (t) => {
+  const { open, writer } = await fixture(t);
+  const pinned = await open();
+  await writer.ingest(["1.png"], "copy");
+  const fresh = await open();
+  await fresh.read(1);
+  fresh.remember(1);
+  assert.deepEqual(pinned.resume(), { status: "unavailable" });
+  await pinned.read(2);
+  assert.throws(() => pinned.remember(2), /Could not save/);
+  assert.deepEqual(fresh.resume(), { status: "ready", ordinal: 1 });
 });
 
 test("Malformed or linked progress cannot overwrite another file or block manual reads", async (t) => {
@@ -317,4 +354,20 @@ test("A replaced staging file is neither published nor removed on a failed marke
   );
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(await readFile(marker), saved);
+});
+
+test("cancelling during decode cannot move the offline bookmark after a completed read", async (t) => {
+  const { open } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  book.remember(1);
+  const turn = new AbortController();
+  await book.read(2, turn.signal);
+  // Native bytes arrived, but the user left while the renderer decoded.
+  turn.abort();
+  assert.throws(() => book.remember(2), /before saving/);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 1 });
+  await book.read(2);
+  book.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
 });

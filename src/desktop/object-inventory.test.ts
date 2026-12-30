@@ -371,6 +371,35 @@ test("verification rejects concurrent changes and storage failure without host d
   assert.equal((await db.verifyCopies()).verified, 1);
 });
 
+test("a read error followed by a close error stops verification before the next object", async (t) => {
+  const { db, source, write } = await fixture(t);
+  await write("b.png", 1);
+  await db.ingest(["a.png", "b.png"], "copy");
+  const probe = await openFile(join(source, "a.png"), "r");
+  const prototype = Object.getPrototypeOf(probe) as FileHandle;
+  await probe.close();
+  const handles: FileHandle[] = [];
+  const progress: number[] = [];
+  const hook = t.mock.method(prototype, "read", async function (this: FileHandle) {
+    handles.push(this);
+    const close = this.close.bind(this);
+    this.close = async () => {
+      await close();
+      throw Object.assign(Error(source), { code: "EBADF" });
+    };
+    throw Object.assign(Error(source), { code: "EIO" });
+  });
+  await assert.rejects(
+    db.verifyCopies(undefined, (n) => progress.push(n)),
+    (error: Error) => /^Could not inventory/.test(error.message) && !error.message.includes(source),
+  );
+  hook.mock.restore();
+  assert.equal(handles.length, 1);
+  assert.equal(handles[0].fd, -1);
+  assert.deepEqual(progress, []);
+  assert.equal((await db.verifyCopies()).verified, 2);
+});
+
 for (const table of ["history", "copy_queue"] as const) {
   test("large " + table + " scans yield to cancellation before processing the tail", async (t) => {
     const { db, store } = await fixture(t);

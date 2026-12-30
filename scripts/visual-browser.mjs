@@ -188,7 +188,46 @@ try {
         ImageBitmap.prototype.close = close;
       }
     }
+    // Give each candidate a distinct immutable wrapper, as in the cabinet.
+    // Measure a second comparison and an edit under the very same page ID.
+    const chapter = Array.from({ length: count || 24 }, (_, id) => {
+      const source = originals[id % originals.length].blob;
+      return { id, blob: source.slice(0, source.size, source.type) };
+    });
+    const index = window.compare.createVisualIndex();
+    const decode = window.createImageBitmap;
+    let decoded = 0;
+    window.createImageBitmap = (...args) => {
+      decoded++;
+      return decode(...args);
+    };
+    let repeated;
+    try {
+      const run = async (query) => {
+        decoded = 0;
+        const start = performance.now();
+        const results = await closestPage(query, chapter, signal, index);
+        return { results, decoded, ms: Math.round(performance.now() - start) };
+      };
+      const first = await run(originals[0].blob);
+      const second = await run(originals[0].blob);
+      chapter[0].blob = originals[1].blob;
+      const changed = await run(originals[0].blob);
+      repeated = {
+        count: chapter.length,
+        first: first.decoded,
+        second: second.decoded,
+        afterEdit: changed.decoded,
+        firstMs: first.ms,
+        secondMs: second.ms,
+        identical: JSON.stringify(first.results) === JSON.stringify(second.results),
+        refreshed: changed.results.every((hit) => hit.id !== 0 || hit.distance > 0),
+      };
+    } finally {
+      window.createImageBitmap = decode;
+    }
     return {
+      repeated,
       scores,
       sustained,
       ties: ties.map((x) => x.id),
@@ -198,6 +237,11 @@ try {
     };
   }, count);
   console.log(JSON.stringify(report));
+  const repeated = report.repeated;
+  assert.equal(repeated.first, repeated.count + 1);
+  assert.equal(repeated.second, Math.max(0, repeated.count - 512) + 1);
+  assert.equal(repeated.afterEdit, repeated.second + 1);
+  assert.ok(repeated.identical && repeated.refreshed);
   assert.equal(report.scores[0].first, 32);
   for (const score of report.scores) {
     assert.ok(score.first >= 30);

@@ -106,6 +106,10 @@
   grid-template-rows: minmax(0, 1fr);
   background: #131416;
 }
+.ve-images:focus {
+  outline: 2px solid var(--color-brass);
+  outline-offset: 2px;
+}
 .ve-images img {
   display: block;
   width: 100%;
