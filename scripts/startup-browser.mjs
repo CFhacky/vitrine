@@ -179,7 +179,7 @@ try {
     p = await freshCabinet(false);
     await p.addInitScript(() => {
       // Each read records store, row count, start time and elapsed milliseconds.
-      window.m = { reads: [], urls: 0, long: [] };
+      const m = (window.m = { reads: [], urls: 0, long: [] });
       const native = IDBObjectStore.prototype.getAll;
       IDBObjectStore.prototype.getAll = function (...args) {
         const start = performance.now(),
@@ -218,7 +218,7 @@ try {
     await p.waitForFunction(() => window.m?.frame);
     await p.waitForTimeout(300);
     const result = await p.evaluate(() => ({
-      ...m,
+      ...window.m,
       rendered: document.querySelectorAll(".vt-volume").length,
     }));
     const pages = result.reads.find((row) => row[0] === "pieces");
