@@ -196,6 +196,51 @@ try {
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
 
+  // Page width alone misses overlapping buttons and zero-width chapter labels.
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  await p.setViewportSize({ width: 800, height: 700 });
+  const filter = p.getByLabel("Filter chapters");
+  assert(
+    await filter.evaluate((el) =>
+      el.getBoundingClientRect().top >= document.querySelector(".vt-bar").getBoundingClientRect().bottom,
+    ),
+    "Search should leave room for the sort control at 200% text",
+  );
+  await button(p, "List view").press("Enter");
+  await button(p, "Select all").press("Space");
+  const selected = p.locator('.vt-chapter [aria-pressed="true"]');
+  assert.equal(await selected.count(), 6);
+  for (const width of [800, 568, 320]) {
+    await p.setViewportSize({ width, height: 700 });
+    const legible = await p.locator(".vt-chapter").evaluateAll((rows) =>
+      rows.every((row) => {
+        const [toggle, details, read] = row.querySelectorAll("button");
+        const caption = details.querySelector(".truncate");
+        const label = details.getBoundingClientRect();
+        const next = read.getBoundingClientRect();
+        return (
+          toggle.getBoundingClientRect().right <= label.left &&
+          (label.right <= next.left || label.bottom <= next.top) &&
+          caption.clientWidth > 0 &&
+          caption.scrollWidth <= caption.clientWidth
+        );
+      }),
+    );
+    assert(legible, "Clipped chapter controls at 200% text, width " + width);
+  }
+  await filter.focus();
+  await p.keyboard.type("orchard");
+  assert.equal(await selected.count(), 0);
+  await button(p, "Select all").press("Enter");
+  assert.equal(await selected.count(), 2);
+  await button(p, "Clear search").press("Enter");
+  assert(await filter.evaluate((el) => document.activeElement === el));
+  assert.equal(await selected.count(), 0);
+  await button(p, "Gallery view").press("Enter");
+  await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+  await p.setViewportSize({ width: 1280, height: 844 });
+  console.log("PASS keyboard bulk selection and search at 200% text.");
+
   // axe cannot determine whether Radix's aria-hidden background elements
   // are tabbable. Check every stop until focus cycles in each direction.
   async function checkFocusCycle(name) {
@@ -233,6 +278,19 @@ try {
     await dialog.waitFor();
     assert.equal(await p.getByRole("dialog").count(), 1, name + " exposes background dialogs");
     await audit(name);
+    if (name === "Search page text") {
+      const summary = dialog.locator(".vt-model summary");
+      await summary.press("Enter");
+      const model = dialog.getByLabel("Local language model");
+      await model.setInputFiles({
+        name: "missing-language.traineddata",
+        mimeType: "application/octet-stream",
+        buffer: Buffer.from("invalid"),
+      });
+      await dialog.getByText(/Unrecognized OCR model/).waitFor();
+      await audit("OCR language picker");
+      await model.focus();
+    }
     assert(
       await p.getByRole("dialog").evaluate((node) => {
         const rect = node.getBoundingClientRect();

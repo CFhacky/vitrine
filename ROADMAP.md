@@ -4,7 +4,7 @@ Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and
 
 ## Release readiness on 2026-12-30
 
-**Development preview. No 1.0 candidate yet.** Keep every test on disposable profiles. Keep WebKit experimental pending longer storage tests. Next recheck held-page collisions between tabs, worker restart, and the newest publishing changes before broader field trials. Recheck the GitHub branch head, any running job and local edits first.
+**Development preview. No 1.0 candidate yet.** Keep every test on disposable profiles. Keep WebKit experimental pending longer storage tests. Next check repeated split exports, storage recovery and worker lifetimes on larger synthetic sets before broader field trials. Recheck the GitHub branch head, any running job and local edits first.
 
 | Area | Demonstrated in isolation | Still required |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and
 | 0.5 | Reversible layouts, original-preserving publishing, ZIP64 and delta backups | Large illustrated workloads, removable media and independent reader compatibility |
 | 0.6 | Native catalog, watched-folder and browser transfer prototypes | Same-machine shell comparison, full native integration, drives, durable background work, notifications, installer, upgrades and rollback on Windows |
 | 0.7 | Local English OCR and optional French and Spanish files, PDF text, tag navigation, suggested visual matches | Licensed multilingual material, automatic region accuracy and sustained indexing |
-| 1.0 | Automated accessibility and privacy checks, synthetic restart and migration fixtures | WebKit failures, manual accessibility, real-device performance, clean installation and rollback, independent release review |
+| 1.0 | Automated accessibility and privacy checks, synthetic restart and migration fixtures | Long WebKit storage runs, manual accessibility, real-device performance, clean installation and rollback, independent release review |
 
 ## Working preview
 
@@ -268,3 +268,14 @@ Run 560eb813-790c-8330-bace-bdf8161371bf, group 39ba on [2ae43fb](https://github
 - **39ba/ux** 16:32:12–16:33:30. Chromium component tests at 200% text found clipped labels and lost keyboard focus. [PDF dialog](src/components/cabinet/pdf-dialog.tsx) now wraps actions and returns focus to Studio or Export PDF. Tab, Shift+Tab, Escape, Enter and Space passed at 320×480 and 568×240 using a simulated chooser.
 - **39ba/qa** 16:32:37–16:34:11. [Loopback](src/server/host-network.test.ts) sent four of eight bytes, then dropped the response. Two retries recovered or exhausted the budget. One abort made no further requests. An independent host progressed. Three repetitions measured 404–410 and 805–846 ms gaps. The test maps body failures into the scheduler and does not exercise real DNS or production destinations.
 - **39ba/root** through 16:37:25. npm run verify passed with 240 tests, production build and 14 Chromium scripts. Ran the additional server fixture separately, 22/22 passed. [PDF study](scripts/split-study.mjs) with --mupdf --pdf-batches and VITRINE_SPLIT_BENCH=12 passed 24 checks and all 120 image comparisons on each of three exports. Sampled peaks 253/339/356 MiB under concurrent load show no demonstrated process memory gain. Independent viewer checks still need larger collections. Next test late cancellation during local OCR persistence.
+
+### Recognition cancellation, recovery and queue durability, 2026-12-30
+
+Run 560eb813-790c-8330-bace-bdf8161371bf, group 39ba from [fe8e96d](https://github.com/CFhacky/vitrine/commit/fe8e96d7496725e98af4e45831b297e16e5ded24). Workers used isolated copies from 2ae43fb. Observed times in UTC.
+
+- **39ba/qa** 16:35:29–16:38:15. [Interrupted restore](scripts/restore-browser.mjs) exposed a handled lock conflict as an uncaught Firefox error. Rethrow after release. Byte readback, competing edits, localStorage quota and legacy PNG passed on Firefox and WebKit (9 each), Chromium (13 including crash and quota override). Six Chromium queue checks.
+- **39ba/storage** 16:35:23–16:36:34 and 16:36:49–16:38:09. [Native queue](src/desktop/copy-queue.test.ts) reproduced two missed directory flushes and five stale admission cases. Linux flushes both directories before publishing a batch. Recheck files, root, cancellation and revision under the write lock. 40 desktop tests passed. No physical power cut or Windows coverage.
+- **39ba/ux** 16:35:29–16:38:32. [Library](scripts/accessibility-browser.mjs) had overlapping buttons and zero-width labels at 200% text. Container queries passed keyboard selection, filtering, sort and focus at 320, 568 and 800 px in Chromium, Firefox and WebKit.
+- **39ba/root** 16:36:05–16:38:49. Adapted the parallel group's verified model picker and conflict handling. Reproduced late cancellation writing text after an IndexedDB put. [OCR save](scripts/ocr-browser.mjs) now aborts pending transactions and preserves earlier results. [Reader round trip](scripts/ocr-reader.mjs) with local fra.traineddata and spa.traineddata and [search](scripts/text-search-browser.mjs) passed in all three engines, including simulated media removal, accented highlights, original bytes and clean-profile backup restore. No models committed.
+- **39ba/root** 16:39:20–16:40:03. VITRINE_BROWSER=chromium VITRINE_OCR_PAGES=32 node scripts/ocr-browser.mjs exercised [sequential saves](scripts/ocr-series.mjs). All 32 phrases and hashes survived reload. Worker starts 32, peak 1, outstanding 0 after success. Median 880 ms, p95 1,318 ms and maximum 1,602 ms per page under concurrent load. Generated pages only. No background indexing or real scan accuracy claim.
+- **39ba/root** through 16:43:09. TypeScript, 248 tests and build passed. The Chromium suite timed out waiting for the language file chooser. Armed the chooser earlier. Two consecutive focused repeats passed. A third passed the chooser but timed out after the final reload during a concurrent publishing timeout. Restored Playwright's 30-second interaction budget. Full rerun pending with the archive and contrast changes.

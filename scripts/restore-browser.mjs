@@ -1,12 +1,13 @@
 // Stop a restore at IndexedDB event boundaries, then recover in a fresh tab
-// or a new Chromium process with the same disposable profile.
+// or a new process with the same disposable profile.
+// Set VITRINE_BROWSER=webkit or firefox for the non-CDP cases.
 // Pass --crash to additionally terminate disposable Chromium processes via CDP.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { build } from "vite";
 import { restoreLegacy } from "./legacy-backup.mjs";
 import { restoreQuota } from "./restore-quota.mjs";
@@ -27,6 +28,11 @@ const [{ output }] = await build({
     rollupOptions: { output: { exports: "named" } },
   },
 });
+const channel = process.env.VITRINE_BROWSER || "chrome";
+const engine =
+  channel === "firefox" ? firefox : channel === "webkit" ? webkit : chromium;
+if (process.argv.includes("--crash") && engine !== chromium)
+  throw Error("--crash requires Chromium");
 const origin = "https://vitrine.test/";
 const root = await mkdtemp(join(tmpdir(), "vitrine-restore-"));
 const originalCovers = JSON.stringify({ unsorted: "x".repeat(128 * 1024) });
@@ -39,15 +45,15 @@ try {
     boundaries.map((boundary) => ({ mode, boundary })),
   );
 
-  cases.unshift({ mode: "quota", boundary: "cabinet" });
+  if (engine === chromium) cases.unshift({ mode: "quota", boundary: "cabinet" });
   cases.push({ mode: "legacy", boundary: "archive" });
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
-      context = await chromium.launchPersistentContext(
+      context = await engine.launchPersistentContext(
         join(root, mode + "-" + boundary),
         {
-          channel: process.env.VITRINE_BROWSER || "chrome",
+          channel: engine === chromium ? channel : undefined,
           args:
             mode === "crash"
               ? [
@@ -283,7 +289,9 @@ try {
             await row.input.blob.text(),
           ]),
         ),
-        pages: raw.pages.map((p) => p.id),
+        pages: await Promise.all(
+          raw.pages.map(async (p) => [p.id, await p.blob.text()]),
+        ),
         shelves: raw.shelves.map((s) => s.name).sort(),
         leaked: JSON.stringify([raw, journal]).includes("_restoreId"),
       };
@@ -295,7 +303,7 @@ try {
         covers: committed ? '{"unsorted":"test"}' : "original",
         jobs,
         held: jobs.map((job) => [job.url, null, "held"]),
-        pages: committed ? ["test"] : [],
+        pages: committed ? [["test", "held"]] : [],
         shelves: ["Unsorted"],
         leaked: false,
       });
@@ -312,7 +320,7 @@ try {
           ["a", "edited", "held"],
           ...(committed ? [["b", null, "held"]] : []),
         ],
-        pages: committed ? ["test"] : [],
+        pages: committed ? [["test", "held"]] : [],
         shelves: ["Concurrent", "Unsorted"],
         leaked: false,
       });

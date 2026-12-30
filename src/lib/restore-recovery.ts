@@ -10,6 +10,21 @@ type Plan = { id: string; changes: Change[] };
 const LOCK = "vitrine-restore";
 const KEY = "pending";
 
+// Firefox can report a rejected Web Locks callback as an uncaught page
+// error even if the caller handles it. Preserve the failure for that caller
+// and only throw it once the browser has released the lock.
+async function withRestoreLock<T>(options: LockOptions, run: (lock: Lock | null) => Promise<T>) {
+  const result = await navigator.locks.request(LOCK, options, async (lock) => {
+    try {
+      return { ok: true as const, value: await run(lock) };
+    } catch (error) {
+      return { ok: false as const, error };
+    }
+  });
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
 async function planStore<T>(run: (db: IDBDatabase) => Promise<T>) {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const open = indexedDB.open(LOCK, 1);
@@ -105,13 +120,13 @@ export async function recoverInterruptedRestore() {
   // Opening another window may share the importer's lock. Only a pending
   // rollback needs exclusivity. Recheck after reacquiring it.
   if (!navigator.locks) return planStore(recover);
-  const pending = await navigator.locks.request(LOCK, { mode: "shared" }, () => planStore(loadPlan));
-  return pending ? navigator.locks.request(LOCK, () => planStore(recover)) : "none" as const;
+  const pending = await withRestoreLock({ mode: "shared" }, () => planStore(loadPlan));
+  return pending ? withRestoreLock({}, () => planStore(recover)) : "none" as const;
 }
 
 export async function withImportAccess<T>(task: () => Promise<T>, exclusive = false) {
   if (!navigator.locks) throw Error("Imports need a secure browser context with Web Locks.");
-  return navigator.locks.request(LOCK, { mode: exclusive ? "exclusive" : "shared", ifAvailable: true }, async lock => {
+  return withRestoreLock({ mode: exclusive ? "exclusive" : "shared", ifAvailable: true }, async lock => {
     if (!lock) throw Error("Another tab is importing, restoring or clearing the cabinet. Try again shortly.");
     if (await planStore(loadPlan)) throw Error("Reload to finish an interrupted restore before importing.");
     return task();
@@ -120,7 +135,7 @@ export async function withImportAccess<T>(task: () => Promise<T>, exclusive = fa
 
 export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) {
   if (!navigator.locks) throw Error("Restore needs a secure browser context with Web Locks.");
-  await navigator.locks.request(LOCK, { ifAvailable: true }, async (lock) => {
+  await withRestoreLock({ ifAvailable: true }, async (lock) => {
     if (!lock) throw Error("Another tab is importing, restoring or checking the cabinet. Try again shortly.");
     await planStore(async (db) => {
       if (await loadPlan(db)) throw Error("Reload the cabinet to finish an interrupted restore.");

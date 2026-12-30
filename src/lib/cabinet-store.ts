@@ -683,8 +683,9 @@ function sameImage(row: StoredPiece | undefined, guard: ImageGuard) {
 // Read the newest row inside the write transaction. Keep its labels, position,
 // original source references and any intervening note changes. The blob cache
 // and UI are updated only once the browser confirms a successful commit.
-async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => StoredPiece) {
+async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => StoredPiece, signal?: AbortSignal) {
   const db = await openDb();
+  signal?.throwIfAborted();
   const tx = db.transaction("pieces","readwrite");
   const done = transactionDone(tx);
   const store = tx.objectStore("pieces");
@@ -701,7 +702,19 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
       tx.abort();
     }
   };
+  const cancel = () => {
+    // Once the transaction has committed, report success even if its
+    // completion event is still waiting for the main thread.
+    try {
+      tx.abort();
+      failure = signal?.reason;
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "InvalidStateError")) throw error;
+    }
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
   try { await done; } catch (error) { throw explain(failure ?? error); }
+  finally { signal?.removeEventListener("abort", cancel); }
   if (!updated) throw Error("Image update did not finish.");
   const {blob,...piece} = updated;
   releaseBlob(piece.id);
@@ -711,7 +724,8 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
   )});
 }
 
-export async function savePageText(guard: Piece, pageText: PageText) {
+export async function savePageText(guard: Piece, pageText: PageText, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (!validPageText(pageText) || pageText.digest !== guard.sourceDigest)
     throw Error("Text does not match the page.");
   const source = pieceBlob(guard.id);
@@ -720,10 +734,12 @@ export async function savePageText(guard: Piece, pageText: PageText) {
   await changeImage(guard, row => {
     if (row.pageText?.digest === pageText.digest && row.pageText.source === "pdf")
       throw Error("This page already has PDF text.");
+    if (JSON.stringify(row.pageText) !== JSON.stringify(guard.pageText))
+      throw Error("Text changed during recognition. Reload to review the saved result.");
     if (row.blob.size !== blob.size || row.blob.type !== blob.type)
       throw Error("Page changed. Verify again before editing.");
     return {...row, blob, pageText};
-  });
+  }, signal);
 }
 
 export async function replaceDamagedImage(guard: ImageGuard, originalHash:string, file:File) {

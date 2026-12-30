@@ -1,9 +1,9 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ScanText, X } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
-import { recognizePage } from "@/lib/local-ocr";
+import { identifyModel, recognizePage } from "@/lib/local-ocr";
 import { indexPageText, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
 import { readProgress } from "@/lib/progress";
@@ -28,7 +28,23 @@ function SearchPanel({ current, onJump }: Props) {
   const [throughOnly, setThroughOnly] = useState(false);
   const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
-  const [model, setModel] = useState<File>();
+  const modelInput = useRef<HTMLInputElement>(null);
+  const modelHint = useId();
+  const modelStatus = useId();
+  const [model, setModel] = useState<{ file: File; label?: string; invalid?: boolean }>();
+  async function selectModel(file?: File) {
+    setStatus("");
+    setModel(file ? { file } : undefined);
+    if (!file) return;
+    // Match by content, even when a file is renamed. A slower earlier
+    // selection must not overwrite a replacement or a reset to English.
+    try {
+      const { label } = await identifyModel(file);
+      setModel((current) => current?.file === file ? { file, label } : current);
+    } catch {
+      setModel((current) => current?.file === file ? { file, invalid: true } : current);
+    }
+  }
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
@@ -76,7 +92,7 @@ function SearchPanel({ current, onJump }: Props) {
   }, [query, pages]);
 
   async function recognize() {
-    if (active.current) return;
+    if (active.current || (model && !model.label)) return;
     const task = new AbortController();
     active.current = task;
     setBusy(true);
@@ -84,13 +100,10 @@ function SearchPanel({ current, onJump }: Props) {
     try {
       await recognizePage(current, task.signal, (message) => {
         if (!task.signal.aborted) setStatus(message);
-      }, model);
-      if (!task.signal.aborted) {
-        // The recognition button disappears on success. Leave readers who
-        // have already moved on to another control where they are.
-        if (document.activeElement === cancelButton.current) field.current?.focus();
-        setStatus("Recognition finished.");
-      }
+      }, model?.file);
+      // An abort that arrives after commit cannot undo saved text.
+      if (document.activeElement === cancelButton.current) field.current?.focus();
+      setStatus("Recognition finished.");
     } catch (error) {
       if (!task.signal.aborted)
         setStatus(error instanceof Error ? error.message : "Recognition failed. Try again.");
@@ -138,21 +151,46 @@ function SearchPanel({ current, onJump }: Props) {
       </label>
       {!source && (
         <details className="vt-model">
-          <summary>OCR language · {model ? "Local file" : "English"}</summary>
-          <p>English is included. For French or Spanish, use fra.traineddata or spa.traineddata from tessdata_fast 4.1.0. Close search to clear your selection.</p>
-          <label>Local language model
-            <input type="file" accept=".traineddata" disabled={busy}
-              onChange={(event) => {
-                setModel(event.currentTarget.files?.[0]);
-                setStatus("");
-              }} />
+          <summary>
+            OCR language · {model ? model.label ?? (model.invalid ? "Check file" : "Checking…") : "English"}
+          </summary>
+          <p id={modelHint}>
+            English is included. For French or Spanish, choose the uncompressed
+            fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0.
+            The file stays on this device. Closing search resets the choice to English.
+          </p>
+          <label>
+            Local language model
+            <input
+              ref={modelInput}
+              type="file"
+              accept=".traineddata"
+              disabled={busy}
+              aria-describedby={modelHint + " " + modelStatus}
+              aria-invalid={model?.invalid}
+              onChange={(event) => void selectModel(event.currentTarget.files?.[0])}
+            />
           </label>
-          {model && <button type="button" disabled={busy} onClick={(event) => {
-            const input = event.currentTarget.closest("details")?.querySelector("input");
-            if (input) { input.value = ""; input.focus(); }
-            setModel(undefined);
-            setStatus("");
-          }}>Use English</button>}
+          <p id={modelStatus} role="status">
+            {model && (model.invalid
+              ? "Unrecognized OCR model. Choose another file or use English."
+              : model.label ? model.label + " model verified." : "Checking language file…")}
+          </p>
+          {model && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (modelInput.current) {
+                  modelInput.current.value = "";
+                  modelInput.current.focus();
+                }
+                void selectModel();
+              }}
+            >
+              Use English
+            </button>
+          )}
         </details>
       )}
       <div className="vn-row">
@@ -170,7 +208,7 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         ) : (
           !source && (
-            <button type="button" className="vn-primary" onClick={recognize}>
+            <button type="button" className="vn-primary" disabled={!!model && !model.label} onClick={recognize}>
               Recognize this page
             </button>
           )

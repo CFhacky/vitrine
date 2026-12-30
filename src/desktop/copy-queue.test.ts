@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  writeFile,
+  open as openFile,
+  stat,
+  type FileHandle,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -289,4 +300,137 @@ test("a worker with no requests does not recreate missing object storage", async
   await rename(objects, objects + "-away");
   await assert.rejects(runQueuedCopies({ directory: output, source }), /ENOENT/);
   assert.ok(!(await readdir(output)).includes("objects"));
+});
+
+for (const failAt of ["objects", "catalog"]) {
+  test(
+    "Linux directory sync failure at " + failAt + " retains the queue and permits retry",
+    { skip: process.platform !== "linux" },
+    async (t) => {
+      const { db, output, open } = await fixture(t);
+      const id = await db.queueCopy(names);
+      const objects = join(output, "objects");
+      const objectInfo = await stat(objects);
+      const rootInfo = await stat(output);
+      const probe = await openFile(objects, "r");
+      const prototype = Object.getPrototypeOf(probe) as FileHandle;
+      await probe.close();
+      const sync = prototype.sync;
+      const events: string[] = [];
+      let failing = true;
+      t.mock.method(prototype, "sync", async function (this: FileHandle) {
+        const info = await this.stat();
+        if (info.isDirectory()) {
+          const dir = info.ino === objectInfo.ino ? "objects" : "catalog";
+          if (dir === "catalog") assert.equal(info.ino, rootInfo.ino);
+          events.push(dir);
+          if (failing && dir === failAt) throw Error("Injected directory flush failure");
+        } else {
+          events.push("file");
+        }
+        await sync.call(this);
+      });
+      try {
+        await assert.rejects(db.resumeCopy(id), /directory flush failure/);
+        assert.deepEqual(db.list(), []);
+        assert.ok(db.hasPendingCopy(id));
+        assert.deepEqual(
+          events,
+          failAt === "objects"
+            ? ["file", "file", "objects"]
+            : ["file", "file", "objects", "catalog"],
+        );
+      } finally {
+        db.close();
+      }
+      // A retry reuses the complete but previously unconfirmed objects.
+      // It must flush both directories before consuming the durable job.
+      failing = false;
+      events.length = 0;
+      const retry = await open();
+      try {
+        assert.equal(await retry.resumeCopy(id), 2);
+        assert.deepEqual(events, ["objects", "catalog"]);
+        assert.deepEqual(retry.pendingCopies(), []);
+        assert.deepEqual(await retry.read(1), a);
+        assert.deepEqual(await retry.read(2), b);
+      } finally {
+        retry.close();
+      }
+    },
+  );
+}
+
+for (const change of ["file", "directory", "revision", "abort"]) {
+  test(
+    "queue admission rechecks " + change + " at lock acquisition and allows retry",
+    async (t) => {
+      const { db, source, output } = await fixture(t);
+      const execute = DatabaseSync.prototype.exec;
+      const moved = source + "-away";
+      const controller = new AbortController();
+      let injected = false;
+      try {
+        await db.ingest(["a.png"], "reference");
+        const earlier = await db.queueCopy(["b.png"]);
+        DatabaseSync.prototype.exec = function (sql) {
+          if (sql === "BEGIN IMMEDIATE" && !injected) {
+            injected = true;
+            if (change === "revision") {
+              const writer = new DatabaseSync(join(output, "catalog.sqlite"));
+              try {
+                writer.exec(`INSERT INTO history(name,digest,mode,bytes,width,height)
+                SELECT name,digest,mode,bytes,width,height FROM history LIMIT 1`);
+              } finally {
+                writer.close();
+              }
+            } else if (change === "file") {
+              renameSync(join(source, "a.png"), join(source, "old.png"));
+              writeFileSync(join(source, "a.png"), b);
+            } else if (change === "directory") {
+              renameSync(source, moved);
+              symlinkSync(moved, source, "junction");
+            } else {
+              controller.abort();
+            }
+          }
+          return execute.call(this, sql);
+        };
+        await assert.rejects(db.queueCopy(names, controller.signal), /changed|aborted/i);
+        assert.equal(injected, true);
+        assert.deepEqual(
+          db.pendingCopies().map((row) => row.id),
+          [earlier],
+        );
+        assert.equal(db.list()[0].revision, change === "revision" ? 2 : 1);
+        if (change === "directory") {
+          unlinkSync(source);
+          renameSync(moved, source);
+        }
+        assert.equal(await db.resumeCopy(await db.queueCopy(names)), 2);
+        assert.deepEqual(await db.read(Number(db.list()[0].revision)), change === "file" ? b : a);
+        assert.deepEqual(
+          db.pendingCopies().map((row) => row.id),
+          [earlier],
+        );
+      } finally {
+        DatabaseSync.prototype.exec = execute;
+        db.close();
+      }
+    },
+  );
+}
+
+test("queue admission uses the filenames selected at invocation", async (t) => {
+  const { db } = await fixture(t);
+  try {
+    const selection = ["a.png"];
+    const request = db.queueCopy(selection);
+    selection[0] = "b.png";
+    assert.equal(await db.resumeCopy(await request), 1);
+    assert.equal(db.list()[0].name, "a.png");
+    assert.deepEqual(await db.read(1), a);
+  } finally {
+    db.close();
+  }
 });

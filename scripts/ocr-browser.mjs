@@ -182,6 +182,31 @@ try {
   assert.match(cancelled.events.at(-1), /^Recognizing text/);
   assert.equal(cancelled.error, "AbortError", JSON.stringify(cancelled));
   assert.deepEqual(await load(true), [piece]);
+  // Cancel after the real write request is queued but before IndexedDB
+  // commits it. A cancelled layer must never reappear on the next boot.
+  const late = await page.evaluate(async (piece) => {
+    const controller = new AbortController();
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const result = put.apply(this, args);
+      if (this.name === "pieces") controller.abort();
+      return result;
+    };
+    try {
+      await window.test.savePageText(piece, {
+        digest: piece.sourceDigest, source: "ocr",
+        boxes: [{ text: "CANCELLED", x: 0, y: 0, w: 0.1, h: 0.1 }],
+      }, controller.signal);
+      return "committed";
+    } catch (error) {
+      return error.name;
+    } finally {
+      IDBObjectStore.prototype.put = put;
+    }
+  }, piece);
+  assert.equal(late, "AbortError");
+  assert.deepEqual(await load(true), [piece]);
+  console.log("PASS cancellation after the OCR write was queued preserved the original after reload.");
   const run = await recognize(false);
   assert.equal(run.error, undefined, JSON.stringify(run));
   assert.ok(run.events.length);
@@ -209,6 +234,15 @@ try {
     await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
     piece.sourceDigest,
   );
+  // Two readers can start OCR against the same image in different languages.
+  // The later writer must notice the first result even with an unchanged image.
+  await assert.rejects(
+    page.evaluate(({ before, layer }) => window.test.savePageText(before, {
+      ...layer, boxes: [{ ...layer.boxes[0], text: "SECOND JOB" }],
+    }), { before: piece, layer: pageText }),
+    /Text changed/,
+  );
+  assert.deepEqual(await load(true), [recognized]);
   // A completed OCR job must not rewrite a page that changed during recognition.
   await assert.rejects(
     page.evaluate(
@@ -227,6 +261,10 @@ try {
     await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
     piece.sourceDigest,
   );
+  if (process.env.VITRINE_OCR_PAGES) {
+    const { exerciseSeries } = await import("./ocr-series.mjs");
+    await exerciseSeries(page, load, Number(process.env.VITRINE_OCR_PAGES));
+  }
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify({

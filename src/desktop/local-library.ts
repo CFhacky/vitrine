@@ -1,7 +1,7 @@
 // Desktop evaluation only. The web app must never expose this through a route.
 // The host supplies the storage directory and the approved source root.
 import { DatabaseSync } from "node:sqlite";
-import { lstatSync, type Stats, type BigIntStats } from "node:fs";
+import { constants, lstatSync, type Stats, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { open, link, unlink, mkdir, lstat, realpath } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
@@ -114,6 +114,19 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
   }
   // Removing the staging link can change ctime. Capture metadata afterwards.
   return verifyObject();
+}
+
+// A synced staging file does not make its later link durable. Flush the
+// object names, then the parent entry for the object directory, before
+// SQLite can commit their revisions. Linux only; the Windows host still
+// needs a platform-specific durability check.
+async function syncDirectory(path: string) {
+  const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    await dir.sync();
+  } finally {
+    await dir.close();
+  }
 }
 
 const latestRows =
@@ -304,33 +317,54 @@ export async function openLocalLibrary(
         .prepare("SELECT id, count(*) AS pages FROM copy_queue GROUP BY id ORDER BY min(rowid)")
         .all();
     }
+    // The scan happens outside SQLite's write lock. Check file identities
+    // and the source root just before committing either a job or a batch.
+    function checkSourceSnapshot(source: string, scanned: Map<string, Stats>) {
+      for (const [name, info] of scanned) {
+        const current = lstatSync(join(source, name), { throwIfNoEntry: false });
+        if (!current || !sameFile(info, current))
+          throw Error("Source changed during import. Retry the batch.");
+      }
+      if (!sourceRoot || !sameIdentity(sourceRoot, lstatSync(source, { bigint: true })))
+        throw Error("Source volume changed. Reopen the catalog.");
+    }
     async function queueCopy(names: string[], signal?: AbortSignal) {
       if (!names.length || names.length > 4096 || new Set(names).size !== names.length)
         throw Error("Invalid copy request.");
+      signal?.throwIfAborted();
+      const selected = names.slice();
       const source = await connectedSource();
       const id = randomUUID();
+      const scanned = new Map<string, Stats>();
       // Pin paths, bytes and revisions before accepting deferred work.
-      const entries = names.map((name) => ({
+      const entries = selected.map((name) => ({
         name,
         prior: latest.get(name)?.revision ?? null,
         digest: "",
       }));
       for (const entry of entries) {
         signal?.throwIfAborted();
-        const { bytes } = await readRegular(source, entry.name, signal);
+        const { bytes, info } = await readRegular(source, entry.name, signal);
         requireImage(bytes);
+        scanned.set(entry.name, info);
         entry.digest = sha(bytes);
       }
       signal?.throwIfAborted();
       db.exec("BEGIN IMMEDIATE");
       try {
+        signal?.throwIfAborted();
         checkBinding(db, key);
-        if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
         db.exec(
           "CREATE TABLE IF NOT EXISTS copy_queue (id TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, prior INTEGER, PRIMARY KEY(id,name)) STRICT",
         );
         const addPage = db.prepare("INSERT INTO copy_queue(id,name,digest,prior) VALUES (?,?,?,?)");
-        for (const { name, digest, prior } of entries) addPage.run(id, name, digest, prior);
+        for (const { name, digest, prior } of entries) {
+          if ((latest.get(name)?.revision ?? null) !== prior)
+            throw Error("Catalog changed while queueing. Retry the copy.");
+          addPage.run(id, name, digest, prior);
+        }
+        checkSourceSnapshot(source, scanned);
+        if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
         db.exec("COMMIT");
         return id;
       } catch (error) {
@@ -402,6 +436,13 @@ export async function openLocalLibrary(
         progress?.(pending.length);
       }
       signal?.throwIfAborted();
+      // Retry can find complete objects from an interrupted or failed
+      // publication. Sync once per batch, including when every file exists.
+      if (managed.size && process.platform === "linux") {
+        await syncDirectory(objects);
+        await syncDirectory(root);
+        signal?.throwIfAborted();
+      }
       db.exec("BEGIN IMMEDIATE");
       try {
         checkBinding(db, key);
@@ -427,14 +468,8 @@ export async function openLocalLibrary(
           if (!current || !sameFile(info, current))
             throw Error("Stored object changed during import. Retry the batch.");
         }
-        for (const [name, info] of scanned) {
-          const current = lstatSync(join(source, name), { throwIfNoEntry: false });
-          if (!current || !sameFile(info, current))
-            throw Error("Source changed during import. Retry the batch.");
-        }
+        checkSourceSnapshot(source, scanned);
         if (mode === "copy") checkObjectRoot();
-        if (!sourceRoot || !sameIdentity(sourceRoot, lstatSync(source, { bigint: true })))
-          throw Error("Source volume changed. Reopen the catalog.");
         if (!sameIdentity(catalogFile, lstatSync(catalog)))
           throw Error("Catalog file changed. Reopen the catalog.");
         db.exec("COMMIT");

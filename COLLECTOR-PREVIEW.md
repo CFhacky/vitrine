@@ -52,7 +52,7 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and ten Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop and OCR tests, the production build and fourteen Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
@@ -72,7 +72,7 @@ In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a pos
 
 Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.
 
-This preview has no automatic migration, native installer, background daemon, ZIP64 import, full print layout, OCR or visual indexing. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
+The preview has no automatic migration, native installer or background daemon. Print presets and layout controls are experimental. Large ZIP supports selected ZIP64 imports. OCR runs one page at a time. Visual comparison searches a chapter on demand. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
 
 ## Incremental backup and recovery
 
@@ -86,7 +86,7 @@ Use **Smart collection** in the gallery to narrow the shelves. **Reading history
 
 Studio crops the original pixel margins before applying quarter turns. Cropped or rotated exports are still images, even for animated originals. Run **Check pages** to review problems before export. Archive metadata omits source addresses by default. Opting in includes web paths for that export. Check names, paths and embedded image metadata before sharing.
 
-**Stream ZIP64** writes directly to a file in browsers with a save picker. Use it for large sets after checking the destination reader. Smaller sets can use the classic ZIP or CBZ download. Vitrine's local book importer still expects a classic archive.
+**Stream ZIP64** writes directly to a file in browsers with a save picker. Use it for large sets after checking the destination reader. Smaller sets can use the classic ZIP or CBZ download. Use **Large ZIP** for ZIP64 input. The regular Files importer expects a classic archive.
 
 ## Editions, PDF books and publishing
 
@@ -144,7 +144,7 @@ Choose **Stop backup** while preparing or verifying a backup to cancel before do
 
 ## Optional OCR languages
 
-In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. The preview recognizes those two files by their contents. A renamed file from another version may be refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image.
+In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. Wait for the verified language name before starting. The preview checks the file contents and retains a temporary copy so recognition can finish if the drive disconnects. Other model versions are refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image. If another tab saves text for the same page first, reload to see that result. Cancellation stops an unfinished save. A completed save remains searchable.
 
 If a held page and a visible page share a source address, move the visible page to another shelf before retrying Restore. The review queue keeps the held copy until the restore adds its own page.
 
