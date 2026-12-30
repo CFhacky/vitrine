@@ -141,6 +141,10 @@ try {
       }
     });
   }
+  if (process.env.VITRINE_SPLIT_BENCH) {
+    const { splitStudy } = await import("./split-study.mjs");
+    await splitStudy(await freshCabinet(), Number(process.env.VITRINE_SPLIT_BENCH));
+  }
   if (process.env.VITRINE_STUDIO_BENCH) {
     const {studioZip64} = await import("./studio-zip64.mjs");
     await studioZip64(await freshCabinet(),Number(process.env.VITRINE_STUDIO_BENCH));
@@ -895,6 +899,8 @@ try {
   const { checkPdfDestination } = await import("./pdf-destination.mjs");
   await checkPdfDestination(restored, snapshot);
   if (process.argv.includes("--pdf-batches")) {
+    const { checkPdfActivation } = await import("./pdf-activation.mjs");
+    await checkPdfActivation(restored, snapshot);
     const { checkPdfBatches } = await import("./pdf-batches.mjs");
     await checkPdfBatches(p);
   }

@@ -209,6 +209,15 @@ try {
     await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
     piece.sourceDigest,
   );
+  // Two readers can start OCR against the same image in different languages.
+  // The later writer must notice the first result even with an unchanged image.
+  await assert.rejects(
+    page.evaluate(({ before, layer }) => window.test.savePageText(before, {
+      ...layer, boxes: [{ ...layer.boxes[0], text: "SECOND JOB" }],
+    }), { before: piece, layer: pageText }),
+    /Text changed/,
+  );
+  assert.deepEqual(await load(true), [recognized]);
   // A completed OCR job must not rewrite a page that changed during recognition.
   await assert.rejects(
     page.evaluate(

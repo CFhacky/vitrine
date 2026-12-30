@@ -57,3 +57,24 @@
   white-space: pre-wrap;
   margin-bottom: 0.5rem;
 }
+.vt-model summary {
+  cursor: pointer;
+  padding-block: 0.75rem;
+  color: var(--color-brass);
+}
+.vt-model input {
+  max-width: 100%;
+  min-width: 0;
+}
+.vt-model label {
+  display: block;
+  margin-top: 0.75rem;
+}
+.vt-model input::file-selector-button {
+  margin-inline-end: 0.5rem;
+  color: var(--color-brass);
+  cursor: pointer;
+}
+.vt-model [role="status"]:not(:empty) {
+  margin-top: 0.5rem;
+}

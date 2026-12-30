@@ -1,7 +1,7 @@
 // Run from the repository root after npm ci: node scripts/text-search-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
@@ -196,6 +196,37 @@ try {
     await button(panel, "Recognize this page").click();
     await model;
   }
+  const summary = panel.locator(".vt-model summary");
+  const picker = panel.getByLabel("Local language model");
+  const recognize = button(panel, "Recognize this page");
+  await summary.press("Enter");
+  await p.keyboard.press("Tab");
+  assert.ok(await picker.evaluate(el=>el===document.activeElement));
+  assert.ok(await picker.evaluate(el=>el.getAttribute("aria-describedby").split(" ")
+    .some(id=>document.getElementById(id)?.textContent.includes("tessdata_fast 4.1.0"))));
+  await picker.setInputFiles({
+    name: "not-a-model-".repeat(12)+"fra.traineddata", mimeType: "application/octet-stream", buffer: Buffer.from("invalid")
+  });
+  await panel.getByText(/Unrecognized OCR model/).waitFor();
+  assert.equal(await picker.getAttribute("aria-invalid"),"true");
+  assert.ok(await recognize.isDisabled());
+  assert.equal(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+  assert.equal(modelRequests,0);
+  // Optionally pass the same two model paths as scripts/ocr-languages.mjs.
+  if (process.argv[2] && process.argv[3]) {
+    for (const [path, label, name] of [[process.argv[2],"French","spa.traineddata"],[process.argv[3],"Spanish","fra.traineddata"]]) {
+      await picker.setInputFiles({name,mimeType:"application/octet-stream",buffer:await readFile(path)});
+      await panel.getByText(label+" model verified.").waitFor();
+      assert.match(await summary.textContent(),new RegExp(label));
+      assert.ok(await recognize.isEnabled());
+    }
+    console.log("PASS French and Spanish model labels verified from content despite swapped filenames.");
+  }
+  await button(panel,"Use English").press("Enter");
+  assert.ok(await picker.evaluate(el=>el===document.activeElement && !el.value));
+  assert.ok(await recognize.isEnabled());
+  await summary.press("Space");
+  console.log("PASS 320 px keyboard language picker, file guidance, invalid file rejection and English reset.");
   await startRecognition();
   await button(panel, "Cancel recognition").click();
   await panel.getByText("Recognition cancelled.").waitFor();

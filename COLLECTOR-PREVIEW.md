@@ -72,7 +72,7 @@ In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a pos
 
 Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.
 
-This preview has no automatic migration, native installer, background daemon, ZIP64 import, full print layout, OCR or visual indexing. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
+The browser preview has no automatic migration, native installer or background service. Large ZIP selection, print controls and local OCR have the limits below. Visual matches are calculated on request. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
 
 ## Incremental backup and recovery
 
@@ -100,6 +100,8 @@ Studio can add a front and back page of text rendered as images using local font
 
 In the reader choose **Search page text**. New PDF imports can supply searchable text automatically. For a verified image without text, choose **Recognize this page** to run the bundled English model locally. Recognition can be cancelled. Search across saved pages and preview highlighted lines or words before jumping. A new image checksum hides old results.
 
+For French or Spanish, download the uncompressed [French model](https://github.com/tesseract-ocr/tessdata_fast/blob/4.1.0/fra.traineddata) or [Spanish model](https://github.com/tesseract-ocr/tessdata_fast/blob/4.1.0/spa.traineddata) from tessdata_fast 4.1.0. Choose the raw file. On a verified image without saved text, expand **OCR language**, choose the file, then choose **Recognize this page**. Vitrine checks the file contents before loading. Other model versions are refused. Close search to forget the model selection. Your saved text remains searchable. Vitrine does not download models or put the selected file in your backup.
+
 Recognition is approximate. Check quotations against the page. Text, including potentially hidden PDF content, stays with the private cabinet and travels in backups. OCR accepts images up to 48 megapixels, reducing them to at most 8 megapixels and 3,000 pixels per side. Search retains up to 5,000 regions per page and 512 characters per region.
 
 In Studio's contact sheet, join adjacent pages horizontally and choose reading direction. The output uses one page for the pair. Split the pair to return to separate pages. The original images stay unchanged.
@@ -121,6 +123,8 @@ Choose **Large ZIP** for a single-volume unencrypted ZIP or CBZ up to 8 GiB incl
 In Studio choose **Check pages** to review colour, transparency, low contrast and possible blank sheets. Inspect the original before changing the assembly. For duplex printing, choose the binding side and extra inner margin. Check the first two sheets in the exported PDF to confirm the alternating gutter. The browser preview has no desktop installer or automatic folder monitoring.
 
 In a linked edition comparison, choose **Find similar pages** to search the second chapter for layouts resembling the first image. Review up to five suggestions. A smaller distance indicates a closer layout. Similar borders and panels can produce incorrect matches. Choose a suggestion to move the comparison without changing reading history. No match index is retained.
+
+Mixed-series PDF exports identify each series in chapter bookmarks. If you see **PDF ready** after a long render, select **Choose where to save** or cancel. If a destination fails, check space and permissions before retrying. A failed picker does not send another copy to Downloads. Browsers without a picker request a normal download.
 
 PDF progress can be cancelled during page preparation. Wait for the current operation to finish. Once the file is handed off to the browser, use the browser download controls.
 

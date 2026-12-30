@@ -22,7 +22,7 @@ import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
 import { holdPage, readImportArchive, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
-import { fileSave } from "browser-fs-access";
+import { fileSave, supported as supportsFilePicker } from "browser-fs-access";
 import {
   Ban,
   ArrowLeft, Keyboard, LibraryBig, List, Plus,
@@ -1648,6 +1648,18 @@ function ReadyCabinet() {
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
         signal.throwIfAborted();
+        // Large renders can outlast the transient activation required by
+        // the picker. Keep this exact PDF in memory until a fresh gesture.
+        if (supportsFilePicker && navigator.userActivation?.isActive === false) {
+          await new Promise<void>((resolve, reject) => {
+            setPdfProgress({
+              done: total,
+              total,
+              ready: { fileName, choose: resolve },
+              cancel: () => reject(new DOMException("Save cancelled", "AbortError")),
+            });
+          });
+        }
         setPdfProgress({done:total,total});
         const outcome = await savePdfBlob(pdf, fileName);
         recordExport({title:volume?.title ?? fileName, format:"PDF", count:total, outcome});

@@ -12,6 +12,7 @@ export type PdfProgress = {
   total: number;
   cancel?: () => void;
   stopping?: boolean;
+  ready?: { fileName: string; choose: () => void };
 };
 
 export function PdfExportDialog({
@@ -40,14 +41,18 @@ export function PdfExportDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
         <Dialog.Content className="vs-window" style={{width:"min(94vw,26rem)",height:"fit-content"}}>
-          <Dialog.Title className="vt-heading">Preparing PDF</Dialog.Title>
+          <Dialog.Title className="vt-heading">{progress.ready ? "PDF ready" : "Preparing PDF"}</Dialog.Title>
           <Dialog.Description role="status">
-            {progress.stopping ? "Cancelling after this operation…" :
+            {progress.ready ? <span className="break-all">{progress.ready.fileName} · {progress.total} pages</span> :
+              progress.stopping ? "Cancelling after this operation…" :
               progress.cancel ? progress.done + " of " + progress.total + " pages prepared" :
               "Saving PDF…"}
           </Dialog.Description>
           <progress aria-label="PDF pages prepared" value={progress.done} max={progress.total} className="w-full" />
-          <Button disabled={!progress.cancel} onClick={progress.cancel}>Cancel PDF export</Button>
+          {progress.ready && (
+            <Button autoFocus onClick={progress.ready.choose}>Choose where to save</Button>
+          )}
+          <Button tone={progress.ready ? "quiet" : "primary"} disabled={!progress.cancel} onClick={progress.cancel}>Cancel PDF export</Button>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

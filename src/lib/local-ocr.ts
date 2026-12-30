@@ -11,10 +11,31 @@ function localAsset(path: string) {
   return url.href;
 }
 
+// The optional files are the uncompressed tessdata_fast 4.1.0 releases.
+// Pin bytes before handing the model to the worker and never use its filename
+// as a language identifier, URL or cache key.
+export async function identifyModel(file?: File) {
+  if (!file) return { code: "eng", label: "English" };
+  if (
+    file.size === 1130365 &&
+    (await pageDigest(file)) === "ced037562e8c80c13122dece28dd477d399af80911a28791a66a63ac1e3445ca"
+  )
+    return { code: "fra", label: "French" };
+  if (
+    file.size === 2294433 &&
+    (await pageDigest(file)) === "6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464"
+  )
+    return { code: "spa", label: "Spanish" };
+  throw Error(
+    "Unrecognized OCR model. Choose fra.traineddata or spa.traineddata from tessdata_fast 4.1.0.",
+  );
+}
+
 export async function recognizePage(
   current: Piece,
   signal: AbortSignal,
   progress: (message: string) => void,
+  model?: File,
 ) {
   signal.throwIfAborted();
   const blob = pieceBlob(current.id);
@@ -24,6 +45,8 @@ export async function recognizePage(
     );
   if (current.pageText?.source === "pdf" && current.pageText.digest === current.sourceDigest)
     throw Error("This page already contains PDF text.");
+  signal.throwIfAborted();
+  const { code, label } = await identifyModel(model);
   signal.throwIfAborted();
   progress("Preparing image");
   const canvas = document.createElement("canvas");
@@ -47,7 +70,7 @@ export async function recognizePage(
     image.close();
   }
   signal.throwIfAborted();
-  progress("Loading local English model");
+  progress("Loading local " + label + " model");
   const { createWorker, OEM, PSM } = await import("tesseract.js");
   signal.throwIfAborted();
   const stop = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
@@ -60,10 +83,12 @@ export async function recognizePage(
   // Vite hashes the single English asset. Put the filename appended by the
   // Tesseract language loader in a URL fragment so it fetches exactly this file.
   // The core loader checks the last two characters, including Vite's dev query.
-  const pending = createWorker("eng", OEM.LSTM_ONLY, {
+  const selected = model ? URL.createObjectURL(model) : undefined;
+  const pending = createWorker(code, OEM.LSTM_ONLY, {
     workerPath: localAsset(workerUrl),
     corePath: localAsset(coreUrl) + "#local.js",
-    langPath: localAsset(modelUrl) + "#model",
+    langPath: (selected ?? localAsset(modelUrl)) + "#model",
+    gzip: !selected,
     workerBlobURL: false,
     cacheMethod: "none",
     errorHandler: () => rejectJob(Error("Local OCR failed.")),
@@ -92,9 +117,10 @@ export async function recognizePage(
             );
           }
     stop.throwIfAborted();
-    if (!boxes.length) throw Error("No English text found.");
+    if (!boxes.length) throw Error("No " + label + " text found.");
     await savePageText(current, { digest: current.sourceDigest, source: "ocr", boxes });
   } finally {
+    if (selected) URL.revokeObjectURL(selected);
     stop.removeEventListener("abort", abort);
     void pending.then((worker) => worker.terminate()).catch(() => {});
     canvas.width = canvas.height = 0;
