@@ -65,6 +65,30 @@ async function open(context) {
   return page;
 }
 
+async function pauseCapture(reader, action) {
+  await reader.evaluate(() => {
+    delete window.resumeBackup;
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      const request = getAll.apply(this, args);
+      const tx = this.transaction;
+      if (tx.db.name === "vitrine" && tx.mode === "readonly" && this.name === "pieces") {
+        IDBObjectStore.prototype.getAll = getAll;
+        request.addEventListener("success", () => {
+          const done = tx.oncomplete;
+          tx.oncomplete = (event) => {
+            window.captured = request.result.map((row) => row.title);
+            window.resumeBackup = () => done.call(tx, event);
+          };
+        });
+      }
+      return request;
+    };
+  });
+  await button(reader, action).click();
+  await reader.waitForFunction(() => !!window.resumeBackup);
+}
+
 const images = [
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgBAAAAwACS/Xd6gAAAABJRU5ErkJggg==",
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAgAABAAD7+QY5AAAAABJRU5ErkJggg==",
@@ -122,26 +146,7 @@ async function run(incremental) {
   }
   const downloads = [];
   reader.on("download", (file) => downloads.push(file));
-  await reader.evaluate(() => {
-    const getAll = IDBObjectStore.prototype.getAll;
-    IDBObjectStore.prototype.getAll = function (...args) {
-      const request = getAll.apply(this, args);
-      const tx = this.transaction;
-      if (tx.db.name === "vitrine" && tx.mode === "readonly" && this.name === "pieces") {
-        IDBObjectStore.prototype.getAll = getAll;
-        request.addEventListener("success", () => {
-          const done = tx.oncomplete;
-          tx.oncomplete = (event) => {
-            window.captured = request.result.map((row) => row.title);
-            window.resumeBackup = () => done.call(tx, event);
-          };
-        });
-      }
-      return request;
-    };
-  });
-  await button(reader, action).click();
-  await reader.waitForFunction(() => !!window.resumeBackup);
+  await pauseCapture(reader, action);
   assert.deepEqual(await reader.evaluate(() => window.captured), ["Active"]);
   await writer.evaluate(async () => {
     const api = window.api;
@@ -162,6 +167,30 @@ async function run(incremental) {
     /Backup stopped because import records or held pages changed/,
   );
   assert.equal(downloads.length, 0);
+  if (incremental) assert.ok(await selected(reader).isVisible());
+
+  // This time the journal stays stable. Change just one preference in
+  // the other tab after the library transaction has finished.
+  const key = incremental ? "vitrine-waiting-v1" : "vitrine-reader:unsorted";
+  const value = JSON.stringify(
+    incremental ? [{ url: origin + "queue", from: "1", to: "3" }] : { mode: "spread", rtl: true },
+  );
+  const history = JSON.stringify([
+    { title: "Prior export", format: "PDF", count: 1, outcome: "requested", time: 1234 },
+  ]);
+  await reader.evaluate((v) => localStorage.setItem("vitrine-export-history-v1", v), history);
+  await pauseCapture(reader, action);
+  await writer.evaluate(([k, v]) => localStorage.setItem(k, v), [key, value]);
+  await reader.waitForFunction(([k, v]) => localStorage.getItem(k) === v, [key, value]);
+  await reader.evaluate(() => window.resumeBackup());
+  await status
+    .filter({ hasText: /Backup stopped because settings or the import queue changed/ })
+    .waitFor();
+  assert.equal(downloads.length, 0);
+  assert.equal(
+    await reader.evaluate(() => localStorage.getItem("vitrine-export-history-v1")),
+    history,
+  );
   if (incremental) assert.ok(await selected(reader).isVisible());
 
   const [copy] = await Promise.all([
@@ -211,6 +240,18 @@ async function run(incremental) {
     ],
     held: 0,
   });
+  assert.equal(await restored.evaluate((k) => localStorage.getItem(k), key), value);
+  assert.equal(
+    await restored.evaluate(() => localStorage.getItem("vitrine-export-history-v1")),
+    history,
+  );
+  console.log(
+    "PASS",
+    action,
+    "blocked drift in",
+    key,
+    "and retry restored the edit and prior history.",
+  );
   assert.equal(downloads.length, 1);
   assert.deepEqual(errors, []);
   console.log(

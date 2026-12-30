@@ -806,3 +806,39 @@ test("a progress callback cannot truncate a direct import selection", async (t) 
     db.close();
   }
 });
+
+test("a rejected progress notification cannot undo a saved copy or mask an explicit stop", async (t) => {
+  const { db } = await fixture(t);
+  try {
+    const id = await db.queueCopy(names);
+    const stop = Error("Stop before commit");
+    await assert.rejects(
+      db.resumeCopy(id, undefined, () => {
+        throw stop;
+      }),
+      stop,
+    );
+    assert.ok(db.hasPendingCopy(id));
+    assert.deepEqual(db.list(), []);
+
+    const events: number[] = [];
+    let disconnect!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      disconnect = resolve;
+    });
+    const saved = await db.resumeCopy(id, undefined, async (done) => {
+      events.push(done);
+      await closed;
+      throw Error("Progress view disconnected");
+    });
+    disconnect();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(events, [1, 2]);
+    assert.equal(saved, 2);
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.deepEqual(await db.read(1), a);
+    assert.deepEqual(await db.read(2), b);
+  } finally {
+    db.close();
+  }
+});

@@ -1,7 +1,7 @@
 import type { openLocalLibrary } from "./local-library.ts";
-import { encodeBackup, decodeBackup, type CabinetCopy } from "../lib/backup.ts";
+import { encodeBackup, verifyTransfer, type CabinetCopy } from "../lib/backup.ts";
 import { planFolder, prepareFolder } from "../lib/folder-import.ts";
-import { MAX_ENTRIES } from "../lib/book-import.ts";
+import { MAX_ENTRIES, picture } from "../lib/book-import.ts";
 import { randomUUID } from "node:crypto";
 
 // Create a new, bounded transfer from the latest native rows. This is an
@@ -29,7 +29,11 @@ export async function previewTransfer(
   const expected = new Map<string, string>();
   const plan = await planFolder(
     rows.map((row) => {
-      const path = String(row.name);
+      const path = row.name;
+      // A file named ComicInfo.xml would be consumed as metadata by the
+      // folder importer, silently excluding an image from the transfer.
+      if (typeof path !== "string" || !picture.test(path) || /[\uD800-\uDFFF]/u.test(path))
+        throw Error("Select one series of supported images.");
       const webkitRelativePath = title + "/" + path;
       expected.set(webkitRelativePath, String(row.digest));
       return {
@@ -53,6 +57,7 @@ export async function previewTransfer(
   // prepareFolder stores each original relative path in notes and hashes
   // the bytes in natural reading order, which can differ from SQLite order.
   if (
+    book.pages.length !== rows.length ||
     book.pages.some((page) => !page.sourceDigest || expected.get(page.notes) !== page.sourceDigest)
   )
     throw Error("Catalog changed during transfer. Review the current library and retry.");
@@ -75,13 +80,9 @@ export async function previewTransfer(
     journal: { jobs: [], quarantine: [] },
   };
   signal?.throwIfAborted();
+  const order = book.pages.map(({ notes }) => ({ notes, sourceDigest: expected.get(notes) }));
   const backup = await encodeBackup(copy, undefined, { signal });
-  const checked = await decodeBackup(backup, undefined, { signal });
-  if (
-    checked.pages.length !== rows.length ||
-    checked.pages.some((page, i) => page.sourceDigest !== copy.pages[i].sourceDigest)
-  )
-    throw Error("Incomplete desktop transfer.");
+  await verifyTransfer(backup, order, signal);
   signal?.throwIfAborted();
   return backup;
 }

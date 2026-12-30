@@ -30,3 +30,39 @@ export async function captureBackup<T>(
     );
   return { library, journal: { jobs: after.jobs, quarantine: after.quarantine } };
 }
+
+type Settings = {
+  keys: readonly string[];
+  storage: Pick<Storage, "key" | "length" | "getItem">;
+  signal?: AbortSignal;
+};
+
+// The current tab's shelf list can be stale. Collect existing reader settings
+// by prefix before the transactions, without reading unrelated storage values.
+// Only compare and export the settings of shelves actually captured.
+export async function captureWithPreferences<T extends { shelves: readonly { id: string }[] }>(
+  readLibrary: () => Promise<T>,
+  { keys, storage, signal }: Settings,
+  readJournal: () => Promise<Journal> = readJournalSnapshot,
+) {
+  signal?.throwIfAborted();
+  const prefix = "vitrine-reader:";
+  const before = new Map(keys.map((key) => [key, storage.getItem(key)]));
+  const count = storage.length;
+  for (let index = 0; index < count; index++) {
+    const key = storage.key(index);
+    if (key?.startsWith(prefix)) before.set(key, storage.getItem(key));
+  }
+  const { library, journal } = await captureBackup(readLibrary, signal, readJournal);
+  signal?.throwIfAborted();
+  const preferences: Record<string, string | null> = {};
+  for (const key of [...keys, ...library.shelves.map((s) => prefix + s.id)]) {
+    const saved = before.get(key) ?? null;
+    if (saved !== storage.getItem(key))
+      throw Error(
+        "Backup stopped because settings or the import queue changed. Wait for edits to finish and try again.",
+      );
+    preferences[key] = saved;
+  }
+  return { library, journal, preferences };
+}

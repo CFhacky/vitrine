@@ -10,8 +10,8 @@ This preview opens a separate browser origin. An empty collection on first launc
 
 1. Import a chapter or local pictures. A failed page appears in Incomplete imports. Reopen the preview and retry to request missing images. Held for review lets you inspect and restore suspected credits.
 2. Choose a title, open a chapter row, select one page and set a custom cover. Switch between gallery and list. Try Archive, Midnight and Monochrome.
-3. Try single-page, facing pages and vertical scrolling in Reading settings. Inspect and bookmark a page. Return to the library and resume.
-4. Choose the database icon and download a backup. Select that file for verification. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
+3. In **Reading settings**, try **Single page**, **Facing pages** and **Continuous** under **Layout**. Inspect and bookmark a page. Return to the library and resume.
+4. Open **Cabinet backup** using the database icon. Choose **Download backup**, then select the downloaded file under **Verify a trusted backup**. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
 5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. For large collections use Stream ZIP64 in supported browsers, choose a folder or use smaller batches. For split PDFs, **Stream PDF ZIP64** writes one PDF at a time. Allow room for an additional temporary copy of the output. Failed selection exports keep the error in the dialog. Free space or choose another destination and retry. Check the saved archive with a ZIP64 reader before deleting anything.
 
 ## Check a collection
@@ -22,7 +22,7 @@ Open the database icon and select **Verify cabinet**. The check reconciles visib
 
 Queue a URL or selected releases while another tab is importing in the same browser profile. Wait for the entry to appear before closing the tab. Each request keeps its range. You can move or remove waiting entries. One tab downloads at a time. Stop pauses the queue. If the owner closes during discovery, choose **Resume queue** in another tab. After an interruption check **Incomplete imports** for journaled chapters too. Use a secure context with Web Locks and allow site storage. Restore requires an empty queue and no active imports.
 
-Use + and - to zoom between 100% and 400%, 0 to reset and Shift with the arrow keys to pan. Smaller screens also expose zoom in Reading settings.
+To enlarge the page image, use **Zoom in** and **Zoom out** in **Reading settings**. With the panel closed, press `+` or `-` to change zoom by 25 percentage points at a time, from 100% to 400%. Press `0` to reset or hold Shift with the arrow keys to pan. For 200% page zoom, press `0` and then `+` four times. Use your browser’s zoom controls to enlarge the menus too.
 
 ## Collector tools
 
@@ -76,9 +76,9 @@ The preview has no automatic migration, native installer or background daemon. P
 
 ## Incremental backup and recovery
 
-Download a full backup and verify the .vitrine file in **Cabinet backup**. After making changes, verify that same full file and select **Download incremental backup**. Keep the original full file and the new .vitrine-delta together. The update records the current state, including deletions. It omits image bytes already in the full file. Each update needs its matching full file only. Both files contain unencrypted private information.
+Download a full backup and verify the .vitrine file in **Cabinet backup**. After making changes, verify that same full file and select **Download incremental backup**. Keep the original full file and the new .vitrine-delta together. The update records the current state, including deletions. It omits image bytes already in the full file. Each update needs its matching full file only. The backup index is limited to 64 MiB per file, excluding image bytes. Both files contain unencrypted private information.
 
-In an empty profile, verify the full file, then choose the update under **Verify an incremental backup**. Wait for **Verified incremental backup** before choosing **Restore into empty cabinet**. Restoring with only the full file selected gives you the older state. Make a new full backup periodically, especially after large imports.
+In a fresh profile, verify the full file, then select the update under **Verify an incremental backup**. Check the page and hidden image counts. Look for **Verified incremental backup**. If the result says **Backup contains source mismatches**, keep any older copies and read the checksum warning before deciding whether to restore. **Restore into empty cabinet** uses the older state if you have selected only the full file. Make a new full backup periodically, especially after large imports.
 
 ## Reading and publishing
 
@@ -150,11 +150,11 @@ If a held page and a visible page share a source address, move the visible page 
 
 ## Saving large PDFs
 
-If **PDF ready** appears after a long render, choose **Choose where to save** to open the picker. Cancelling discards the prepared PDF without adding an export history entry. If a chosen file fails, check permissions and free space before retrying. Browsers without a picker use a normal download.
+If **PDF ready** appears after a long render, press Enter on **Choose where to save** to open the picker. Cancelling discards the prepared PDF without adding an export history entry. If a chosen file fails, check permissions and free space before retrying. Browsers without a picker use a normal download.
 
 ### Split a large PDF job
 
-Select chapters and open **PDF**. Choose one PDF per chapter or a split every ten chapters. In a browser with a local save picker, **Stream PDF ZIP64** asks for a file before rendering and writes each completed part in turn. The destination reader must support ZIP64. **Export PDF** still builds a classic ZIP for download. Choose smaller batches when individual chapters are too large to render comfortably.
+Select chapters and open **PDF**. Choose **One PDF per chapter (ZIP)** or **Split every 10 chapters (ZIP)**. In a browser with a local save picker, **Stream PDF ZIP64** asks for a file before rendering and writes each completed part in turn. If you see **Choose ZIP64 destination** after confirming an incomplete import, select **Choose where to save**. The destination reader must support ZIP64. **Export PDF** still builds a classic ZIP for download. Choose smaller batches when individual chapters are too large to render comfortably.
 
 Choose a new destination with space for the whole archive. Replacing a file can temporarily require space for both copies. If a write is interrupted, inspect the destination, keep the previous copy and retry with fewer chapters or a new file on a drive with more space. Only a completed direct write appears as saved in export history. A failed write never starts a second download automatically.
 
@@ -170,6 +170,6 @@ Restore an older backup into an empty cabinet in a disposable profile. Older arc
 
 When adding chapters from a ZIP, reuse the original filename and title for the same edition. A matching image with different chapter paths or credits may belong to another edition. If the preview reports a conflict, inspect the saved page notes and credits before choosing a separate series name. Manual edits can also cause this warning.
 
-### If a backup stops during an import
+### If a backup stops because something changed
 
-Moving a page out of **Held for review** can change two storage records while a backup is being prepared. If Vitrine reports a change, let edits finish in every tab and try the download again. No partial file is offered. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
+Vitrine can stop a backup if you move a page out of **Held for review**, change reader settings or edit the import queue while it prepares the file. No partial file is offered. Let edits finish in every Vitrine tab, then try the download again. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.

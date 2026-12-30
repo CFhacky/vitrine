@@ -1,5 +1,5 @@
 import { PdfOriginals } from "./pdf-originals";
-import { captureBackup } from "@/lib/backup-snapshot";
+import { captureWithPreferences } from "@/lib/backup-snapshot";
 import { restoreCabinetCopy, withImportAccess } from "@/lib/restore-recovery";
 import { validateBackupPreferences } from "@/lib/backup-preferences";
 import { pageDigest } from "@/lib/page-digest";
@@ -195,16 +195,12 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    });
  }
  async function backup(options:BackupOptions,base?: File){
-   const capture = () => captureBackup(async () => {
-     const raw = await readRawCabinet();
-     const preferences = Object.fromEntries(
-       [...keys, ...raw.shelves.map(s => "vitrine-reader:" + s.id)].map(k => [k, localStorage.getItem(k)]),
-     );
-     return { raw, preferences };
-   }, options.signal);
+   const capture = () => captureWithPreferences(readRawCabinet, {
+     keys, storage: localStorage, signal: options.signal,
+   });
    // Keep restore and clear out of the capture window. Hashing never
    // holds the lock. Read-only backups also work without Web Locks.
-   const { library: { raw, preferences }, journal } =
+   const { library: raw, journal, preferences } =
      await (navigator.locks ? withImportAccess(capture) : capture());
    const shelfIds=new Set(raw.shelves.map(s=>s.id));
    if(raw.issues.some(i=>i.severity==="error") ||
@@ -246,7 +242,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    onFocusCapture={({ target }) => revealBackupFocus(target)}
    onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
    onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
-   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto scroll-py-1 rounded-lg bg-surface text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
+   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto scroll-py-1 rounded-lg bg-surface text-base text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
  <Dialog.Title className="font-display text-2xl">Cabinet backup</Dialog.Title>
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>

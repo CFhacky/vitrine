@@ -230,6 +230,30 @@ export async function inspectBackup(file: Blob, full?: Blob, options: BackupOpti
   return { data, integrity };
 }
 
+// The desktop bridge only needs to confirm a newly encoded full backup.
+// Reuse the base verifier's empty retention set to hash every payload and
+// validate every record without allocating another cabinet of detached blobs.
+// No file-backed slices can escape to storage through this function.
+export async function verifyTransfer(
+  file: Blob,
+  expected: readonly { notes: string; sourceDigest?: string }[],
+  signal?: AbortSignal,
+): Promise<void> {
+  const order = expected.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
+  const index = await readIndex(file, false, signal);
+  const { data, integrity } = await unpack(file, index, { signal }, undefined, new Set());
+  signal?.throwIfAborted();
+  if (
+    integrity.mismatched ||
+    integrity.unverified ||
+    data.pages.length !== order.length ||
+    data.pages.some((page, i) =>
+      page.sourceDigest !== order[i].sourceDigest || page.notes !== order[i].notes || page.order !== i
+    )
+  )
+    throw Error("Incomplete desktop transfer.");
+}
+
 function invalid(): never {
   throw Error("Invalid, damaged or unsupported Vitrine backup.");
 }

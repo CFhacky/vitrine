@@ -12,6 +12,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { open, link, mkdir, lstat, realpath } from "node:fs/promises";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
+import { ignoreObserverRejection } from "./observer.ts";
 import { storageFailure } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
 
@@ -511,7 +512,7 @@ export async function openLocalLibrary(
         if (mode === "copy" && !managed.has(digest))
           managed.set(digest, await persist(objects, digest, bytes, checkObjectRoot, signal));
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
-        progress?.(pending.length);
+        if (progress) ignoreObserverRejection(progress(pending.length));
       }
       signal?.throwIfAborted();
       // Retry can find complete objects from an interrupted or failed
