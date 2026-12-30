@@ -1,3 +1,4 @@
+import { clearBlobStore } from "./clear-blob-store.ts";
 import type { PieceInput } from "./cabinet-store.ts";
 
 export type ChapterJob = {
@@ -209,9 +210,13 @@ export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
     const plans = tx.objectStore("jobs");
     const held = tx.objectStore("quarantine");
     plans.clear();
-    held.clear();
     for (const job of jobs) plans.add(withoutMarker(job));
-    for (const page of quarantine) held.add({ ...withoutMarker(page), _heldRevision: crypto.randomUUID() });
+    const replacements = quarantine.map(page => ({
+      ...withoutMarker(page), _heldRevision: crypto.randomUUID(),
+    }));
+    clearBlobStore(held, () => {
+      for (const page of replacements) held.add(page);
+    });
   });
 }
 

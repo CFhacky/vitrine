@@ -1,20 +1,19 @@
 // Run with node scripts/journal-browser.mjs. Set VITRINE_BROWSER to
 // chromium, webkit or firefox to use a Playwright browser.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
-import ts from "typescript";
+import { build } from "vite";
 
-const source = await readFile(
-  new URL("../src/lib/import-journal.ts", import.meta.url),
-  "utf8",
-);
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ESNext,
-  },
+// Bundle the real journal and its storage helpers for the isolated origin.
+const entry = fileURLToPath(new URL("../src/lib/import-journal.ts", import.meta.url))
+  .replaceAll("\\", "/");
+const [{ output }] = await build({
+  configFile: false,
+  logLevel: "error",
+  build: { write: false, lib: { entry, formats: ["es"] } },
 });
+const outputText = output.find((item) => item.type === "chunk" && item.isEntry).code;
 const origin = "https://vitrine.test";
 const browser = await launchFixtureBrowser();
 
@@ -214,8 +213,81 @@ try {
     /ConstraintError|constraint|already exists/i,
   );
   assert.deepEqual(await snapshot(b), empty);
-  assert.deepEqual(errors, []);
   console.log("PASS duplicate-key abort left both stores empty.");
+
+  if (process.env.VITRINE_BROWSER === "webkit") {
+    // Fail on the first key after a complete batch, then queue a peer
+    // write while the retry is still removing the old records.
+    await a.evaluate(async () => {
+      await window.journal.replaceImportArchive({
+        jobs: [{ url: "old" }],
+        quarantine: Array.from({ length: 257 }, (_, i) =>
+          window.held(String(i).padStart(3, "0"), String(i))),
+      });
+      window.prior = (await window.journal.readJournalSnapshot()).revisions;
+    });
+    const before = await snapshot(b);
+    assert.equal(before.quarantine.length, 257);
+    await a.exposeFunction("writeFromPeer", () =>
+      b.evaluate(() => window.journal.holdPage(window.held("peer", "peer bytes"))),
+    );
+    const replace = (fail) =>
+      a.evaluate(async (fail) => {
+        const original = IDBObjectStore.prototype.delete;
+        let deletes = 0;
+        let peerWrite;
+        IDBObjectStore.prototype.delete = function (key) {
+          if (this.name === "quarantine") {
+            deletes++;
+            if (!fail && deletes === 1) peerWrite = window.writeFromPeer();
+            if (fail && deletes === 257) throw new DOMException("Injected failure", "QuotaExceededError");
+          }
+          return original.call(this, key);
+        };
+        try {
+          await window.journal.replaceImportArchive({
+            jobs: [{ url: "new" }],
+            quarantine: [window.held("256", "replacement")],
+          });
+          await peerWrite;
+        } finally {
+          IDBObjectStore.prototype.delete = original;
+          window.deletes = deletes;
+        }
+      }, fail);
+    await assert.rejects(replace(true), /aborted/i);
+    assert.equal(await a.evaluate(() => window.deletes), 257);
+    assert.deepEqual(await snapshot(b), before);
+    assert.ok(await a.evaluate(async () => {
+      const { revisions } = await window.journal.readJournalSnapshot();
+      return [...window.prior].every(([id, token]) => token && revisions.get(id) === token);
+    }));
+    await replace(false);
+    await assert.rejects(
+      a.evaluate(() => window.journal.releasePage("256", window.prior.get("256"))),
+      /held page changed/i,
+    );
+    const after = await snapshot(b);
+    assert.deepEqual(after, {
+      jobs: [{ url: "new" }],
+      quarantine: [
+        { id: "256", input: { blob: "replacement" } },
+        { id: "peer", input: { blob: "peer bytes" } },
+      ],
+    });
+    // The last clear batch has finished when the replacement adds start.
+    // An asynchronous duplicate-key failure must still roll everything back.
+    await assert.rejects(
+      a.evaluate(() => window.journal.replaceImportArchive({
+        jobs: [],
+        quarantine: [window.held("same", "1"), window.held("same", "2")],
+      })),
+      /ConstraintError|constraint|already exists/i,
+    );
+    assert.deepEqual(await snapshot(b), after);
+    console.log("PASS batched clear and replacement aborts rolled back. Retry retained the peer write.");
+  }
+  assert.deepEqual(errors, []);
 } finally {
   await browser.close();
 }

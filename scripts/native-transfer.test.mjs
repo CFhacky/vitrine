@@ -1,11 +1,23 @@
 // node --experimental-strip-types --test scripts/native-transfer.test.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { openLocalLibrary } from "../src/desktop/local-library.ts";
+import { openResumableBook } from "../src/desktop/offline-resume.ts";
+import { TRANSFER_POSITION_KEY } from "../src/lib/backup-preferences.ts";
 import { decodeBackup } from "../src/lib/backup.ts";
 
 const command = fileURLToPath(new URL("native-import.mjs", import.meta.url));
@@ -119,4 +131,110 @@ test("native transfers verify the published handle and preserve foreign replacem
   const restored = await decodeBackup(new Blob([await readFile(retry)]));
   assert.equal(restored.pages.length, 1);
   assert.deepEqual(Buffer.from(await restored.pages[0].blob.arrayBuffer()), png);
+});
+
+// Keep the first catalog reachable at its canonical path while a picker
+// junction switches between the data and bookmark opens.
+const switchChoice = `
+import { unlinkSync, symlinkSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { DatabaseSync } from "node:sqlite";
+const { selected, other, output, phase } = process.env;
+let switched = false;
+function replace() {
+  if (switched) return;
+  switched = true;
+  unlinkSync(selected);
+  symlinkSync(other, selected, "junction");
+}
+const { realpath } = fs;
+fs.realpath = async (path, ...args) => {
+  if (phase === "before" && path === output) replace();
+  return realpath(path, ...args);
+};
+const close = DatabaseSync.prototype.close;
+DatabaseSync.prototype.close = function (...args) {
+  const value = close.call(this, ...args);
+  if (phase === "after") replace();
+  return value;
+};
+syncBuiltinESMExports();
+`;
+
+test("transfer-position keeps the catalog and confirmed page on the same selected volume", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "vitrine-position-")));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  // Page 2 has identical bytes, filename and revision in both catalogs.
+  // Those checks alone cannot distinguish the second volume's bookmark.
+  const different = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAgAABAAD7+QY5AAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  async function seed(ordinal) {
+    const input = join(root, "private-input-" + ordinal);
+    const catalog = join(root, "private-catalog-" + ordinal);
+    await mkdir(input);
+    await mkdir(catalog);
+    await writeFile(join(input, "1.png"), ordinal === 1 ? png : different);
+    await writeFile(join(input, "2.png"), png);
+    const db = await openLocalLibrary(catalog, input);
+    try {
+      await db.ingest(["1.png", "2.png"], "copy");
+    } finally {
+      db.close();
+    }
+    const book = await openResumableBook(catalog);
+    try {
+      await book.read(ordinal);
+      book.remember(ordinal);
+    } finally {
+      book.close();
+    }
+    return catalog;
+  }
+  const original = await seed(1);
+  const other = await seed(2);
+  for (const phase of ["unchanged", "before", "after"]) {
+    await t.test(phase + " bookmark read", async () => {
+      const selected = join(root, "private-selection-" + phase);
+      await symlink(original, selected, "junction");
+      const output = join(root, phase);
+      await mkdir(output);
+      const file = join(output, "private-export.vitrine");
+      const preload = "data:text/javascript," + encodeURIComponent(switchChoice);
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--import",
+          preload,
+          command,
+          "transfer-position",
+          selected,
+          file,
+          "Book",
+        ],
+        {
+          timeout: 30000,
+          encoding: "utf8",
+          env: { ...process.env, NODE_NO_WARNINGS: "1", selected, other, output, phase },
+        },
+      );
+      assert.ifError(child.error);
+      assert.doesNotMatch(child.stdout + child.stderr, /private-|\.png|\.sqlite/);
+      if (phase === "unchanged") {
+        assert.equal(child.status, 0, child.stderr);
+        const bytes = await readFile(file);
+        assert.equal(bytes.includes("private-"), false);
+        const copy = await decodeBackup(new Blob([bytes]));
+        const progress = JSON.parse(copy.preferences[TRANSFER_POSITION_KEY]);
+        assert.deepEqual(progress.seen, [copy.pages[0].id]);
+      } else {
+        assert.equal(await realpath(selected), other);
+        assert.equal(child.status, 1, child.stdout);
+        assert.deepEqual(await readdir(output), []);
+      }
+    });
+  }
 });

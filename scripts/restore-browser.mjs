@@ -3,7 +3,7 @@
 // Set VITRINE_BROWSER=webkit or firefox for the non-CDP cases.
 // Pass --crash to additionally terminate disposable Chromium processes via CDP.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, lstat, opendir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,19 @@ const engine =
 if (process.argv.includes("--crash") && engine !== chromium)
   throw Error("--crash requires Chromium");
 const origin = "https://vitrine.test/";
+// Measure only the closed synthetic profile. This includes the browser's
+// own files and journals. Logical size is not free space or resident memory.
+async function profileSize(path, total = { bytes: 0, blobs: 0 }) {
+  for await (const entry of await opendir(path)) {
+    const child = join(path, entry.name);
+    if (entry.isDirectory()) await profileSize(child, total);
+    else if (entry.isFile()) {
+      total.bytes += (await lstat(child)).size;
+      if (entry.name.endsWith(".blob")) total.blobs++;
+    }
+  }
+  return total;
+}
 const root = await mkdtemp(join(tmpdir(), "vitrine-restore-"));
 const originalCovers = JSON.stringify({ unsorted: "x".repeat(128 * 1024) });
 let context;
@@ -51,7 +64,8 @@ try {
   const repairs = process.argv.find((arg) => arg.startsWith("--repair-cycles="))?.split("=")[1];
   const repeat = repairs ?? process.argv.find((arg) => arg.startsWith("--cycles="))?.slice(9);
   if (repeat !== undefined) {
-    assert.match(repeat, /^([1-9]|1[0-9]|2[0-4])$/);
+    assert.match(repeat, /^[1-9][0-9]?$/);
+    assert.ok(Number(repeat) <= (repairs ? 48 : 24));
     cases.splice(0, cases.length, { mode: "cycles", boundary: "images" });
   }
   const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);
@@ -59,6 +73,8 @@ try {
     assert.ok(Number.isInteger(Number(profile)) && Number(profile) >= 2 && Number(profile) <= 255);
     cases.splice(0, cases.length, ...["full", "delta"].map((boundary) => ({ mode: "profile", boundary })));
   }
+  if (process.argv.includes("--clear-storage"))
+    cases.splice(0, cases.length, { mode: "clear", boundary: "files" });
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -104,6 +120,22 @@ try {
       await context.close();
       continue;
     }
+    if (mode === "clear") {
+      const { exerciseClear } = await import("./clear-storage.mjs");
+      const samples = [];
+      for (const stage of ["seed", "clear", "reopen"]) {
+        if (stage !== "seed") await launch();
+        await exerciseClear(await open(), stage);
+        await context.close();
+        assert.deepEqual(errors, []);
+        samples.push(await profileSize(join(root, mode + "-" + boundary)));
+      }
+      console.log("Closed profiles after seed, clear and reopen", samples);
+      if (engine === webkit && samples[0].blobs > 0)
+        assert.equal(samples[2].blobs, 0, "WebKit retained cleared image files");
+      console.log("PASS cleared 513 images and 513 held pages across a cold restart.");
+      continue;
+    }
     if (mode === "cycles") {
       const { checkStorage } = repairs
         ? await import("./repair-cycles.mjs")
@@ -113,6 +145,11 @@ try {
         await checkStorage(await open(), cycle, Number(repeat));
         await context.close();
         assert.deepEqual(errors, []);
+        if (process.argv.includes("--measure-storage")) {
+          const { bytes, blobs } = await profileSize(join(root, mode + "-" + boundary));
+          assert.ok(bytes > 0);
+          console.log(JSON.stringify({ cycle, closedProfileBytes: bytes, blobs }));
+        }
       }
       continue;
     }

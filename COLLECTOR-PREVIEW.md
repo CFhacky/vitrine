@@ -376,6 +376,8 @@ Keep an untouched, verified snapshot on another drive. Copy its entire directory
 
 To test an isolated Playwright profile across 25 launches, run `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --cycles=24`. The first 12 edits add tags to 24 sample pages. The next 12 change individual notes. Every restart checks the original images and the edits, then verifies a full and incremental backup together. For a separate repair test use `--repair-cycles=12`. Both commands use temporary profiles and remove them afterward.
 
+To measure WebKit storage, use `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --repair-cycles=48 --round-trip --measure-storage`. Each sample counts logical bytes in a closed test profile, including browser journals. Use `--clear-storage` on its own to add 513 pages and 513 held images, clear them and check a fresh launch. WebKit can leave image files behind after clearing a whole database store, so Vitrine removes records by key in batches of 256 within the same transaction on affected engines. This prevents accumulation in the tested profile. It cannot remove files already orphaned by older versions or guarantee secure erasure.
+
 ## Check that a restored copy is independent
 
 In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
