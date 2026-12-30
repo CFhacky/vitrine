@@ -9,13 +9,14 @@ import { useState } from "react";
 import { Database } from "lucide-react";
 import { Button } from "./button";
 import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
-import { readImportArchive } from "@/lib/import-journal";
+import { readImportArchive, type HeldPage } from "@/lib/import-journal";
 import { encodeBackup, inspectBackup, type BackupOptions, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
 type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
 const keys = ["vitrine-export-history-v1","vitrine-series-meta-v1","vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
-export function BackupPanel({disabled=false, onRepair}: {
+export function BackupPanel({disabled=false, held, onRepair}: {
+ held: Record<string, HeldPage[]>;
  disabled?: boolean;
  onRepair?: (url: string) => void;
 }) {
@@ -241,7 +242,7 @@ export function BackupPanel({disabled=false, onRepair}: {
      </li>)}
    </ol>
  </details>}
- <PdfOriginals pages={cabinet.pieces}/>
+ <PdfOriginals pages={cabinet.pieces} held={held}/>
  <Button disabled={busy} onClick={()=>void runBackup(backup)}>Download backup</Button>
  <label>Verify a trusted backup
  <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{

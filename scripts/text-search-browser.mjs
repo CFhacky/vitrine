@@ -318,9 +318,11 @@ try {
     "PASS scoped page search, read-through notebook subjects, hidden notes and jumps without later or unrelated tags.",
   );
   await search.click();
-  await button(panel, "Recognize this page").click();
+  await button(panel, "Recognize this page").press("Enter");
   await panel.getByText("This page · OCR").waitFor({ timeout: 30000 });
-  await query.fill("moon valley");
+  await button(panel, "Cancel recognition").waitFor({ state: "hidden" });
+  assert(await query.evaluate(el => el === document.activeElement), "OCR lost search focus");
+  await p.keyboard.type("moon valley");
   assert.equal(await hits.count(), 1);
   assert.equal(await panel.locator("mark").textContent(), "MOON VALLEY");
   await panel.getByRole("button", { name: /Preview highlights on Ash/ }).click();

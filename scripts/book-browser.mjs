@@ -28,6 +28,8 @@ try {
     import "../src/styles.css";
     import * as cabinet from "../src/lib/cabinet-store";
     window.cabinet=cabinet;
+    import { holdPage, readImportArchive } from "../src/lib/import-journal";
+    window.journal={holdPage,readImportArchive};
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
@@ -515,6 +517,33 @@ try {
     await restored.reload();
     assert.deepEqual(await imported(restored), [(await imported())[0]]);
     console.log("PASS concurrent removal of PDF recipient retained the original owner after reload.");
+    // A held page can own the last copy of a PDF.
+    await restored.evaluate(async () => {
+      const { getCabinetSnapshot, removePieces, pieceBlob } = window.cabinet;
+      const owner = getCabinetSnapshot().pieces.find((p) => p.pdfSource);
+      const copy = async (blob) => new Blob([await blob.arrayBuffer()], { type: blob.type });
+      const input = {
+        ...owner,
+        blob: await copy(pieceBlob(owner.id)),
+        pdfSource: { ...owner.pdfSource, blob: await copy(owner.pdfSource.blob) },
+      };
+      await window.journal.holdPage({ id: "held-pdf", input, rowKey: "review", reason: "Review" });
+      await removePieces([owner.id]);
+    });
+    await restored.reload();
+    await restored.getByText("Held for review (1)", { exact: true }).waitFor();
+    await control("Cabinet backup").click();
+    await restored.getByText("Original PDFs (1)").click();
+    await restored.getByRole("dialog").getByText("Held for review", { exact: true }).waitFor();
+    const [heldFile] = await Promise.all([
+      restored.waitForEvent("download"),
+      control("Save original PDF").click(),
+    ]);
+    assert.deepEqual(await readFile(await heldFile.path()), book.buffer);
+    assert.deepEqual(await imported(restored), []);
+    assert.deepEqual(await restored.evaluate(async () =>
+      (await window.journal.readImportArchive()).quarantine.map((row) => row.id)), ["held-pdf"]);
+    console.log("PASS held-only PDF downloaded byte for byte without releasing the page.");
     await restored.close();
     console.log(
       "PASS fresh-profile restore retained PDF pixels, text coordinates and exact original PDF bytes.",

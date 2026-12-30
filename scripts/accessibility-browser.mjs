@@ -358,6 +358,33 @@ try {
   await audit("Reader desktop");
   await p.setViewportSize({ width: 320, height: 700 });
   await modal("Reading settings", "Reading settings");
+  await button(p, "Reading settings").press("Enter");
+  const options = p.getByRole("dialog", { name: "Reading settings" });
+  await button(options, "Zoom in").press("Enter");
+  const zoomOut = button(options, "Zoom out");
+  await zoomOut.press("Enter");
+  assert(await zoomOut.isDisabled());
+  await focused("Zoom out");
+  await p.setViewportSize({ width: 568, height: 320 });
+  const trim = options.getByRole("slider", { name: "Trim margins" });
+  if (await trim.count()) {
+    await trim.press("ArrowRight");
+    await button(options, "Reset trim").press("Enter");
+    assert(await trim.evaluate((el) => el === document.activeElement));
+    assert.equal(await trim.inputValue(), "0");
+  }
+  await checkFocusCycle("Landscape settings");
+  await p.setViewportSize({ width: 320, height: 480 });
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  assert(await options.evaluate((el) => el.scrollWidth <= el.clientWidth));
+  await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+  await p.mouse.click(4, 90);
+  await options.waitFor({ state: "hidden" });
+  await p.waitForFunction(
+    (trigger) => document.activeElement === trigger,
+    await button(p, "Reading settings").elementHandle(),
+  );
+  await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Reading settings").click();
   await button(p, "Done").focus();
   await p.keyboard.press("b");

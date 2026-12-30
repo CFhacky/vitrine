@@ -265,7 +265,14 @@ export async function openLocalLibrary(
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
     if (version === 1 && input) await verifyLegacySource(db, input);
     if (input && intent === "open") await mkdir(objects, { recursive: true, mode: 0o700 });
-    if ((await realpath(objects)) !== objects) throw Error("Linked object directory.");
+    const objectRoot = await lstat(objects, { bigint: true });
+    if (!objectRoot.isDirectory() || (await realpath(objects)) !== objects)
+      throw Error("Linked or invalid object directory.");
+    function checkObjectRoot() {
+      // A link back to a moved directory leaves all child identities intact.
+      if (!sameIdentity(objectRoot, lstatSync(objects, { bigint: true })))
+        throw Error("Object directory changed. Reopen the catalog.");
+    }
     if (input && key) {
       if (intent === "open") db.exec("PRAGMA journal_mode=WAL;");
       db.exec("PRAGMA synchronous=FULL;");
@@ -374,6 +381,7 @@ export async function openLocalLibrary(
           throw Error("Catalog file changed. Reopen the catalog.");
       }
       await checkCatalog();
+      if (mode === "copy") checkObjectRoot();
       const source = await connectedSource();
       checkBinding(db, key);
       const priorRevisions = new Map(names.map((name) => [name, latest.get(name)?.revision]));
@@ -424,6 +432,7 @@ export async function openLocalLibrary(
           if (!current || !sameFile(info, current))
             throw Error("Source changed during import. Retry the batch.");
         }
+        if (mode === "copy") checkObjectRoot();
         if (!sourceRoot || !sameIdentity(sourceRoot, lstatSync(source, { bigint: true })))
           throw Error("Source volume changed. Reopen the catalog.");
         if (!sameIdentity(catalogFile, lstatSync(catalog)))

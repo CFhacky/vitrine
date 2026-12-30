@@ -29,6 +29,8 @@ function SearchPanel({ current, onJump }: Props) {
   const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const field = useRef<HTMLInputElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
@@ -82,7 +84,12 @@ function SearchPanel({ current, onJump }: Props) {
       await recognizePage(current, task.signal, (message) => {
         if (!task.signal.aborted) setStatus(message);
       });
-      if (!task.signal.aborted) setStatus("Recognition finished.");
+      if (!task.signal.aborted) {
+        // The recognition button disappears on success. Leave readers who
+        // have already moved on to another control where they are.
+        if (document.activeElement === cancelButton.current) field.current?.focus();
+        setStatus("Recognition finished.");
+      }
     } catch (error) {
       if (!task.signal.aborted)
         setStatus(error instanceof Error ? error.message : "Recognition failed. Try again.");
@@ -103,6 +110,7 @@ function SearchPanel({ current, onJump }: Props) {
       <label>
         Find words or a phrase
         <input
+          ref={field}
           type="search"
           autoComplete="off"
           spellCheck={false}
@@ -131,6 +139,7 @@ function SearchPanel({ current, onJump }: Props) {
         <span>{source ? "This page · " + source.toUpperCase() : "No text on this page"}</span>
         {busy ? (
           <button
+            ref={cancelButton}
             type="button"
             onClick={() => {
               active.current?.abort();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { collectPdfOriginals } from "./pdf-retention.ts";
 import {
   encodeBackup,
   decodeBackup,
@@ -400,4 +401,55 @@ test("an abort before reading or during a part read prevents further file access
   await assert.rejects(inspectBackup(media, undefined, options), reason);
   await assert.rejects(encodeBackup(source, media, options), reason);
   assert.deepEqual(reads, []);
+});
+
+test("a nested PDF moved into a held page survives full and incremental restore", async () => {
+  const copy = structuredClone(source);
+  const original = copy.pages[0].originals![0];
+  const bytes = "%PDF-1.7\nheld attachment";
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  original.pdfSource = {
+    digest,
+    blob: new Blob([bytes], { type: "application/pdf" }),
+    name: "source.pdf",
+  };
+  const full = await encodeBackup(copy);
+  const held = copy.journal.quarantine[0];
+  held.input.originals = [structuredClone(copy.pages[0])];
+  const duplicate = collectPdfOriginals(copy.pages, { review: [held] });
+  assert.equal(duplicate.size, 1);
+  assert.equal(duplicate.get(digest)?.heldOnly, false);
+  copy.pages = [];
+  const heldFull = await encodeBackup(copy);
+  const delta = await encodeBackup(copy, full);
+  for (const restored of [await decodeBackup(heldFull), await decodeBackup(delta, full)]) {
+    assert.equal(restored.pages.length, 0);
+    const originals = collectPdfOriginals(restored.pages, { review: restored.journal.quarantine });
+    assert.equal(originals.size, 1);
+    const attachment = originals.get(digest)!;
+    assert.equal(attachment.heldOnly, true);
+    assert.equal(attachment.source.name, "source.pdf");
+    assert.equal(attachment.source.blob.type, "application/pdf");
+    assert.equal(await attachment.source.blob.text(), bytes);
+    assert.equal(restored.journal.quarantine.length, 1);
+  }
+  const tamper = (data: CabinetCopy) => {
+    data.journal.quarantine[0].input.originals![0].originals![0].pdfSource!.digest = "0".repeat(64);
+  };
+  await assert.rejects(decodeBackup(await rewrite(delta, tamper), full), /original PDF checksum/);
+});
+
+test("a PDF attached directly to a held page can be located without a visible render", async () => {
+  const copy = structuredClone(source);
+  copy.pages = [];
+  const digest = createHash("sha256").update("pdf").digest("hex");
+  copy.journal.quarantine[0].input.pdfSource = {
+    blob: new Blob(["pdf"]),
+    digest,
+    name: "review.pdf",
+  };
+  const restored = await decodeBackup(await encodeBackup(copy));
+  const originals = collectPdfOriginals([], { review: restored.journal.quarantine });
+  assert.equal(originals.get(digest)?.heldOnly, true);
+  assert.equal(await originals.get(digest)?.source.blob.text(), "pdf");
 });

@@ -1,4 +1,4 @@
-import { renameSync, writeFileSync } from "node:fs";
+import { renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -421,6 +421,40 @@ test("a vanished managed object blocks publication and a rescan repairs the miss
     assert.deepEqual(await db.read(1), png);
     assert.deepEqual(await db.read(2), png);
   } finally {
+    db.close();
+  }
+});
+
+test("a linked object directory cannot publish a queued copy even when every file still matches", async (t) => {
+  const { out, open } = await fixture(t);
+  const db = await open();
+  const objects = join(out, "objects");
+  const moved = join(out, "objects-moved");
+  const exec = DatabaseSync.prototype.exec;
+  let swapped = false;
+  try {
+    const id = await db.queueCopy(["a.png", "b.png"]);
+    // A link back to the original files defeats checks on child metadata alone.
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = exec.call(this, sql);
+      if (sql === "BEGIN IMMEDIATE" && !swapped) {
+        renameSync(objects, moved);
+        symlinkSync(moved, objects, "junction");
+        swapped = true;
+      }
+      return result;
+    };
+    await assert.rejects(db.resumeCopy(id), /object directory changed/i);
+    assert.equal(swapped, true);
+    assert.deepEqual(db.list(), []);
+    assert.equal(db.pendingCopies()[0].id, id);
+    await unlink(objects);
+    await rename(moved, objects);
+    assert.equal(await db.resumeCopy(id), 2);
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.deepEqual(await db.read(2), png);
+  } finally {
+    DatabaseSync.prototype.exec = exec;
     db.close();
   }
 });

@@ -1,6 +1,34 @@
 import { checkedBlob } from "./page-digest.ts";
+import type { HeldPage } from "./import-journal.ts";
 import type { Piece } from "./cabinet-store.ts";
 type Source = NonNullable<Piece["pdfSource"]>;
+
+// Holding a page can leave its PDF in the import journal after its last
+// visible render is removed. Offer a download without releasing that page.
+export function collectPdfOriginals(pages: Piece[], held: Record<string, HeldPage[]>) {
+  const originals = new Map<string, { source: Source; heldOnly: boolean }>();
+  const seen = new Set<object>();
+  function visit(page: Pick<Piece, "pdfSource" | "originals">, heldOnly: boolean) {
+    if (!page || seen.has(page)) return;
+    seen.add(page);
+    const source = page.pdfSource;
+    if (
+      source?.blob instanceof Blob &&
+      typeof source.name === "string" &&
+      typeof source.digest === "string" &&
+      !originals.has(source.digest)
+    )
+      originals.set(source.digest, { source, heldOnly });
+    if (Array.isArray(page.originals)) {
+      for (const child of page.originals) visit(child, heldOnly);
+    }
+  }
+  for (const page of pages) visit(page, false);
+  for (const rows of Object.values(held)) {
+    for (const row of rows) visit(row.input, true);
+  }
+  return originals;
+}
 
 export function walkPages(page: Piece, visit: (part: Piece) => void) {
   visit(page);

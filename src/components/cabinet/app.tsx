@@ -2142,7 +2142,7 @@ function ReadyCabinet() {
                 <RotateCcw size={18} />
               </button>
             )}
-            <BackupPanel disabled={folderBusy || importing || stitching} onRepair={(target: string) => {
+            <BackupPanel held={quarantined} disabled={folderBusy || importing || stitching} onRepair={(target: string) => {
               if (busy.current || !/^https?:\/\//i.test(target)) return;
               setShowImports(true);
               void runImport(target, [target], true);

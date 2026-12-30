@@ -139,3 +139,5 @@ A backup can faithfully preserve a page that was already damaged. Before restori
 PDF import can be stopped while loading a page or extracting text. When you delete the page holding the original PDF, Vitrine checks the receiving page before moving the attachment. If another tab changes that page, reload and review the book before trying again.
 
 Choose **Stop backup** while preparing or verifying a backup to cancel before download or restore. The current file read or checksum may take time to finish. Progress counts file parts, including hidden pages and originals. Wait for the final result before closing the panel. Once the download starts, use your browser’s download controls.
+
+**Cabinet backup → Original PDFs** includes PDFs whose last page is held for review. Save a copy there without releasing the page into the library. Refresh the tab first if another window changed held pages.

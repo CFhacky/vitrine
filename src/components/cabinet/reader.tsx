@@ -68,6 +68,7 @@ export function ReadView({
   const [settings, setSettings] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   const layout = useRef<HTMLSelectElement>(null);
+  const trimSlider = useRef<HTMLInputElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const scrollCursor = useRef<string | null>(null);
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
@@ -214,14 +215,15 @@ export function ReadView({
   }
 
   if (!current) return null;
+  // Keep the active zoom control in the focus order at either limit.
   const zoomButtons = (
     <div className="vr-zoom" role="group" aria-label="Page zoom">
       <button type="button" aria-label="Zoom out" aria-keyshortcuts="-" title="Zoom out (-)"
-        disabled={zoom === 100} onClick={() => magnify(zoom - 25)}><Minus /></button>
+        aria-disabled={zoom === 100} onClick={zoom === 100 ? undefined : () => magnify(zoom - 25)}><Minus /></button>
       <button type="button" aria-label={"Reset zoom · " + zoom + "%"} aria-keyshortcuts="0" title="Reset zoom (0)"
         onClick={() => magnify(100)}><span aria-live="polite">{zoom}%</span></button>
       <button type="button" aria-label="Zoom in" aria-keyshortcuts="= Plus" title="Zoom in (+)"
-        disabled={zoom === 400} onClick={() => magnify(zoom + 25)}><Plus /></button>
+        aria-disabled={zoom === 400} onClick={zoom === 400 ? undefined : () => magnify(zoom + 25)}><Plus /></button>
     </div>
   );
   const area = scrolling ? pieces.map((_, i) => i) : group;
@@ -268,7 +270,7 @@ export function ReadView({
         {canTrim ? (
           <div className="vr-trim">
             <label>Trim margins
-              <input type="range" min={0} max={MAX_READER_TRIM} step={1} value={prefs.trim}
+              <input ref={trimSlider} type="range" min={0} max={MAX_READER_TRIM} step={1} value={prefs.trim}
                 aria-label="Trim margins" aria-valuetext={prefs.trim + "% per edge"}
                 onChange={e => { setShowFull(false); change({ trim: Number(e.target.value) }); }} />
               <span>{prefs.trim}%</span>
@@ -279,7 +281,7 @@ export function ReadView({
                 <button aria-pressed={showFull} aria-keyshortcuts="T" onClick={() => setShowFull(!showFull)}>
                   Show full margins (T)
                 </button>
-                <button onClick={() => { setShowFull(false); change({ trim: 0 }); }}>Reset trim</button>
+                <button onClick={() => { trimSlider.current?.focus(); setShowFull(false); change({ trim: 0 }); }}>Reset trim</button>
               </div>
             </>}
           </div>
