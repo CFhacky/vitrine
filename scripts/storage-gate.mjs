@@ -38,8 +38,11 @@ export async function checkStorageGate(freshCabinet) {
     assert.match(await retry.evaluate(el =>
       document.getElementById(el.getAttribute("aria-describedby"))?.innerText), guidance);
   };
+  if (process.argv.includes("--newer-journal-upgrade"))
+    return blockedUpgrade(freshCabinet, check, stored, true);
   await blockedUpgrade(freshCabinet, check, stored);
   if (process.argv.includes("--blocked-upgrade")) return;
+  await blockedUpgrade(freshCabinet, check, stored, true);
   await damagedCheckpoints(freshCabinet);
   for (const name of ["vitrine", "vitrine-imports"]) {
     const page = await freshCabinet();
@@ -215,7 +218,7 @@ async function damagedCheckpoints(freshCabinet) {
 
 // Keep a real v1 writer open in a disposable peer. Closing it must leave
 // the old catalog intact until the keyboard user explicitly retries.
-async function blockedUpgrade(freshCabinet, check, stored) {
+async function blockedUpgrade(freshCabinet, check, stored, newerJournal = false) {
   const page = await freshCabinet();
   const context = page.context();
   try {
@@ -265,6 +268,20 @@ async function blockedUpgrade(freshCabinet, check, stored) {
       /Older versions cannot open.*untouched backup.*separate profile copy.*close this tab without upgrading/,
       "Upgrade this copy");
     await consent();
+    if (newerJournal) {
+      // A peer upgrades only the journal while the copy offer is visible.
+      await legacy.evaluate(async () => {
+        const db = await window.requestResult(indexedDB.open("vitrine-imports", 2));
+        db.close();
+      });
+      await page.keyboard.press("Enter");
+      await page.getByText(/needs a newer Vitrine/).waitFor();
+      await check(page, /needs a newer Vitrine.*Update the app.*same browser profile/);
+      await legacy.evaluate(() => window.release());
+      assert.deepEqual(await stored(page), before);
+      console.log("PASS newer journal refused keyboard upgrade, v1 cabinet still opens and preferences are intact.");
+      return;
+    }
     // Leave the offer without accepting. The previous build can still open
     // its v1 stores and the next visit must ask again.
     await page.keyboard.press("Escape");

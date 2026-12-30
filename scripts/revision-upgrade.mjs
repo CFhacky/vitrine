@@ -232,24 +232,73 @@ try {
   await assert.rejects(removed.evaluate(() => window.library.upgradeCopiedCabinet()));
   assert.equal(await removed.evaluate(async () => (await indexedDB.databases()).length), 0);
   await removed.close();
-  const journal = await open("future-journal");
-  await journal.evaluate(async () => {
-    await window.seed(1);
-    const req = indexedDB.open("vitrine-imports", 2);
-    await new Promise((resolve, reject) => {
-      req.onsuccess = resolve;
-      req.onerror = () => reject(req.error);
+  // Match startup order: the cabinet prompts first. A later explicit
+  // upgrade must check the journal before committing a new cabinet version.
+  for (const kind of ["future-journal", "wrong-journal", "valid-journal"]) {
+    const journal = await open(kind);
+    await journal.evaluate(async (kind) => {
+      await window.seed(1);
+      const req = indexedDB.open("vitrine-imports", kind === "future-journal" ? 2 : 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore("jobs", { keyPath: kind === "wrong-journal" ? "name" : "url" }).add({
+          name: "Original",
+          url: "saved",
+        });
+        db.createObjectStore("quarantine", { keyPath: "id" });
+      };
+      await new Promise((resolve, reject) => {
+        req.onsuccess = resolve;
+        req.onerror = () => reject(req.error);
+      });
+      req.result.close();
+    }, kind);
+    const before = await journal.evaluate(() => window.inspect());
+    assert.equal(await journal.evaluate(() => window.attempt()), "prompt");
+    const result = await journal.evaluate(async () => {
+      const api = window.library;
+      try {
+        await api.upgradeCopiedCabinet();
+        return "upgraded";
+      } catch (error) {
+        return error instanceof api.NewerVersionRequired ? "newer" : error.message;
+      }
     });
-    req.result.close();
-  });
-  const before = await journal.evaluate(() => window.inspect());
-  await assert.rejects(
-    journal.evaluate(() => window.library.readyImportJournal()),
-    /newer Vitrine/i,
+    if (kind === "valid-journal") {
+      assert.equal(result, "upgraded");
+      assert.equal(await journal.evaluate(() => window.oldWriter()), "VersionError");
+    } else {
+      assert.equal(
+        result,
+        kind === "future-journal"
+          ? "newer"
+          : "Unrecognized import journal. Keep the original and check your backup.",
+      );
+      assert.deepEqual(await journal.evaluate(() => window.inspect()), before);
+      assert.equal(await journal.evaluate(() => window.oldWriter()), "accepted");
+    }
+    const retained = await journal.evaluate(async () => {
+      const request = (req) =>
+        new Promise((resolve, reject) => {
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      const db = await request(indexedDB.open("vitrine-imports"));
+      try {
+        return [db.version, await request(db.transaction("jobs").objectStore("jobs").getAll())];
+      } finally {
+        db.close();
+      }
+    });
+    assert.deepEqual(retained, [
+      kind === "future-journal" ? 2 : 1,
+      [{ name: "Original", url: "saved" }],
+    ]);
+    await journal.close();
+  }
+  console.log(
+    "PASS cabinet-first upgrades preserve valid jobs and leave v1 readable for incompatible journals.",
   );
-  assert.equal(await journal.evaluate(() => window.attempt()), "refused");
-  assert.deepEqual(await journal.evaluate(() => window.inspect()), before);
-  await journal.close();
   console.log(
     "PASS rejected unknown versions and incompatible schemas without an upgrade or row changes.",
   );

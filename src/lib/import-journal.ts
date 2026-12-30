@@ -61,14 +61,45 @@ const session = new AbortController();
 export const storageSession = session.signal;
 
 export class UpgradeRequired extends Error {}
+export class NewerVersionRequired extends Error {
+  constructor() {
+    super("This library needs a newer Vitrine. Update the app before reloading this address in the same browser profile.");
+  }
+}
 
 // An outdated session stays closed. Use a separate, short-lived connection
 // only after the user elects to upgrade a disposable copy. Never create a
 // missing cabinet or grant the old editor permission to write again.
 export async function upgradeCopiedCabinet() {
   if (!(storageSession.reason instanceof UpgradeRequired)) throw Error("No upgrade pending.");
-  const db = await connectLibrary("vitrine", () => {}, new AbortController());
-  db.close();
+  // Startup stops at the cabinet prompt before it opens the journal. Pin
+  // an existing journal for the upgrade. An absent journal must stay absent.
+  const controller = new AbortController();
+  let absent = false;
+  const journal = await connectLibrary("vitrine-imports", (_db, tx) => {
+    absent = true;
+    tx.abort();
+  }, controller).catch(error => {
+    if (absent && error?.name === "AbortError") return;
+    throw error;
+  });
+  try {
+    if (journal) {
+      const names = ["jobs", "quarantine"];
+      const invalid = () => Error("Unrecognized import journal. Keep the original and check your backup.");
+      if (journal.objectStoreNames.length !== 2 ||
+          !names.every(name => journal.objectStoreNames.contains(name))) throw invalid();
+      const tx = journal.transaction(names);
+      for (const name of names) {
+        const store = tx.objectStore(name);
+        if (store.autoIncrement || store.keyPath !== (name === "jobs" ? "url" : "id")) throw invalid();
+      }
+    }
+    const db = await connectLibrary("vitrine", () => {}, controller);
+    db.close();
+  } finally {
+    journal?.close();
+  }
 }
 
 export function openLibraryDatabase(
@@ -80,7 +111,7 @@ export function openLibraryDatabase(
 
 function connectLibrary(
   name: "vitrine" | "vitrine-imports",
-  initialize: (db: IDBDatabase) => void,
+  initialize: (db: IDBDatabase, tx: IDBTransaction) => void,
   controller: AbortController,
 ): Promise<IDBDatabase> {
   const signal = controller.signal;
@@ -111,7 +142,7 @@ function connectLibrary(
     request.onupgradeneeded = (event) => {
       const db = request.result;
       if (signal.aborted) return request.transaction!.abort();
-      if (!event.oldVersion) initialize(db);
+      if (!event.oldVersion) initialize(db, request.transaction!);
       if (cabinet) {
         // Refuse an incomplete or experimental database. Creating missing
         // stores here would hide corruption behind an empty collection.
@@ -131,7 +162,7 @@ function connectLibrary(
     };
     request.onerror = () => {
       if (request.error?.name === "VersionError")
-        controller.abort(Error("This library needs a newer Vitrine. Update the app before reloading this address in the same browser profile."));
+        controller.abort(new NewerVersionRequired());
       reject(signal.reason ?? request.error);
     };
     request.onsuccess = () => {
