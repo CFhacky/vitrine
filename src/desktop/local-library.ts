@@ -601,6 +601,10 @@ export async function openLocalLibrary(
     return {
       ingest,
       list,
+      isCurrentCopy(name: string, revision: number, digest: string) {
+        const row = latest.get(name);
+        return row?.revision === revision && row.mode === "copy" && row.digest === digest;
+      },
       read,
       queueCopy,
       pendingCopies,

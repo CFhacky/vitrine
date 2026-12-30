@@ -33,8 +33,8 @@ try {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
-    import {Toaster} from "sonner";
-    createRoot(document.getElementById("root")!).render(<><CabinetApp/>${largeHistory ? "<Toaster/>" : ""}</>);
+    import {CabinetNotifications} from "../src/components/cabinet/notifications";
+    createRoot(document.getElementById("root")!).render(<><CabinetApp/>${largeHistory ? "<CabinetNotifications/>" : ""}</>);
   `,
   );
   await writeFile(
@@ -1064,6 +1064,7 @@ async function checkProgress({ freshCabinet, seed, button, errors }) {
 // A bookmark grows progress by only a few characters. Fill the last block
 // down to one character and observe the browser's own write refusal.
 async function checkQuotaRetry(page, button) {
+  await page.setViewportSize({ width: 320, height: 480 });
   await page.evaluate(() => {
     const block = "x".repeat(256 * 1024);
     const put = (key, value) => {
@@ -1107,6 +1108,32 @@ async function checkQuotaRetry(page, button) {
   });
   assert.deepEqual(refused, ["QuotaExceededError", true]);
   await page.getByText("Reading progress is only in this tab. Check browser storage and turn a page to retry before closing.", {exact:true}).waitFor();
+  // Check hit targets while the warning is still on screen. The user may
+  // turn a page to retry without first dismissing the message.
+  const warning = page.locator('[data-sonner-toast][data-mounted="true"]');
+  await warning.hover();
+  assert.ok(await warning.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 &&
+      rect.bottom <= document.querySelector(".vr footer").getBoundingClientRect().top &&
+      el.scrollWidth <= el.clientWidth;
+  }), "Warning clips or covers the reader footer");
+  const controls = page.locator(".vr footer button, .vr footer input");
+  assert.ok(await controls.evaluateAll(items => items.length >= 3 && items.every(item => {
+    const rect = item.getBoundingClientRect();
+    return item.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+  })), "Warning blocks a reader control");
+  const dismiss = button(warning, "Close toast");
+  assert.ok(await dismiss.evaluate(el => el.offsetWidth >= 32 && el.offsetHeight >= 32));
+  await button(page, "Bookmark").focus();
+  await page.keyboard.press("Alt+KeyT");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  assert.ok(await dismiss.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Enter");
+  await warning.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.closest(".vr"));
+  console.log("PASS 320 px progress warning leaves the footer usable and returns keyboard focus to the reader.");
   await button(page, "Next page").click();
   await page.getByText("2 of 6", { exact: true }).waitFor();
   await page.getByText("Reading progress saved.", {exact:true}).waitFor();

@@ -1,89 +1,10 @@
 // VITRINE_BROWSER=chromium node --experimental-strip-types scripts/offline-book-browser.mjs
-// Test only. A disposable about:blank page receives pixels by ordinal,
-// without a native shell, file URLs, HTTP server or persistent registration.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { build } from "vite";
 import { fileURLToPath } from "node:url";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { openLocalLibrary } from "../src/desktop/local-library.ts";
-import { openOfflineBook } from "../src/desktop/offline-book.ts";
-import { launchFixtureBrowser } from "./fixture-browser.mjs";
+import { withOfflineFixture } from "./offline-fixture.mjs";
 
-const root = await mkdtemp(join(tmpdir(), "vitrine-offline-fixture-"));
-const source = join(root, "source"),
-  storage = join(root, "managed");
-let browser, book;
-try {
-  browser = await launchFixtureBrowser();
-  const page = await browser.newPage({ offline: true });
-  let requests = 0;
-  page.on("request", () => requests++);
-  await page.route("**/*", (route) => route.abort());
-  const [red, blue, wide] = (
-    await page.evaluate(() => {
-      const canvas = document.createElement("canvas");
-      canvas.width = 3;
-      canvas.height = 2;
-      const ctx = canvas.getContext("2d");
-      return ["red", "blue", "lime"].map((color) => {
-        if (color === "lime") {
-          canvas.width = 8192;
-          canvas.height = 4;
-        }
-        ctx.fillStyle = color;
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        return canvas.toDataURL("image/png").split(",")[1];
-      });
-    })
-  ).map((data) => Buffer.from(data, "base64"));
-
-  await mkdir(source);
-  await mkdir(storage);
-  await writeFile(join(source, "private-2.png"), red);
-  await writeFile(join(source, "private-3.png"), blue);
-  await writeFile(join(source, "private-10.png"), blue);
-  await writeFile(join(source, "private-11.png"), wide);
-  const writer = await openLocalLibrary(storage, source);
-  try {
-    await writer.ingest(["private-10.png", "private-2.png", "private-11.png"], "copy");
-    await writer.ingest(["private-3.png"], "reference");
-  } finally {
-    writer.close();
-  }
-  await rm(source, { recursive: true });
-  book = await openOfflineBook(storage);
-  assert.deepEqual(
-    book.pages.map((p) => p.requiresSource),
-    [false, true, false, false],
-  );
-
-  // Only this top frame, only one numeric ordinal. No arbitrary paths,
-  // revision IDs, host exceptions or encoded filesystem metadata.
-  let closeDuringRead = false;
-  await page.exposeBinding("readFixturePage", async ({ frame }, ...args) => {
-    const [n] = args;
-    if (
-      frame !== page.mainFrame() ||
-      frame.url() !== "about:blank" ||
-      args.length !== 1 ||
-      !Number.isSafeInteger(n) ||
-      n < 1 ||
-      n > book.pages.length
-    )
-      return { error: "invalid" };
-    if (book.pages[n - 1].requiresSource) return { error: "offline" };
-    try {
-      const pending = book.read(n);
-      if (closeDuringRead) book.close();
-      const { mime, bytes } = await pending;
-      return { mime, data: bytes.toString("base64") };
-    } catch {
-      return { error: "unavailable" };
-    }
-  });
+await withOfflineFixture(async (page, fixture) => {
   const bundle = await build({
     configFile: false,
     logLevel: "error",
@@ -128,14 +49,7 @@ try {
       window.stats.live = live.size;
     };
     window.screenState = () => [canvas.width, canvas.height, ...ctx.getImageData(2, 1, 1, 1).data];
-    window.reader = window.renderer.createOfflineRenderer(canvas, async (ordinal) => {
-      const response = await window.readFixturePage(ordinal);
-      if (response.error) throw Error(response.error);
-      if (Object.keys(response).sort().join() !== "data,mime" || response.mime !== "image/png")
-        throw Error("Unexpected fixture response");
-      const bytes = Uint8Array.from(atob(response.data), (char) => char.charCodeAt(0));
-      return new Blob([bytes], { type: response.mime });
-    });
+    window.reader = window.renderer.createOfflineRenderer(canvas, window.fixtureBlob);
     window.viewPage = async (ordinal) => {
       try {
         await window.reader.show(ordinal);
@@ -185,17 +99,15 @@ try {
   assert.deepEqual(turns.stats, { peak: 1, live: 0, decoded: 5 });
   await page.evaluate(() => window.reader.cancel());
   assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
-  const digest = createHash("sha256").update(red).digest("hex");
-  await writeFile(join(storage, "objects", digest), blue);
+  await fixture.damage();
   assert.deepEqual(await view(1), { error: "unavailable" });
   assert.deepEqual(await view(3), [3, 2, 0, 0, 255, 255]);
   // Close the catalog during an actual disk read. No bytes may arrive.
-  closeDuringRead = true;
+  fixture.closeOnRead();
   assert.deepEqual(await view(3), { error: "unavailable" });
-  closeDuringRead = false;
-  book = await openOfflineBook(storage);
+  await fixture.reopen();
   await delayDecode(3);
-  book.close();
+  fixture.close();
   const cancelled = await page.evaluate(async () => {
     window.reader.dispose();
     window.releaseDecode();
@@ -207,12 +119,7 @@ try {
     { peak: 1, live: 0, decoded: 7 },
   ]);
   assert.deepEqual(await view(3), { error: "Offline renderer closed." });
-  assert.equal(requests, 0);
-  console.log(
-    "PASS disconnected page pixels, reference gap, frame and ordinal validation, damage isolation, rapid turns, bitmap release, late read and decode cancellation, zero requests.",
-  );
-} finally {
-  book?.close();
-  await browser?.close();
-  await rm(root, { recursive: true, force: true, maxRetries: 4 });
-}
+});
+console.log(
+  "PASS disconnected page pixels, reference gap, frame and ordinal validation, damage isolation, rapid turns, bitmap release, late read and decode cancellation, zero requests.",
+);
