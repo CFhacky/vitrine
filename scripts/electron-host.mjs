@@ -284,6 +284,11 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
         }
         const initial = phase === "trial-resume" ? next : first;
         await painted(initial);
+        const linked = book.pages.findIndex((page) => page.requiresSource) + 1;
+        if (linked) {
+          assert.equal(await inspect(`window.readFixturePage(${linked})`), null);
+          assert.equal(book.resume().ordinal, initial);
+        }
         assert.deepEqual(reads, [initial]);
         if (phase === "trial-first") {
           await inspect(

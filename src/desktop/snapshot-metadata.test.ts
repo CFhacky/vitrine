@@ -109,3 +109,87 @@ test("inventory follows revision keys in readable snapshots with no implicit his
     original.close();
   }
 });
+
+// node:sqlite replaces a malformed 0xff byte with U+FFFD when returning TEXT.
+// The real UTF-8 spelling EF BF BD must still be a valid, distinct filename.
+const literal = "\uFFFD.png";
+const malformed = "CAST(X'FF2E706E67' AS TEXT)";
+
+test("invalid UTF-8 cannot alias a reference during reading, backup or v1 migration", async (t) => {
+  const { source, store, dest, png } = await fixture(t);
+  await writeFile(join(source, literal), png);
+  const db = await openLocalLibrary(store, source);
+  const peer = new DatabaseSync(join(store, "catalog.sqlite"));
+  try {
+    try {
+      await db.ingest([literal], "reference");
+      assert.deepEqual(await db.read(2), png);
+      peer.exec(`UPDATE history SET name=${malformed} WHERE revision=2`);
+      assert.throws(() => db.list(), /invalid offline catalog entry/i);
+      await assert.rejects(db.read(2), /invalid catalog entry/i);
+      await assert.rejects(db.snapshot(dest), /snapshot revision/i);
+    } finally {
+      db.close();
+    }
+    peer.exec("DROP TABLE source_binding; PRAGMA user_version=1");
+    await assert.rejects(
+      openLocalLibrary(store, source).then((v) => v.close()),
+      /v1 source/i,
+    );
+    assert.equal(peer.prepare("PRAGMA user_version").get()?.user_version, 1);
+    peer.prepare("UPDATE history SET name=? WHERE revision=2").run(literal);
+    const retry = await openLocalLibrary(store, source);
+    try {
+      assert.deepEqual(await retry.read(2), png);
+      assert.equal(peer.prepare("PRAGMA user_version").get()?.user_version, 2);
+    } finally {
+      retry.close();
+    }
+  } finally {
+    peer.close();
+  }
+});
+
+test("invalid UTF-8 cannot consume a queued copy through an existing replacement character", async (t) => {
+  const { source, store, dest, png } = await fixture(t);
+  await writeFile(join(source, literal), png);
+  const db = await openLocalLibrary(store, source);
+  const peer = new DatabaseSync(join(store, "catalog.sqlite"));
+  try {
+    const id = await db.queueCopy([literal]);
+    peer.exec(`UPDATE copy_queue SET id=${malformed}`);
+    assert.throws(() => db.pendingCopies(), /invalid queued copy/i);
+    await assert.rejects(db.snapshot(dest), /snapshot queue/i);
+    peer.prepare(`UPDATE copy_queue SET id=?,name=${malformed}`).run(id);
+    await assert.rejects(db.resumeCopy(id), /invalid queued copy/i);
+    assert.ok(db.hasPendingCopy(id));
+    assert.equal(db.list().length, 1);
+    await assert.rejects(db.snapshot(dest), /snapshot queue/i);
+    peer.prepare("UPDATE copy_queue SET name=?").run(literal);
+    assert.equal(await db.resumeCopy(id), 1);
+    assert.deepEqual(await db.read(2), png);
+  } finally {
+    peer.close();
+    db.close();
+  }
+});
+
+test("malformed input cannot cancel a real job with a literal replacement character", async (t) => {
+  const { source, store } = await fixture(t);
+  const db = await openLocalLibrary(store, source);
+  const peer = new DatabaseSync(join(store, "catalog.sqlite"));
+  try {
+    await db.queueCopy(["a.png"]);
+    peer.prepare("UPDATE copy_queue SET id=?").run("\uFFFD");
+    for (const bad of ["\uD800", "\uDC00"]) {
+      assert.throws(() => db.hasPendingCopy(bad), /invalid queued copy/i);
+      assert.throws(() => db.cancelCopy(bad), /invalid queued copy/i);
+      await assert.rejects(db.resumeCopy(bad), /invalid queued copy/i);
+    }
+    assert.equal(db.hasPendingCopy("\uFFFD"), true);
+    assert.equal(db.cancelCopy("\uFFFD"), 1);
+  } finally {
+    peer.close();
+    db.close();
+  }
+});

@@ -6,6 +6,12 @@ Extract this branch into its own folder. With Node 22.16 and npm installed, run 
 
 This preview opens a separate browser origin. An empty collection on first launch is expected. Your old library remains at its existing address in the original browser profile. Do not point the preview at a live cabinet. Use sample files or a copy.
 
+### Optional offline checkout check
+
+From the checkout in PowerShell or a Linux shell, run `node --no-warnings scripts/desktop-preflight.mjs`. It uses an in-memory SQLite database and reads only project package metadata and file information. It does not install dependencies, load add-ons, start a server or open a cabinet. Electron is optional.
+
+Look for `"ok":true` and exit code 0. A false `runtime` means the Node version or required APIs need attention. Use Node 22.16 or later. The `build` and `bindings` lists flag missing files, unexpected entries and version mismatches. A fresh checkout can report missing packages before setup. Windows checks the MSVC packages for the current Node architecture. Linux lists GNU and musl separately and accepts either complete set. Actual binary compatibility, drive permissions and startup still need separate tests.
+
 ## What to try
 
 1. Import a chapter or local pictures. Look for failed chapters in **Incomplete imports**. Choose **Retry** beside the chapter to request missing images. Held for review lets you inspect and restore suspected credits.
@@ -249,6 +255,7 @@ These checks generate disposable data. The first two commands exercise browser w
 - Run `VITRINE_BROWSER=chromium npm run test:recovery` for a separate recovery drill. Repeat with `firefox` and `webkit`. The fixtures check restored and repeated queue items, stale tabs, interrupted restoration on startup, repeated profile restarts, repaired originals and stitch history. The regular Chromium suite also interrupts a queued chapter during a storage upgrade and verifies the missing pages after restart.
 - Run `VITRINE_BROWSER=chromium VITRINE_VISUAL_PAGES=512 npm run test:reader` for the reader checks. Select `firefox` or `webkit` for the other Playwright engines. The quota case fills only an isolated browser profile. It checks the failure message, frees space and verifies the bookmark and reading position after reload.
 - Run `node --test scripts/electron-bundle.test.mjs` on Linux to check that the fixture rejects extra files, linked files and modified code. This test runs without Electron.
+- Run `node --experimental-strip-types scripts/native-worker-bundle.mjs` on Linux with Node 22.16 or later. Add an absolute Electron executable path to repeat the worker check in Electron's Node runtime. The drill stages two synthetic pages, rejects an incomplete bundle, moves the read-only command and worker files to a Unicode path with spaces, then resumes copying. After the worker exits it disconnects the source and checks the saved bytes in reading order.
 - With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a read-only app directory containing only `main.cjs`, `preload.cjs`, `index.html` and `reader.js`. Profiles, test images, catalogs and recovery files stay in a separate temporary directory. The launcher checks the four files and their SHA-256 hashes after each launch.
   - The first process copies synthetic pages, records a linked page and removes its source. It checks offline reading, interrupted work, damage and retry.
   - Two fresh profiles then verify a moved snapshot without the original catalog, save a bookmark and resume at the expected chapter and pixel. The launcher removes both temporary directories on exit.

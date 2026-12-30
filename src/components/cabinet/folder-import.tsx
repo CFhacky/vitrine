@@ -14,6 +14,7 @@ import {
   type FolderFile,
 } from "@/lib/folder-import";
 import { Button } from "./button";
+import { dialogFocus } from "./dialog-focus";
 
 type Stage = "idle" | "planning" | "preview" | "checking" | "saving" | "done";
 function errorText(error: unknown) {
@@ -40,6 +41,7 @@ export function FolderImport({
   const opener = useRef<HTMLButtonElement | null>(null);
   const actions = useRef<HTMLDivElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
+  const problem = useRef<HTMLParagraphElement>(null);
   const [stopping, setStopping] = useState(false);
   const [done, setDone] = useState(0);
   const busy = stage === "planning" || stage === "checking" || stage === "saving";
@@ -58,13 +60,29 @@ export function FolderImport({
   const previous = useRef(stage);
   useLayoutEffect(() => {
     if (stage === "saving") status.current?.focus();
-    if (
-      stage === "checking" ||
-      stage === "done" ||
-      (stage === "preview" && (previous.current === "checking" || previous.current === "saving"))
-    ) {
-      const selector = stage === "preview" ? "button:last-child" : "button:first-child";
-      actions.current?.querySelector<HTMLButtonElement>(selector)?.focus();
+    if (stage === "checking" || stage === "done") actions.current?.querySelector("button")?.focus();
+    if (stage === "preview") {
+      const retry =
+        previous.current === "checking" || previous.current === "saving"
+          ? actions.current?.querySelector<HTMLButtonElement>("button:last-child")
+          : null;
+      const feedback = problem.current ?? status.current;
+      const panel = feedback?.closest('[role="dialog"]');
+      // Keep retry focused when both fit. On short screens, show the
+      // reason the import stopped first, then Tab to the actions.
+      if (
+        feedback?.textContent &&
+        panel &&
+        (!retry ||
+          retry.getBoundingClientRect().bottom - feedback.getBoundingClientRect().top >
+            panel.clientHeight)
+      ) {
+        feedback.focus();
+        feedback.scrollIntoView({ block: "start" });
+      } else {
+        retry?.focus();
+        if (feedback?.textContent) feedback.scrollIntoView({ block: "nearest" });
+      }
     }
     previous.current = stage;
   }, [stage]);
@@ -222,6 +240,7 @@ export function FolderImport({
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60" />
           <Dialog.Content
+            {...dialogFocus}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
               const target = opener.current;
@@ -234,7 +253,7 @@ export function FolderImport({
               event.stopPropagation();
               event.preventDefault();
             }}
-            className="fixed inset-x-[min(0.75rem,12px)] top-1/2 z-50 mx-auto flex max-h-[92dvh] overflow-y-auto max-w-2xl -translate-y-1/2 flex-col gap-4 rounded-lg bg-surface p-[min(1rem,16px)] text-fg shadow-xl wrap-anywhere sm:p-6"
+            className="fixed inset-x-[min(0.75rem,12px)] top-1/2 z-50 mx-auto flex max-h-[92dvh] overflow-y-auto max-w-2xl -translate-y-1/2 flex-col gap-[min(1rem,16px)] rounded-lg bg-surface p-[min(1rem,16px)] text-fg shadow-xl wrap-anywhere sm:p-6"
           >
             <div className="flex items-start justify-between gap-2">
               <div>
@@ -398,7 +417,7 @@ export function FolderImport({
               )
             )}
             {issue && (
-              <p className="break-words text-danger" role="alert">
+              <p ref={problem} tabIndex={-1} className="break-words text-danger" role="alert">
                 {issue}
               </p>
             )}

@@ -6,7 +6,9 @@ import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep, isAbsolute } from "node:path";
 import {
+  checkCatalogPin,
   openLocalLibrary,
+  pinCatalog,
   selectionPaths,
   verifyRecoverySnapshot,
 } from "../src/desktop/local-library.ts";
@@ -115,34 +117,29 @@ function pendingCounts(db) {
 }
 
 async function resume(input, directory) {
+  const pin = pinCatalog(directory);
   const source = await realpath(input);
-  const catalog = join(directory, "catalog.sqlite");
-  const before = await lstat(catalog, { bigint: true });
-  const results = await runQueuedCopies({ directory, source }, signal, (event) => {
+  const results = await runQueuedCopies({ directory, source, pin }, signal, (event) => {
     if (event.state !== "preparing" || event.pages === event.total || event.pages % 32 === 0)
       output(event);
   });
   // A storage failure stops the worker before it visits the remaining
   // jobs. Report the actual queue, including requests added during the run.
-  const db = await openLocalLibrary(directory, undefined, "resume");
-  let counts;
+  const db = await openLocalLibrary(directory, undefined, "resume", undefined, pin);
   try {
-    counts = pendingCounts(db);
+    const counts = pendingCounts(db);
+    signal.throwIfAborted();
+    checkCatalogPin(directory, pin);
+    output({
+      state: "finished",
+      saved: results.reduce((n, r) => n + r.pages, 0),
+      pending: counts.pendingJobs,
+      ...counts,
+    });
+    if (counts.pendingJobs) process.exitCode = 1;
   } finally {
     db.close();
   }
-  signal.throwIfAborted();
-  // A disconnected volume may have been replaced by another valid catalog.
-  const after = lstatSync(catalog, { bigint: true });
-  if (before.dev !== after.dev || before.ino !== after.ino)
-    throw new Guidance("Catalog changed. Check the original catalog before resuming.");
-  output({
-    state: "finished",
-    saved: results.reduce((n, r) => n + r.pages, 0),
-    pending: counts.pendingJobs,
-    ...counts,
-  });
-  if (counts.pendingJobs) process.exitCode = 1;
 }
 
 async function transfer(db, directory, name, title) {

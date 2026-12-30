@@ -149,6 +149,11 @@ for (const [label, change] of [
   ["impossible dimensions", "UPDATE history SET width=-1 WHERE mode='reference'"],
   ["oversized dimensions", "UPDATE history SET width=8000,height=8000 WHERE mode='reference'"],
   ["nonpositive revision", "UPDATE history SET revision=0 WHERE mode='reference'"],
+  [
+    "malformed reference encoding",
+    "UPDATE history SET name=CAST(X'FF2E706E67' AS TEXT) WHERE mode='reference'",
+  ],
+  ["malformed queue encoding", "UPDATE copy_queue SET id=CAST(X'FF' AS TEXT)"],
   ["NUL in reference name", "UPDATE history SET name=name||char(0)||'x' WHERE mode='reference'"],
   ["NUL in managed digest", "UPDATE history SET digest=digest||char(0)||'x' WHERE mode='copy'"],
   ["NUL in storage mode", "UPDATE history SET mode=mode||char(0)||'x' WHERE mode='reference'"],

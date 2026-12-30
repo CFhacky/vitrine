@@ -67,11 +67,12 @@ try {
   }
   assert.equal(version(root), 1);
 
-  async function inspect(library) {
+  async function inspect(library, connected = true) {
     try {
       assert.deepEqual(await library.read(1), a);
       assert.deepEqual(await library.read(2), b);
-      assert.deepEqual(await library.read(3), a);
+      if (connected) assert.deepEqual(await library.read(3), a);
+      else await assert.rejects(library.read(3), /source volume unavailable/i);
       assert.equal(library.list().length, 2);
     } finally {
       library.close();
@@ -100,11 +101,36 @@ try {
   await assert.rejects(old.openLocalLibrary(root, input), /Unsupported desktop catalog version/);
   await inspect(await openLocalLibrary(root, input));
 
+  // This v1 build rejects v2 before enabling WAL. Earlier implementations
+  // could invalidate a receipt even when refusing the newer schema.
+  const current = await openLocalLibrary(root);
+  let upgraded;
+  try {
+    upgraded = await current.snapshot(dest);
+  } finally {
+    current.close();
+  }
+  const refused = join(scratch, "refused");
+  await cp(upgraded.directory, refused, { recursive: true });
+  await assert.rejects(old.openLocalLibrary(refused, input), /Unsupported desktop catalog version/);
+  assert.deepEqual(await verifyRecoverySnapshot(refused, upgraded.catalogDigest), expected);
+
   // Restore to a different directory. Keep the preserved copy detached.
   const restored = join(scratch, "rollback");
   await cp(directory, restored, { recursive: true });
   assert.deepEqual(await verifyRecoverySnapshot(restored, catalogDigest), expected);
+  await inspect(await old.openLocalLibrary(restored, join(scratch, "disconnected")), false);
+  assert.deepEqual(await verifyRecoverySnapshot(restored, catalogDigest), expected);
   await inspect(await old.openLocalLibrary(restored, input));
+  // Reconnecting enables WAL on the working copy even without an import.
+  assert.notEqual(hash(await readFile(join(restored, "catalog.sqlite"))), catalogDigest);
+  await assert.rejects(
+    verifyRecoverySnapshot(restored, catalogDigest),
+    /saved digest|recovery files/i,
+  );
+  console.log(
+    "PASS Disconnected v1 reads and v2 refusal kept receipts valid. Reconnecting v1 changed the working copy.",
+  );
   assert.equal(version(restored), 1);
   await inspect(await openLocalLibrary(restored, input));
   assert.equal(version(restored), 2);
