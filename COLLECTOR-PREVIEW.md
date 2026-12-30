@@ -299,6 +299,16 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.
 
+To include the last confirmed page from a managed reading trial, use the separate command below. For the Linux trial below, close the reader and supply the recovered subdirectory of ReaderTrial. Use managed images only. The ordinary transfer omits progress.
+
+```
+node --experimental-strip-types scripts/native-import.mjs transfer-position ReaderTrial/recovered Trial-with-position.vitrine "Sample series"
+```
+
+Open the file in this build of Vitrine. Restore into an empty disposable profile and use **Resume**. Only that page counts as seen. The transfer preserves any existing reading list, bookmarks and display preferences. A missing or outdated position stops the command. Confirm the page in the trial first or use an ordinary transfer. Older preview builds may ignore the position. Keep the native copy until you have checked the page and chapter.
+
+For the synthetic handoff test, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/book-browser.mjs --native-position`. It checks the selected pixel after transfer and the reading position after another profile restores a full and incremental pair.
+
 The commands run locally and stop when the requested operation finishes. They do not install a service or prompt for drive access. Use only test copies here. Keep paths and titles out of shared terminal logs and shell history.
 
 ### Index a folder in place
@@ -402,6 +412,8 @@ node --experimental-strip-types scripts/electron-reader.mjs /absolute/path/to/el
 
 The launcher verifies the snapshot, copies the catalog and managed images to a private temporary folder, then verifies the copy. Allow temporary space for the full managed collection. Reading starts at the first current managed page. Linked pages need the original drive. **The session’s reading position is temporary.** Close preview removes the working copy on a normal exit. A host crash may leave a private temporary folder.
 
+On Linux, `--preview` prints a random temporary staging ID before copying. If the launcher dies during that copy, run `node scripts/reader-stage.mjs vitrine-electron-XXXXXX` with the exact ID and the same temporary directory. This read-only check reports the number and size of staged image files. It inspects only that folder, stops after 65,536 images and refuses unfamiliar layouts or a visible owner process. It cannot assess a session that already started the reader. A missing process alone does not prove a copy is abandoned. Keep the original backup. Only remove a temporary copy you independently recognize after all associated processes have closed. Leave uncertain folders intact.
+
 For an automated Linux check, substitute `--check-snapshot`. It opens offscreen, checks the first available page reached the canvas and closes. For generated input use `node --experimental-strip-types scripts/reader-session-check.mjs /absolute/path/to/electron`. Windows and the visible window still need hands-on testing.
 
 
@@ -414,6 +426,20 @@ To reproduce the placement check run `python scripts/jpeg-publication.py` with P
 ### Migration checks
 
 To test migration, run `node scripts/profile-roundtrip.mjs ../older` and `node --experimental-strip-types scripts/backup-compatibility.mjs ../older`. Use a trusted version 1 source checkout with dependencies and scripts/restore-fixture.ts, such as 453f662. Never supply a browser profile. Run `node scripts/revision-upgrade.mjs` for interruption tests. The React keyboard fixture runs with `node scripts/audit-browser.mjs --storage-gate --blocked-upgrade`.
+
+### Keep a position in a separate Linux trial
+
+Choose a trusted, closed test snapshot and a new folder outside the backup and any live catalog. Allow space for a full copy. Create it once, then use the second command on each launch.
+
+```sh
+node --experimental-strip-types scripts/reader-trial.mjs "Backups/vitrine-snapshot-EXAMPLE" SAVED_DIGEST "ReaderTrial"
+node --experimental-strip-types scripts/electron-reader.mjs /absolute/path/to/electron --trial "ReaderTrial"
+```
+
+Each launch verifies the trial’s catalog and managed images. The reader opens the catalog read-only and keeps a progress marker and lock beside it. The Electron profile stays temporary. The launcher accepts only the initialized working folder. A copied folder or a newly mounted filesystem may fail the identity check. Keep the original backup and its digest. If setup stops, preserve the partial folder and retry with a fresh destination. Do not edit the receipts.
+
+For a disposable two-launch check, run `node --experimental-strip-types scripts/reader-trial-check.mjs /absolute/path/to/electron`. It generates three images, disconnects the source and verifies that the next launch paints the saved page after a linked gap.
+
 
 ## Check the first browser database
 

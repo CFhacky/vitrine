@@ -54,7 +54,8 @@ export async function exerciseInterruptions(page, load, count) {
           imageUrl: "",
           host: "",
           shelfId: "unsorted",
-          order: getCabinetSnapshot().pieces.length,
+          // Order is dense within one shelf. The peer-title fixture uses another.
+          order: getCabinetSnapshot().pieces.filter(row => row.shelfId === "unsorted").length,
         });
         const current = () => getCabinetSnapshot().pieces.find((row) => row.id === original.id);
         // A genuine repair creates a new revision with a retained original.

@@ -70,6 +70,14 @@
 }
 
 .vs-print { grid-template-columns:1.4fr 1fr 1fr; }
+/* Native selects truncate long options. Keep the full choice alongside
+   narrow fields without repeating the value in the accessible label. */
+.vs-print label { container: print-field / inline-size; }
+.vs-print label > span { display:none; }
+@container print-field (width < 14rem) {
+  .vs-print label > span { display:block; overflow-wrap:anywhere; font-size:.875rem; color:var(--color-muted); }
+  .vs-print select:has(+ span) { scroll-margin-block:1.8rem 3.5rem; }
+}
 @media(max-width:700px) {
   .vs-print { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .vs-print label:first-child { grid-column:1/-1; }

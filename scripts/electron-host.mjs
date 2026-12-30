@@ -1,5 +1,6 @@
 // Bundled into a fresh temporary directory as CommonJS. Test only.
 import assert from "node:assert/strict";
+import { readTrial } from "./reader-trial-root.mjs";
 import { fixtureCode } from "./electron-bundle.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -18,8 +19,17 @@ const state = process.env.VITRINE_ELECTRON_STATE;
 assert.ok(state, "Launch through scripts/electron-reader.mjs.");
 const source = join(state, "fixture-input");
 const phase = process.env.VITRINE_ELECTRON_FIXTURE;
-const session = phase === "preview" || phase === "proof";
-const storage = join(state, phase === "initial" ? "fixture-catalog" : "recovered");
+const trial = ["trial", "trial-first", "trial-resume"].includes(phase);
+const manual = phase === "preview" || phase === "trial";
+const session = trial || manual || phase === "proof";
+const trialRoot = process.env.VITRINE_ELECTRON_TRIAL;
+const trialId = process.env.VITRINE_ELECTRON_TRIAL_ID;
+delete process.env.VITRINE_ELECTRON_TRIAL;
+delete process.env.VITRINE_ELECTRON_TRIAL_ID;
+const storage = join(
+  trial ? trialRoot : state,
+  phase === "initial" ? "fixture-catalog" : "recovered",
+);
 const receipt = join(state, "catalog-digest");
 
 // Run the same bundled catalog code off the Electron main thread. The
@@ -43,7 +53,13 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
   app.setPath("sessionData", profile);
   app.disableHardwareAcceleration();
   await app.whenReady();
-  if (session) await verifyRecoverySnapshot(storage, await readFile(receipt, "utf8"));
+  if (trial) {
+    const before = await readTrial(trialRoot);
+    assert.equal(before.value, trialId);
+    assert.equal(before.storage, storage);
+    await verifyRecoverySnapshot(storage, before.digest);
+    assert.deepEqual(await readTrial(trialRoot), before);
+  } else if (session) await verifyRecoverySnapshot(storage, await readFile(receipt, "utf8"));
   if (phase === "restore") {
     const digest = await readFile(receipt, "utf8");
     assert.deepEqual(await verifyRecoverySnapshot(storage, digest), {
@@ -115,7 +131,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
   let window;
   try {
     window = new BrowserWindow({
-      show: phase === "preview",
+      show: manual,
       autoHideMenuBar: session,
       width: 480,
       height: 660,
@@ -123,7 +139,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
-        offscreen: phase !== "preview",
+        offscreen: !manual,
         backgroundThrottling: false,
         partition: "offline-reader-fixture",
         preload: join(__dirname, "preload.cjs"),
@@ -158,6 +174,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     let snapshots = 0;
     const reads = [];
     let lastRead = 0;
+    let lastPaint = 0;
     let request = 0;
     let readOnly = true;
     ipcMain.handle("shown", (event, ...args) => {
@@ -166,6 +183,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       lastRead = 0;
       try {
         book.remember(args[0]);
+        lastPaint = args[0];
         return true;
       } catch {
         return false;
@@ -233,6 +251,16 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
 
     if (session && !book.pages.some((page) => !page.requiresSource))
       throw Error("No current managed pages.");
+    // The automated turn is allowed only on a fresh trial with two managed pages.
+    const first = book.pages.findIndex((page) => !page.requiresSource) + 1;
+    const next = book.pages.findIndex((page, index) => index >= first && !page.requiresSource) + 1;
+    if (phase === "trial-first" || phase === "trial-resume") {
+      assert.ok(next);
+      assert.deepEqual(
+        book.resume(),
+        phase === "trial-first" ? { status: "none" } : { status: "ready", ordinal: next },
+      );
+    }
     await window.loadURL(entry);
     const inspect = (code) => web.executeJavaScript(code);
     assert.equal(
@@ -240,13 +268,30 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       true,
     );
     if (session) {
-      if (phase === "proof") {
-        const end = Date.now() + 15000;
-        while (Date.now() < end && book.resume().status !== "ready") await delay(30);
-        const first = book.pages.findIndex((page) => !page.requiresSource) + 1;
-        assert.deepEqual(book.resume(), { status: "ready", ordinal: first });
-        assert.deepEqual(reads, [first]);
-        assert.equal(await inspect('!!document.querySelector("canvas")?.width'), true);
+      if (!manual) {
+        async function painted(ordinal) {
+          const end = Date.now() + 15000;
+          while (Date.now() < end) {
+            if (
+              lastPaint === ordinal &&
+              book.resume().ordinal === ordinal &&
+              (await inspect('!!document.querySelector("canvas")?.width'))
+            )
+              return;
+            await delay(30);
+          }
+          throw Error("Managed page did not paint.");
+        }
+        const initial = phase === "trial-resume" ? next : first;
+        await painted(initial);
+        assert.deepEqual(reads, [initial]);
+        if (phase === "trial-first") {
+          await inspect(
+            'Array.from(document.querySelectorAll("button")).find(button => button.textContent.trim() === "Next page").click()',
+          );
+          await painted(next);
+          assert.deepEqual(reads, [first, next]);
+        }
         assert.equal(
           await inspect(`(() => {
           const close = Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="Close preview");
@@ -259,7 +304,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       }
       await closed;
       assert.equal(denied, 0);
-      console.log("PASS Electron snapshot preview");
+      console.log(trial ? "PASS Electron " + phase : "PASS Electron snapshot preview");
       return;
     }
     async function expectPage(label, pixel) {

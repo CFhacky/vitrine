@@ -4,21 +4,26 @@ import { build } from "vite";
 import react from "@vitejs/plugin-react";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { readTrial } from "./reader-trial-root.mjs";
+import { trackReaderStage } from "./reader-stage.mjs";
 import { fixtureCode, withReadOnlyBundle } from "./electron-bundle.mjs";
 
 const [, , executable, mode, snapshot, expected] = process.argv;
-const manual = mode === "--preview";
-const session = manual || mode === "--check-snapshot";
+const trial = mode === "--trial" || mode === "--check-trial";
+const manual = mode === "--preview" || mode === "--trial";
+const session = trial || manual || mode === "--check-snapshot";
 if (
-  session
-    ? process.argv.length !== 6 || !/^[0-9a-f]{64}$/.test(expected)
-    : process.argv.length !== 3
+  trial
+    ? process.argv.length !== 5
+    : session
+      ? process.argv.length !== 6 || !/^[0-9a-f]{64}$/.test(expected)
+      : process.argv.length !== 3
 )
   throw Error(
-    "Use ELECTRON followed by optional --preview or --check-snapshot, a snapshot directory and the saved catalog digest.",
+    "Use ELECTRON followed by optional --preview or --check-snapshot, a snapshot directory and the saved catalog digest, or --trial and a working directory.",
   );
 if (!executable || !isAbsolute(executable)) {
   console.error("Provide the absolute Electron executable path.");
@@ -26,6 +31,8 @@ if (!executable || !isAbsolute(executable)) {
 }
 const control = new AbortController();
 const stop = () => control.abort();
+const track = session && process.platform === "linux";
+let stage;
 let root;
 let step = "setup";
 function fail(code) {
@@ -35,6 +42,8 @@ function fail(code) {
     );
   else if (session && (code === "ENOSPC" || code === "EDQUOT"))
     console.error("Not enough temporary storage. Free space and try again.");
+  else if (trial)
+    console.error("Trial unavailable. Check the initialized copy and keep your backup separate.");
   else if (session && step === "setup")
     console.error(
       "Cannot open this snapshot. Check the saved digest, managed images and temporary location.",
@@ -47,14 +56,21 @@ try {
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
   }
+  const initialized = trial ? await readTrial(snapshot) : null;
   const reader = session ? await import("./reader-session.mjs") : null;
   const parent = reader ? await reader.readerTemporaryRoot(snapshot, tmpdir()) : tmpdir();
   root = await mkdtemp(join(parent, "vitrine-electron-"));
+  if (track) {
+    stage = await trackReaderStage(root);
+    if (manual) console.log("Temporary staging ID " + basename(root));
+  }
   const dir = join(root, "app");
   const state = join(root, "state");
   await mkdir(dir);
   await mkdir(state);
-  if (reader) await reader.prepareReaderSession(snapshot, expected, state, control.signal);
+  if (reader && !trial)
+    await reader.prepareReaderSession(snapshot, expected, state, control.signal);
+  await stage?.ready();
   step = "build";
   for (const [entry, name, format] of [
     ["offline-reader-fixture.jsx", "reader.js", "iife"],
@@ -86,7 +102,7 @@ try {
     join(dir, "index.html"),
     `<!doctype html><html lang="en"><head>
     <meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:">
-    <title>Vitrine · Offline preview · Temporary session</title></head><body><main id="app"></main><script src="reader.js"></script></body></html>`,
+    <title>Vitrine · Offline preview · ${trial ? "Persistent trial" : "Temporary session"}</title></head><body><main id="app"></main><script src="reader.js"></script></body></html>`,
   );
   await writeFile(
     join(dir, "preload.cjs"),
@@ -116,7 +132,19 @@ try {
     XDG_DATA_HOME: state,
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  const phases = session ? [manual ? "preview" : "proof"] : ["initial", "restore", "reopen"];
+  delete env.VITRINE_ELECTRON_TRIAL;
+  delete env.VITRINE_ELECTRON_TRIAL_ID;
+  if (initialized) {
+    env.VITRINE_ELECTRON_TRIAL = resolve(snapshot);
+    env.VITRINE_ELECTRON_TRIAL_ID = initialized.value;
+  }
+  const phases = trial
+    ? manual
+      ? ["trial"]
+      : ["trial-first", "trial-resume"]
+    : session
+      ? [manual ? "preview" : "proof"]
+      : ["initial", "restore", "reopen"];
   await withReadOnlyBundle(dir, async (check) => {
     for (const phase of phases) {
       control.signal.throwIfAborted();
@@ -140,7 +168,9 @@ try {
       if (result.error) return fail(result.error.code);
       if (
         result.status !== 0 ||
-        !result.stdout.includes(session ? "PASS Electron snapshot" : "PASS Electron")
+        !result.stdout.includes(
+          trial ? "PASS Electron trial" : session ? "PASS Electron snapshot" : "PASS Electron",
+        )
       ) {
         return fail(result.stderr.match(/^Vitrine fixture failure ([A-Z_]+)$/m)?.[1]);
       }
@@ -151,9 +181,11 @@ try {
   });
   if (!process.exitCode)
     console.log(
-      session
-        ? "Verified snapshot session closed. Progress in this temporary copy is discarded."
-        : "PASS Electron read-only bundle unchanged across three launches.",
+      trial
+        ? "Trial closed. Reading progress belongs to the working copy."
+        : session
+          ? "Verified snapshot session closed. Progress in this temporary copy is discarded."
+          : "PASS Electron read-only bundle unchanged across three launches.",
     );
 } catch (error) {
   if (control.signal.aborted) {
@@ -162,10 +194,15 @@ try {
   } else fail(error?.code);
 } finally {
   step = "cleanup";
-  if (root)
-    await rm(root, { recursive: true, force: true, maxRetries: 5 }).catch((error) =>
-      fail(error.code),
-    );
+  if (root && track && !stage) fail();
+  else if (root) {
+    try {
+      await stage?.checkCleanup();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    } catch (error) {
+      fail(error.code);
+    }
+  }
   process.off("SIGINT", stop);
   process.off("SIGTERM", stop);
 }

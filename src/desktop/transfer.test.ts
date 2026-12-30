@@ -390,3 +390,44 @@ test("a catalog image named ComicInfo.xml cannot silently disappear from a trans
   assert.equal(read.mock.callCount(), 0);
   assert.deepEqual(db.list(), rows);
 });
+
+test("a transfer position follows its revision across reordering and identical pixels", async (t) => {
+  const { db, source, output } = await fixture(t);
+  const { openResumableBook } = await import("./offline-resume.ts");
+  const { TRANSFER_POSITION_KEY } = await import("../lib/backup-preferences.ts");
+  const book = await openResumableBook(output);
+  t.after(() => book.close());
+  assert.equal(book.transferPosition(), null);
+  await book.read(2);
+  book.remember(2);
+  const position = book.transferPosition();
+  assert.ok(position);
+  // Insert an identical page ahead of 10.png after saving progress.
+  await writeFile(join(source, "1.png"), second);
+  await db.ingest(["1.png"], "copy");
+  const ordinary = await decodeBackup(await previewTransfer(db, "Trial"));
+  assert.deepEqual(ordinary.preferences, {});
+  const file = await previewTransfer(db, "Trial", undefined, position);
+  const restored = await decodeBackup(file);
+  const { pages, preferences } = restored;
+  assert.deepEqual(Object.keys(preferences), [TRANSFER_POSITION_KEY]);
+  const raw = preferences[TRANSFER_POSITION_KEY]!;
+  const saved = JSON.parse(raw);
+  const target = pages[2];
+  assert.equal(target.notes, "Trial/10.png");
+  assert.equal(target.sourceDigest, pages[0].sourceDigest);
+  assert.deepEqual(saved.history, [target.id]);
+  assert.deepEqual(saved.seen, [target.id]);
+  assert.deepEqual(Object.values(saved.page), [target.id]);
+  await assert.rejects(verifyTransferBackup(file, pages), /Incomplete desktop transfer/);
+  const chapter = Object.keys(saved.page)[0];
+  preferences[TRANSFER_POSITION_KEY] = JSON.stringify({
+    ...saved, page: { [chapter + "-wrong"]: target.id },
+  });
+  await assert.rejects(encodeBackup(restored), /transfer position/i);
+
+  await writeFile(join(source, "10.png"), first);
+  await db.ingest(["10.png"], "copy");
+  assert.equal(book.transferPosition(), null);
+  await assert.rejects(previewTransfer(db, "Trial", undefined, position), /Saved page changed/);
+});

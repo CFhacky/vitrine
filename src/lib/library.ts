@@ -281,14 +281,24 @@ export function chapterFolder(number: number | null, label: string, digits = 3):
   return cleaned || "Chapter";
 }
 
-export function safeSegment(value: string): string {
+export function safeSegment(value: string, reservedBytes = 4): string {
   const characters = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-")).slice(0, 64);
   // 64 supplementary letters can exceed a 255-byte directory entry.
   // Reserve room for the optional .pdf suffix and keep code points intact.
   const encoder = new TextEncoder();
-  while (encoder.encode(characters.join("")).length > 251) characters.pop();
+  const budget = Math.max(4, 255 - reservedBytes);
+  while (encoder.encode(characters.join("")).length > budget) characters.pop();
   const clean = characters.join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
-  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
+  if (!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean)) return clean;
+  return encoder.encode(clean).length < budget ? "_" + clean : safeSegment("_" + clean, reservedBytes);
+}
+
+// Keep the unique part number and the chapter range when shortening a title.
+export function pdfPartName(sequence: number, title: string, ending: string, chapterCount = 0) {
+  const order = String(sequence).padStart(Math.max(4, String(chapterCount).length), "0") + "-";
+  const suffix = ending + ".pdf";
+  const reserve = new TextEncoder().encode(order + suffix).length;
+  return order + (title ? safeSegment(title, reserve) : "") + suffix;
 }
 
 export function pageFile(index: number, mime: string, pageCount = 0): string {

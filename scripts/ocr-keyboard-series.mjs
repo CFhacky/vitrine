@@ -21,13 +21,18 @@ export async function checkKeyboardSeries(page, { panel, query, search, recogniz
     await press("Tab");
     await press("Tab");
     await check(recognize, "recognize");
-    if (chapterRetry) {
-      await press("Tab");
-      await check(chapter, "recognize chapter");
-    }
+    if (chapterRetry) await confirmChapter();
     await press("Enter");
   }
-  const chapter = panel.getByRole("button", { name: "Recognize 2 pages in this chapter" });
+  async function confirmChapter() {
+    await press("Tab");
+    const disclosure = panel.getByText("Recognize chapter text", { exact: true });
+    await check(disclosure, "chapter summary");
+    await press("Enter");
+    await panel.getByText(/Process 2 pages in this chapter using English/).waitFor();
+    await press("Tab");
+    await check(panel.getByRole("button", { name: "Start chapter recognition" }), "chapter confirmation");
+  }
   // The first request for the real bundled language model returns HTTP 503.
   await start(true);
   const failure = panel.getByRole("alert");
@@ -36,10 +41,7 @@ export async function checkKeyboardSeries(page, { panel, query, search, recogniz
   await check(failure, "failure");
   await press("Tab");
   await check(recognize, "retry");
-  if (chapterRetry) {
-    await press("Tab");
-    await check(chapter, "chapter retry");
-  }
+  if (chapterRetry) await confirmChapter();
   await Promise.all([
     page.context().waitForEvent("request", {
       predicate: (request) => new URL(request.url()).pathname.endsWith(".gz"),
@@ -53,13 +55,12 @@ export async function checkKeyboardSeries(page, { panel, query, search, recogniz
   await check(load, "model progress", false);
   if (chapterRetry) {
     await press("Enter");
-    const stopped = panel.getByText("Recognition cancelled. 0 saved.");
+    const stopped = panel.getByText("Recognition cancelled. 0 pages saved.");
     await stopped.waitFor();
-    await check(stopped, "stop report", false);
-    await check(chapter, "restart");
+    await check(query, "search after cancel");
     modelGate.resolve();
-    await press("Enter");
-    await panel.getByText("Chapter finished. 2 saved.").waitFor();
+    await start();
+    await panel.getByText("Chapter recognition finished. 2 pages saved.").waitFor();
     await check(query, "search after chapter retry");
     for (const text of ["MOON VALLEY", "NIGHT FALLS"]) {
       await query.fill(text.toLowerCase());

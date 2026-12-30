@@ -1,7 +1,7 @@
 import { readBlob, readPart } from "./read-part.ts";
 import { detachStoredBlobs } from "./page-digest.ts";
 import { uniqueJsonNames } from "./backup-json.ts";
-import { validateBackupPreferences } from "./backup-preferences.ts";
+import { TRANSFER_POSITION_KEY, validateBackupPreferences, validateTransferPosition } from "./backup-preferences.ts";
 import { inspectRawRecords } from "./audit-storage.ts";
 import type { Piece, Shelf } from "./cabinet-store.ts";
 import type { ImportArchive } from "./import-journal.ts";
@@ -131,6 +131,7 @@ function validateStructure(data: CabinetCopy) {
   )
     invalidRecord();
 
+  validateTransferPosition(data.preferences, data.pages, data.shelves);
   return records;
 }
 
@@ -282,6 +283,7 @@ export async function verifyTransferBackup(
   file: Blob,
   expected: readonly { notes: string; sourceDigest?: string }[],
   signal?: AbortSignal,
+  progress?: string | null,
 ): Promise<void> {
   const order = expected.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
   const index = await readIndex(file, false, signal);
@@ -290,6 +292,7 @@ export async function verifyTransferBackup(
   if (
     integrity.mismatched ||
     integrity.unverified ||
+    data.preferences[TRANSFER_POSITION_KEY] !== progress ||
     data.pages.length !== order.length ||
     data.pages.some((page, i) =>
       page.sourceDigest !== order[i].sourceDigest || page.notes !== order[i].notes || page.order !== i

@@ -74,8 +74,8 @@ async function launch(profile, script, operation) {
   }
 }
 
-async function inspect(tab) {
-  return tab.evaluate(async () => {
+async function inspect(tab, rawOnly = false) {
+  return tab.evaluate(async (rawOnly) => {
     const api = window.vitrine;
     const transaction = IDBDatabase.prototype.transaction;
     let writes = 0;
@@ -84,7 +84,7 @@ async function inspect(tab) {
       if (this.name === "vitrine" && tx.mode === "readwrite") writes++;
       return tx;
     };
-    await api.bootCabinet();
+    if (!rawOnly) await api.bootCabinet();
     const get = (req) =>
       new Promise((resolve, reject) => {
         req.onsuccess = () => resolve(req.result);
@@ -101,7 +101,7 @@ async function inspect(tab) {
       .chapters[0];
     const resume = progress.page[chapter.key];
     const rows = [];
-    const view = api.getCabinetSnapshot?.().pieces;
+    const view = rawOnly ? undefined : api.getCabinetSnapshot?.().pieces;
     for (const { blob, ...row } of pages.sort((a, b) => a.order - b.order)) {
       let bytes;
       try {
@@ -113,9 +113,11 @@ async function inspect(tab) {
       }
       if (view && view.find((page) => page.id === row.id)?.order !== rows.length)
         throw Error("Current display order did not match the stored page sequence");
-      const loaded = Array.from(new Uint8Array(await api.pieceBlob(row.id).arrayBuffer()));
-      if (JSON.stringify(bytes) !== JSON.stringify(loaded))
-        throw Error("Client loaded different bytes");
+      if (!rawOnly) {
+        const loaded = Array.from(new Uint8Array(await api.pieceBlob(row.id).arrayBuffer()));
+        if (JSON.stringify(bytes) !== JSON.stringify(loaded))
+          throw Error("Client loaded different bytes");
+      }
       rows.push({ ...row, payload: bytes, type: blob.type });
     }
     return {
@@ -127,6 +129,21 @@ async function inspect(tab) {
       progress,
       raw: localStorage.getItem("vitrine-progress"),
     };
+  }, rawOnly);
+}
+
+async function upgrade(profile, current, expected) {
+  await launch(profile, current, async (tab) => {
+    await tab.evaluate(async () => {
+      const api = window.vitrine;
+      await api.bootCabinet();
+      if (!(api.storageSession.reason instanceof api.UpgradeRequired))
+        throw Error("Expected a prompt before opening a historical cabinet");
+    });
+    assert.deepEqual(await inspect(tab, true), expected);
+    await tab.evaluate(() => window.vitrine.upgradeCopiedCabinet());
+    await assert.rejects(tab.evaluate(() => window.vitrine.readRawCabinet()));
+    assert.deepEqual(await inspect(tab, true), { ...expected, version: 2 });
   });
 }
 
@@ -183,8 +200,12 @@ try {
     [40, 41],
   );
   assert.equal(expected.resume, expected.rows[1].id);
-  const backup = await launch("original", current, async (tab) => {
-    assert.deepEqual(await inspect(tab), expected);
+  // Upgrade only a closed copy. Keep the original at v1 for rollback.
+  await cp(join(root, "original"), join(root, "working"), { recursive: true });
+  await upgrade("working", current, expected);
+  const upgraded = { ...expected, version: 2 };
+  const backup = await launch("working", current, async (tab) => {
+    assert.deepEqual(await inspect(tab), upgraded);
     return tab.evaluate(async () => {
       const api = window.vitrine;
       const { pages, shelves, issues } = await api.readRawCabinet();
@@ -200,7 +221,7 @@ try {
     });
   });
   console.log(
-    "PASS current client opened original 307861a rows without rewriting raw order, images or reading progress.",
+    "PASS explicit upgrade of a 307861a copy preserved the rows without rewriting raw order, images or reading progress.",
   );
   await launch("restored", current, async (tab) => {
     await tab.evaluate(async (bytes) => {
@@ -217,17 +238,33 @@ try {
       }
       await api.refreshForImport();
     }, backup);
-    assert.deepEqual(await inspect(tab), expected);
+    assert.deepEqual(await inspect(tab), upgraded);
     console.log(
       "PASS live images decoded after commit and display ordering left both original records intact.",
     );
   });
-  assert.deepEqual(await launch("restored", current, inspect), expected);
+  assert.deepEqual(await launch("restored", current, inspect), upgraded);
   console.log("PASS fresh backup restore preserved both original records and chapter resume.");
-  // The first version writes its display order back on startup. Only run
-  // it against a closed, disposable copy of the restored profile.
-  await cp(join(root, "restored"), join(root, "rollback"), { recursive: true });
-  assert.deepEqual(await launch("rollback", current, inspect), expected);
+  // This client reports startup errors through React. Observe the actual
+  // IndexedDB refusal and verify both saved records after its failed boot.
+  await launch("working", historical, async (tab) => {
+    const refused = await tab.evaluate(async (ids) => {
+      const open = indexedDB.open.bind(indexedDB);
+      let failure;
+      indexedDB.open = (...args) => {
+        const request = open(...args);
+        request.addEventListener("error", () => { failure = request.error.name; });
+        return request;
+      };
+      await window.vitrine.bootCabinet();
+      return failure === "VersionError" && ids.every(id => !window.vitrine.pieceBlob(id));
+    }, expected.rows.map(row => row.id));
+    assert.equal(refused, true);
+    assert.deepEqual(await inspect(tab, true), upgraded);
+  });
+  console.log("PASS 307861a refused the upgraded copy and left both records untouched.");
+  // Only the preserved v1 profile can supply the historical rollback.
+  await cp(join(root, "original"), join(root, "rollback"), { recursive: true });
   const normalized = {
     ...expected,
     rows: expected.rows.map((row, order) => ({ ...row, order })),
@@ -246,10 +283,12 @@ try {
       throw error;
     console.warn("LIMIT WebKit lost live image access in 307861a after the startup rewrite.");
   }
-  assert.deepEqual(await launch("rollback", current, inspect), normalized);
-  assert.deepEqual(await launch("restored", current, inspect), expected);
+  await upgrade("rollback", current, normalized);
+  assert.deepEqual(await launch("rollback", current, inspect), { ...normalized, version: 2 });
+  assert.deepEqual(await launch("original", current, tab => inspect(tab, true)), expected);
+  assert.deepEqual(await launch("restored", current, inspect), upgraded);
   console.log(
-    "PASS cold reads verified normalized order only on the rollback copy and unchanged bytes in both profiles.",
+    "PASS cold reads verified normalized order only on the rollback copy and unchanged original and restored profiles.",
   );
 } finally {
   await rm(root, { recursive: true, force: true, maxRetries: 3 });

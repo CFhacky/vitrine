@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, firefox, webkit } from "playwright";
 import { build } from "vite";
-import { restoreEditions, restoreLegacy, restoreSparsePage } from "./legacy-backup.mjs";
+import { restoreEditions, restoreLegacy, restorePosition, restoreSparsePage } from "./legacy-backup.mjs";
 import { fillPreferenceStorage, restoreQuota } from "./restore-quota.mjs";
 
 const entry = fileURLToPath(
@@ -47,7 +47,7 @@ try {
 
   if (engine === chromium) cases.unshift({ mode: "quota", boundary: "cabinet" });
   if (process.argv.includes("--legacy-only")) cases.length = 0;
-  for (const boundary of ["archive", "editions", "sparse"]) cases.push({ mode: "legacy", boundary });
+  for (const boundary of ["archive", "editions", "sparse", "position"]) cases.push({ mode: "legacy", boundary });
   const repairs = process.argv.find((arg) => arg.startsWith("--repair-cycles="))?.split("=")[1];
   const repeat = repairs ?? process.argv.find((arg) => arg.startsWith("--cycles="))?.slice(9);
   if (repeat !== undefined) {
@@ -137,6 +137,7 @@ try {
     if (mode === "legacy") {
       if (boundary === "editions") await restoreEditions(open);
       else if (boundary === "sparse") await restoreSparsePage(open);
+      else if (boundary === "position") await restorePosition(open);
       else await restoreLegacy(open, root);
       assert.deepEqual(errors, []);
       await context.close();

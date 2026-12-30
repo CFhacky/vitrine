@@ -18,14 +18,22 @@ export function revealDialogFocus({ currentTarget, target }: FocusEvent<HTMLElem
 
 // A resize can hide the current stop without a focus event, especially in
 // an empty dialog whose only enabled control is Close.
-function watchDialogFocus(dialog: HTMLDivElement | null) {
+function watchDialogFocus(dialog: HTMLDivElement | null, heading?: Element | null) {
   if (!dialog) return;
   const observer = new ResizeObserver(() => {
     const active = document.activeElement;
     if (active && dialog.contains(active)) reveal(dialog, active);
   });
   observer.observe(dialog);
+  if (heading) observer.observe(heading);
   return () => observer.disconnect();
 }
 
 export const dialogFocus = { ref: watchDialogFocus, onFocusCapture: revealDialogFocus };
+
+// A reader panel can already fill the viewport when larger type reflows
+// every row above the active control. Its heading still tracks text size.
+export const sidePanelFocus = {
+  ref: (panel: HTMLDivElement | null) => watchDialogFocus(panel, panel?.querySelector("h2")),
+  onFocusCapture: revealDialogFocus,
+};

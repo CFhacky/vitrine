@@ -1122,12 +1122,32 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   await button(page, "Start reading").click();
   await button(page, "Notebook").press("Enter");
   const entries = page.locator(".vn-entry");
+  const keepFocus = async (item, label) => {
+    await page.evaluate(() => {
+      document.documentElement.style.removeProperty("font-size");
+      document.body.style.removeProperty("font-size");
+    });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await item.focus();
+    await page.setViewportSize({ width: 320, height: 240 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = "200%";
+      document.body.style.fontSize = "1rem";
+    });
+    await page.evaluate(() => new Promise(done =>
+      requestAnimationFrame(() => requestAnimationFrame(done)),
+    ));
+    const result = await item.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return {
+        focused: el === document.activeElement,
+        visible: el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
+      };
+    });
+    assert.deepEqual(result, { focused: true, visible: true }, label + " lost focus after resize");
+  };
   await page.getByText("Notebook · 144").waitFor();
-  await page.setViewportSize({ width: 320, height: 240 });
-  await page.evaluate(() => {
-    document.documentElement.style.fontSize = "200%";
-    document.body.style.fontSize = "1rem";
-  });
+  await keepFocus(button(page, "Show more notes and bookmarks"), "Notebook pagination");
   await checkDialogWrap(page, button(page, "Close notebook"), button(page, "Show more notes and bookmarks"));
   assert.equal(await entries.count(), 24, "Initial notebook rendered too many entries");
   const query = page.getByLabel("Search bookmarks and notes");
@@ -1215,6 +1235,7 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   await second.press("Enter");
   const jumps = panel.getByRole("button", { name: "Go to Chapter 1 · p. 1", exact: true });
   await jumps.nth(1).waitFor();
+  await keepFocus(jumps.nth(1), "Subject reference");
   assert.ok(await page.locator(".vt-search").evaluate(el => el.scrollWidth <= el.clientWidth));
   const descriptions = controls => controls.evaluateAll(items => items.map(item =>
     (item.getAttribute("aria-describedby") || "").split(/\s+/)

@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { revealDialogFocus } from "./dialog-focus";
+import { sidePanelFocus } from "./dialog-focus";
 import { NotebookPen, X } from "lucide-react";
 import { useLayoutEffect, useMemo, useState, useRef } from "react";
 import { changePageLink, useCabinet, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
@@ -421,7 +421,7 @@ export function Notebook(props: Props) {
         <Dialog.Overlay className="vn-mask" />
         <Dialog.Content
           className="vn-sheet scroll-py-1"
-          onFocusCapture={revealDialogFocus}
+          {...sidePanelFocus}
           onKeyDown={(e) => e.stopPropagation()}
         >
           <div className="vn-row">

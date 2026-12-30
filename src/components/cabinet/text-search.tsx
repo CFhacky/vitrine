@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { revealDialogFocus } from "./dialog-focus";
+import { sidePanelFocus } from "./dialog-focus";
 import { ScanText, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
@@ -43,7 +43,7 @@ function recognitionMessage(error: unknown) {
     "Page changed. Verify again before editing.",
     "This browser is out of room for more pictures.",
   ].includes(error.message)) return error.message;
-  return "Recognition failed. Check the image and browser storage, then try again.";
+  return "Recognition failed. Check the image and free space.";
 }
 
 // A single Tab stop for all contributing boxes, including a phrase split
@@ -257,7 +257,9 @@ function SearchPanel({ current, onJump }: Props) {
   useLayoutEffect(() => {
     if (busy && focusCancel.current) cancelButton.current?.focus();
     focusCancel.current = false;
-  }, [busy]);
+    // A control can move on cancellation even if the message height stays the same.
+    revealFeedback(cancelButton.current ?? recognizeButton.current, recognitionFeedback.current);
+  }, [busy, phase]);
 
   async function recognize(chapter = false) {
     if (active.current || (model && !model.label)) return;
@@ -370,7 +372,7 @@ function SearchPanel({ current, onJump }: Props) {
           </label>
           <p id={modelStatus} ref={modelFeedback} role="status">
             {model && (model.invalid
-              ? "Unrecognized OCR model. Choose another file or use English."
+              ? "Unrecognized OCR model. Try another file."
               : model.label ? model.label + " model verified." : "Checking language file…")}
           </p>
           {model && (
@@ -415,6 +417,7 @@ function SearchPanel({ current, onJump }: Props) {
           )
         )}
       </div>
+      <div ref={recognitionFeedback} role="status" aria-atomic="true">{status}</div>
       {!busy && offerChapter && (
         <details className="vt-model">
           <summary>Recognize chapter text</summary>
@@ -438,16 +441,13 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         </details>
       )}
-      <div ref={recognitionFeedback} role="status" aria-atomic="true">
-        {status && <p>{status}</p>}
-        <p>
-          {results
-            ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
-              " · "
-            : ""}
-          {pages.length} {pages.length === 1 ? "page" : "pages"} indexed
-        </p>
-      </div>
+      <p role="status" aria-atomic="true">
+        {results
+          ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
+            " · "
+          : ""}
+        {pages.length} {pages.length === 1 ? "page" : "pages"} indexed
+      </p>
       {!results && (
         <details className="vt-subjects" onToggle={(e) => setShowSubjects(e.currentTarget.open)}>
           <summary>Notebook subjects</summary>
@@ -519,7 +519,7 @@ export function TextSearch({ current, onJump }: Props) {
         <Dialog.Overlay className="vn-mask" />
         <Dialog.Content
           className="vn-sheet vt-search scroll-py-1"
-          onFocusCapture={revealDialogFocus}
+          {...sidePanelFocus}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             document.querySelector<HTMLInputElement>(".vt-search input")?.focus();

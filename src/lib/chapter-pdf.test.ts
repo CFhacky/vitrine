@@ -102,3 +102,87 @@ test("PDF output uses the exact encoded range without an intermediate slice", as
   backing.fill(0);
   assert.equal(await output.text(), "%PDF");
 });
+
+test("Stop during a pending page read closes the iterator before conversion", async () => {
+  const stop = new AbortController();
+  let converted = 0;
+  let closed = false;
+  async function* inputs() {
+    try {
+      yield { bytes: TINY_PNG, mime: "image/png" };
+      await Promise.resolve();
+      stop.abort();
+      yield { bytes: new Uint8Array([0]), mime: "image/webp" };
+    } finally {
+      closed = true;
+    }
+  }
+  await assert.rejects(
+    chapterPdf(
+      inputs(),
+      async () => {
+        converted++;
+        return new Uint8Array(TINY_JPG);
+      },
+      { signal: stop.signal },
+    ),
+    { name: "AbortError" },
+  );
+  assert.equal(converted, 0);
+  assert.equal(closed, true);
+});
+
+test("cancelling a final conversion skips serialization and a cancelled save returns no blob", async (t) => {
+  let stop = new AbortController();
+  let saves = 0;
+  t.mock.method(PDFDocument.prototype, "save", async () => {
+    saves++;
+    stop.abort();
+    return new Uint8Array([0]);
+  });
+  const pages = [{ bytes: new Uint8Array([0]), mime: "image/webp" }];
+  await assert.rejects(
+    chapterPdf(
+      pages,
+      async () => {
+        stop.abort();
+        return new Uint8Array(TINY_JPG);
+      },
+      { signal: stop.signal },
+    ),
+    { name: "AbortError" },
+  );
+  assert.equal(saves, 0);
+  stop = new AbortController();
+  await assert.rejects(
+    chapterPdf(pages, async () => new Uint8Array(TINY_JPG), { signal: stop.signal }),
+    { name: "AbortError" },
+  );
+  assert.equal(saves, 1);
+});
+
+test("JPEG subarrays embed directly and after conversion without reading surrounding bytes", async () => {
+  const bytes = new Uint8Array(TINY_JPG.length + 6);
+  bytes.set(TINY_JPG, 3);
+  const view = bytes.subarray(3, bytes.length - 3);
+  let conversions = 0;
+  const pdf = await chapterPdf(
+    [
+      { bytes: view, mime: "image/jpeg" },
+      { bytes: new Uint8Array([0]), mime: "image/webp" },
+    ],
+    async () => {
+      conversions++;
+      return view;
+    },
+  );
+  assert.equal(conversions, 1);
+  const doc = await PDFDocument.load(await pdf.arrayBuffer());
+  assert.deepEqual(
+    doc.getPages().map((p) => p.getSize()),
+    [
+      { width: 1, height: 1 },
+      { width: 1, height: 1 },
+    ],
+  );
+});

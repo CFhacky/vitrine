@@ -3,6 +3,9 @@ import { encodeBackup, verifyTransferBackup, type CabinetCopy } from "../lib/bac
 import { planFolder, prepareFolder } from "../lib/folder-import.ts";
 import { MAX_ENTRIES, picture } from "../lib/book-import.ts";
 import { randomUUID } from "node:crypto";
+import { buildLibrary } from "../lib/library.ts";
+import { TRANSFER_POSITION_KEY } from "../lib/backup-preferences.ts";
+import { offlineDigest } from "./offline-book.ts";
 
 // Create a new, bounded transfer from the latest native rows. This is an
 // import into a clean preview, not a copy of the native revision history.
@@ -11,6 +14,7 @@ export async function previewTransfer(
   catalog: Pick<Awaited<ReturnType<typeof openLocalLibrary>>, "list" | "read">,
   title: string,
   signal?: AbortSignal,
+  position?: { revision: number; digest: string },
 ) {
   signal?.throwIfAborted();
   title = title.trim();
@@ -88,11 +92,30 @@ export async function previewTransfer(
     journal: { jobs: [], quarantine: [] },
   };
   signal?.throwIfAborted();
+  if (position) {
+    const row = rows.find((row) => row.revision === position.revision);
+    if (
+      row?.mode !== "copy" ||
+      typeof row.name !== "string" ||
+      typeof row.digest !== "string" ||
+      offlineDigest(row.name, row.digest) !== position.digest
+    )
+      throw Error("Saved page changed. Reopen it before transferring.");
+    const page = copy.pages.find((page) => page.notes === title + "/" + row.name);
+    const chapter = buildLibrary(copy.pages, copy.shelves, new Set(), "unsorted")[0]
+      ?.chapters.find((ch) => ch.pieces.some((p) => p.id === page?.id));
+    if (!page || !chapter) throw Error("Saved page is missing from the transfer.");
+    // One confirmed paint gives no evidence that earlier pages were read.
+    copy.preferences[TRANSFER_POSITION_KEY] = JSON.stringify({
+      seen: [page.id], history: [page.id], page: { [chapter.key]: page.id },
+    });
+  }
   const backup = await encodeBackup(copy, undefined, { signal });
   await verifyTransferBackup(
     backup,
     book.pages.map(({ notes }) => ({ notes, sourceDigest: expected.get(notes) })),
     signal,
+    copy.preferences[TRANSFER_POSITION_KEY],
   );
   signal?.throwIfAborted();
   return backup;

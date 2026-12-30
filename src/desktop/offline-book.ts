@@ -6,6 +6,15 @@ import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
 import { withinOfflineBounds } from "./offline-image.ts";
 import { openLocalLibrary } from "./local-library.ts";
 
+// Equal image bytes can represent different reading positions.
+export function offlineDigest(name: string, digest: string) {
+  const split = name.lastIndexOf("/");
+  const folder = split < 0 ? "" : name.slice(0, split);
+  return createHash("sha256")
+    .update(JSON.stringify([folder, name.slice(split + 1), digest]))
+    .digest("hex");
+}
+
 function compare(a: string, b: string) {
   return natural.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }
@@ -73,10 +82,7 @@ export async function openOfflineBook(directory: string) {
         // Only a current revision can produce a marker that will reopen.
         const name = row.folder ? row.folder + "/" + row.file : row.file;
         if (!catalog.isCurrentCopy(name, row.revision, row.digest)) return null;
-        const digest = createHash("sha256")
-          .update(JSON.stringify([row.folder, row.file, row.digest]))
-          .digest("hex");
-        return { revision: row.revision, digest };
+        return { revision: row.revision, digest: offlineDigest(name, row.digest) };
       },
       async read(ordinal: number, signal?: AbortSignal) {
         signal?.throwIfAborted();
