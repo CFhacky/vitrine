@@ -66,3 +66,7 @@ Run `node scripts/startup-browser.mjs 5000 scan` or substitute any row below. Ea
 | scan | 5000 | 528 | 1243 | 1306 | 107 | 10 |
 
 The 5000-scan fixture stored 2,645,077,200 logical bytes using repeated synthetic 1600×2400 JPEG samples. Compact pages are 240×360. OS caches can remain warm. This establishes a baseline for metadata loading experiments. Windows, diverse real scans, total memory and release thresholds remain unverified.
+
+### Windows browser verification, 2026-12-30
+
+Reopened scheduled revision c4ac946 in the isolated Windows build. The restore suite could not resolve the virtual entry for scripts/restore-fixture.ts. Replacing the matching plugin with a real fixture module fixed it. The complete npm run verify then passed TypeScript, 99 tests, production build and nine installed Chrome suites on Windows, including interrupted restore and stitch abort. Scoped ESLint across src, scripts and vite.config.ts returned zero errors and two React Refresh warnings in series-details.tsx. Native desktop packaging and the six-fixture Windows performance matrix remain outstanding.

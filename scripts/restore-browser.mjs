@@ -14,22 +14,6 @@ const [{ output }] = await build({
   resolve: {
     alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) },
   },
-  plugins: [
-    {
-      name: "restore-fixture",
-      resolveId(id) {
-        if (id === entry) return id;
-      },
-      load(id) {
-        if (id === entry)
-          return `
-        export * from "@/lib/restore-recovery";
-        export * from "@/lib/import-journal";
-        export * from "@/lib/cabinet-store";
-      `;
-      },
-    },
-  ],
   build: {
     write: false,
     lib: { entry, name: "vitrine", formats: ["iife"] },
