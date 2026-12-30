@@ -14,6 +14,10 @@ export function withReadOnlyWorkerBundle(dir, exercise) {
   return checkBundle(dir, ["native-import.mjs", "copy-worker.mjs"], exercise);
 }
 
+export function withReadOnlyBackgroundBundle(dir, exercise) {
+  return checkBundle(dir, ["main.mjs", "index.html", "run.mjs"], exercise);
+}
+
 // Child-process diagnostics can contain the fixture root and profile paths.
 // Share only recognized failure codes across the launcher boundary.
 export function fixtureCode(code) {

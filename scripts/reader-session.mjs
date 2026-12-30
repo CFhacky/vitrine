@@ -18,8 +18,10 @@ export async function readerTemporaryRoot(directory, temp) {
 export async function prepareReaderSession(directory, digest, temp, signal) {
   const source = await realpath(directory);
   const parent = await readerTemporaryRoot(source, temp);
-  const expected = await verifyRecoverySnapshot(source, digest, { signal });
-  if (!expected.objects) throw Error("This snapshot contains no managed pages.");
+  const expected = await verifyRecoverySnapshot(source, digest, {
+    signal,
+    requireManagedPage: true,
+  });
   const session = join(parent, "recovered");
   const images = join(session, "objects");
   await mkdir(session, { mode: 0o700 });

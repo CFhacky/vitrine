@@ -390,8 +390,9 @@ function checkedText(column: string, bytes = maxCatalogText) {
 const historyColumns = `revision, ${checkedText("name")} AS name,
   ${checkedText("digest", 128)} AS digest, ${checkedText("mode", 18)} AS mode,
   bytes, width, height`;
+const currentRevisions = "SELECT MAX(revision) FROM history GROUP BY history.name COLLATE BINARY";
 const latestRows = `SELECT ${historyColumns} FROM history
-  WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY history.name COLLATE BINARY)
+  WHERE revision IN (${currentRevisions})
   ORDER BY history.name COLLATE BINARY`;
 
 // References have no local bytes to probe. Check their metadata by the
@@ -905,7 +906,11 @@ export async function openLocalLibrary(
       if (mode === "copy") checkObjectRoot();
       const source = await connectedSource();
       checkBinding(db, key);
-      const priorRevisions = new Map(names.map((name) => [name, latest.get(name)?.revision]));
+      const singleWatch = request === "watch" && names.length === 1;
+      const watched = singleWatch ? latest.get(names[0]) : undefined;
+      const priorRevisions = new Map(
+        names.map((name) => [name, singleWatch ? watched?.revision : latest.get(name)?.revision]),
+      );
       const pending: Entry[] = [];
       const { scanned, read } = await prepareSelection(source, names, signal);
       const managed = new Map<string, Stats>();
@@ -942,8 +947,15 @@ export async function openLocalLibrary(
         await syncDirectory(root);
         signal?.throwIfAborted();
       }
-      prepareWrite(signal, queued?.pollStop);
-      db.exec("BEGIN IMMEDIATE");
+      // An unchanged watched page needs a consistent read. Keep verifying
+      // the source and any managed object, including repair and sync above.
+      // If a competing writer changed the page, never upgrade this read.
+      const verifyOnly =
+        watched &&
+        watched.digest === pending[0].digest &&
+        (watched.mode === mode || watched.mode === "copy");
+      if (!verifyOnly) prepareWrite(signal, queued?.pollStop);
+      db.exec(verifyOnly ? "BEGIN" : "BEGIN IMMEDIATE");
       try {
         // SQLite waits synchronously for another writer. The worker cannot
         // deliver its normal abort event until this transaction returns.
@@ -969,7 +981,7 @@ export async function openLocalLibrary(
             continue;
           if (queued && (prior?.revision ?? null) !== queued.expected.get(item.name)?.prior)
             throw Error("Queued revision changed. Review the current catalog.");
-          if (prior?.revision !== priorRevisions.get(item.name))
+          if (verifyOnly || prior?.revision !== priorRevisions.get(item.name))
             throw Error("Catalog changed during import. Retry the batch.");
           add.run(item.name, item.digest, mode, item.bytes, item.width, item.height);
           saved++;
@@ -1309,7 +1321,11 @@ async function hashCatalog(file: string, signal?: AbortSignal) {
 export async function verifyRecoverySnapshot(
   directory: string,
   expectedDigest: string,
-  options: { signal?: AbortSignal; onVerified?: (count: number) => void } = {},
+  options: {
+    signal?: AbortSignal;
+    onVerified?: (count: number) => void;
+    requireManagedPage?: boolean;
+  } = {},
 ) {
   const { signal, onVerified } = options;
   signal?.throwIfAborted();
@@ -1352,6 +1368,20 @@ export async function verifyRecoverySnapshot(
     else if (version !== 1) throw Error("Unsupported snapshot version.");
     checkHistory(db);
     const { revisions, references } = await validateSnapshotHistory(db, signal);
+    // A detached reader can only show current copies. Historical objects
+    // still belong in a valid backup, even if every page is now linked.
+    if (options.requireManagedPage) {
+      signal?.throwIfAborted();
+      const available =
+        references === 0
+          ? revisions > 0
+          : db
+              .prepare(
+                `SELECT 1 FROM history WHERE revision IN (${currentRevisions}) AND mode='copy' LIMIT 1`,
+              )
+              .get();
+      if (!available) throw Error("This snapshot contains no current managed pages.");
+    }
     const queued = await snapshotQueueSize(db, signal);
     const files = new Map<string, Stats>();
     const report = await verifyManaged(db, objects, checkRoots, signal, onVerified, files);

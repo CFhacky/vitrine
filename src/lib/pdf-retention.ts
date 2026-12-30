@@ -1,3 +1,4 @@
+import { readPart } from "./read-part.ts";
 import { checkedBlob } from "./page-digest.ts";
 import type { HeldPage } from "./import-journal.ts";
 import type { Piece, PieceInput } from "./cabinet-store.ts";
@@ -44,7 +45,7 @@ export function copyUndoPage(input: Piece & { blob: Blob }) {
 
 async function copyPayloads<T extends PieceInput>(input: T, verify: boolean): Promise<T> {
   const page = structuredClone(input);
-  const copy = async (blob: Blob) => new Blob([await blob.arrayBuffer()], { type: blob.type });
+  const copy = async (blob: Blob) => new Blob([await readPart(blob)], { type: blob.type });
   async function detach(part: PieceInput) {
     part.blob = verify && part.sourceDigest
       ? await checkedBlob(part.blob, part.sourceDigest)
@@ -163,7 +164,7 @@ export async function prepareTransfers(rows: Map<string, Row>, replacingImage = 
       detached.push(
         digest
           ? await checkedBlob(blob, digest)
-          : new Blob([await blob.arrayBuffer()], { type: blob.type }),
+          : new Blob([await readPart(blob)], { type: blob.type }),
       );
     }
     copies.set(key, detached);

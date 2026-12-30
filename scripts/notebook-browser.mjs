@@ -1264,7 +1264,10 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
     progress.seen = notes.map(note => note.id);
     localStorage.setItem("vitrine-progress", JSON.stringify(progress));
     const tags = Array.from({ length: 16 }, (_, i) => "Topic " + (i + 1));
-    for (const note of notes) note.tags = tags;
+    // 47 eligible notes and 96 from other series. The index must paginate
+    // unique tags as well as references to each shared tag.
+    for (const note of notes)
+      note.tags = [...tags, ...Array.from({ length: 32 }, (_, i) => "Zone " + note.id + "/" + i)];
     localStorage.setItem(key, JSON.stringify(notes));
   });
   const searchTrigger = button(page, "Search page text");
@@ -1276,7 +1279,35 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   const subjects = panel.getByText("Notebook subjects", { exact: true });
   await checkDialogWrap(page, button(page, "Close text search"), subjects);
   await subjects.press("Enter");
-  await panel.getByText("16 subjects", { exact: true }).waitFor();
+  await panel.getByText("1520 subjects", { exact: true }).waitFor();
+  const headings = panel.locator(":scope > details > summary");
+  const showSubjects = button(page, "Show more subjects");
+  assert.equal(await headings.count(), 24, "Subject index must defer offscreen tags");
+  await showSubjects.press("Enter");
+  await headings.nth(24).waitFor();
+  assert.equal(await headings.count(), 48);
+  assert.ok(await headings.nth(24).evaluate(el => {
+    const r = el.getBoundingClientRect();
+    return el === document.activeElement &&
+      el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+  }), "First newly loaded subject must have visible focus");
+  const findSubject = panel.getByLabel("Find a subject");
+  await findSubject.fill("ZONE 3-8-5/31");
+  await panel.getByText("Zone 3-8-5/31 · 1 note", { exact: true }).waitFor();
+  assert.equal(await showSubjects.count(), 0);
+  // Count matching tags across the eligible notes, including those whose
+  // headings have not been rendered. Each shared tag counts once.
+  for (const [term, count] of [["ＴＯＰＩＣ 1", 8], ["zone 3-8", 160], ["ZONE", 1504]]) {
+    await findSubject.fill(term);
+    await panel.getByText(count + " subjects", { exact: true }).waitFor();
+    assert.equal(await headings.count(), Math.min(24, count));
+  }
+  await findSubject.fill("Zone 1-");
+  await panel.getByText("0 subjects", { exact: true }).waitFor();
+  await findSubject.clear();
+  assert.equal(await headings.count(), 24);
+  assert.ok(await findSubject.evaluate(el => el === document.activeElement));
+  console.log("PASS 1,520 eligible subjects, 24 initial headings, keyboard pagination, match beyond initial headings and no unrelated tags.");
   const links = panel.locator("ol li button");
   assert.equal(await links.count(), 0, "Collapsed subjects mounted references");
   const topic = panel.getByText("Topic 1 · 47 notes", { exact: true });
@@ -1284,7 +1315,13 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   await links.first().waitFor();
   assert.equal(await links.count(), 24);
   await panel.getByText("Show note 1", { exact: true }).press("Enter");
-  await panel.getByText("Study 97", { exact: true }).waitFor();
+  const firstNote = panel.getByText("Study 97", { exact: true });
+  await firstNote.waitFor();
+  await page.waitForFunction(note => {
+    const summary = note.parentElement.querySelector("summary");
+    return document.activeElement === summary && summary.getBoundingClientRect().top >= 0 &&
+      note.getBoundingClientRect().bottom <= innerHeight;
+  }, await firstNote.elementHandle());
   await button(page, "Show more references for Topic 1").press("Enter");
   await links.nth(24).waitFor();
   assert.equal(await links.count(), 47);
@@ -1318,7 +1355,19 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   const filter = panel.getByLabel("Find a subject");
   await filter.fill("Topic 2");
   await panel.getByText("1 subject", { exact: true }).waitFor();
+  await previews.press("Enter");
+  await firstNote.waitFor();
+  await filter.focus();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Backspace");
+  await panel.getByText("16 subjects", { exact: true }).waitFor();
+  assert.equal(await panel.locator("ol details[open]").count(), 0);
+  assert.equal(await firstNote.isVisible(), false);
   assert.ok(await filter.evaluate(el => el === document.activeElement));
+  await filter.fill("Topic 2");
+  await panel.getByText("1 subject", { exact: true }).waitFor();
+  assert.ok(await filter.evaluate(el => el === document.activeElement));
+  console.log("PASS subject counts across unrendered tags, visible note text and private previews after Backspace.");
   await page.keyboard.press("Tab");
   assert.ok(await second.evaluate(el => el === document.activeElement));
   await page.keyboard.press("Tab");

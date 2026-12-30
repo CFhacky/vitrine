@@ -348,6 +348,45 @@ test("reference checks and a live folder watch retain missing pages and accept n
   } finally {
     offline.close();
   }
+  await rename(input + "-removed", input);
+  const chapter = join(input, "私用", "Part 2");
+  const first = join(chapter, "1.png");
+  await mkdir(chapter, { recursive: true });
+  await writeFile(first, fixturePng(4));
+  await observe("watch-tree-reference", async (next) => {
+    await next((row) => row.saved === 1 && row.missing === 1 && !row.failed);
+    await writeFile(join(root, "new-page"), fixturePng(5));
+    await rename(join(root, "new-page"), join(chapter, "2.png"));
+    await next((row) => row.saved === 1 && row.missing === 1 && !row.failed);
+  });
+  assert.equal(run("check-source").checked, 3);
+  await observe("watch-tree-copy", async (next) => {
+    await next((row) => row.saved === 3 && row.missing === 1 && !row.failed);
+    const added = join(root, "ready");
+    await mkdir(added);
+    await writeFile(join(added, "1.png"), fixturePng(6));
+    await rename(added, join(input, "Part 3"));
+    await next((row) => row.saved === 1 && !row.failed);
+    await rename(chapter, join(root, "previous"));
+    await next((row) => row.missing === 3 && !row.failed);
+  });
+  await rename(input, input + "-removed");
+  const saved = await openLocalLibrary(catalog);
+  try {
+    const rows = saved.list();
+    assert.equal(rows.length, 5);
+    for (const [name, pixel] of [
+      ["私用/Part 2/1.png", 4],
+      ["私用/Part 2/2.png", 5],
+      ["Part 3/1.png", 6],
+    ]) {
+      const page = rows.find((row) => row.name === name);
+      assert.equal(page.mode, "copy");
+      assert.deepEqual(await saved.read(page.revision), fixturePng(pixel));
+    }
+  } finally {
+    saved.close();
+  }
 });
 
 for (const event of ["lost", "retarget"]) {
@@ -433,7 +472,10 @@ test("a blocked worker reports the untouched jobs and pages, then drains them on
     assert.ifError(proc.error);
     assert.equal(proc.status, status, proc.stderr);
     assert.doesNotMatch(proc.stdout + proc.stderr, /private-|\.png|\.sqlite/i);
-    return proc.stdout.trim().split("\n").map((row) => JSON.parse(row));
+    return proc.stdout
+      .trim()
+      .split("\n")
+      .map((row) => JSON.parse(row));
   }
   function stopAt(phase) {
     const interrupt = `

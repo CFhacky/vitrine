@@ -591,6 +591,17 @@ test("report original mismatches independently of transport integrity, including
   assert.equal(await result.data.journal.quarantine[0].input.blob.text(), "review");
 });
 
+test("stored file errors do not disclose a path while building a backup", async () => {
+  const data = structuredClone(source);
+  data.pages[0].blob.arrayBuffer = async () => {
+    throw new DOMException("private-fixture/user/stored-page.png", "SecurityError");
+  };
+  await assert.rejects(encodeBackup(data), {
+    name: "NotReadableError",
+    message: "Could not read the file. Check that it is available and try again.",
+  });
+});
+
 test("shared immutable inputs are hashed once while encoded duplicates are all checked", async () => {
   let reads = 0;
   class Counted extends Blob {

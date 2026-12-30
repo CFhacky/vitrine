@@ -42,7 +42,7 @@ function u32(value: number): Uint8Array {
   return bytes;
 }
 
-function join(parts: Uint8Array[]): Uint8Array {
+function join(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const size = parts.reduce((sum, part) => sum + part.length, 0);
   const out = new Uint8Array(size);
   let offset = 0;
@@ -78,7 +78,7 @@ export async function zipStored(
   const chunkSize = 1024 * 1024;
   const entries = Array.isArray(files) ? files : checkedArchive(files,signal);
   const locals: BlobPart[] = [];
-  const centrals: Uint8Array[] = [];
+  const centrals: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
   for await (const file of entries) {
     signal.throwIfAborted();
@@ -131,23 +131,25 @@ export async function zipStored(
       name,
     ]);
     offset += local.length + size;
-    locals.push(new Uint8Array(local), file.blob);
+    locals.push(local, file.blob);
     centrals.push(central);
     progress?.(centrals.length, files.length);
   }
   signal.throwIfAborted();
-  const centralBytes = join(centrals);
+  // Pass each record to Blob directly. Joining and then copying a large
+  // directory would allocate two extra arrays as large as the directory.
+  const directory = new Blob(centrals);
   const end = join([
     u32(0x06054b50),
     u16(0),
     u16(0),
     u16(files.length),
     u16(files.length),
-    u32(centralBytes.length),
+    u32(directory.size),
     u32(offset),
     u16(0),
   ]);
-  return new Blob([...locals, new Uint8Array(centralBytes), new Uint8Array(end)], { type: "application/zip" });
+  return new Blob([...locals, directory, end], { type: "application/zip" });
 }
 
 type Writable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?(reason: unknown): Promise<void> };

@@ -4,8 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { build } from "vite";
+import { buildWorkerBundle } from "./native-worker-build.mjs";
 import { openOfflineBook } from "../src/desktop/offline-book.ts";
 import { fixtureCode, withReadOnlyWorkerBundle } from "./electron-bundle.mjs";
 
@@ -29,30 +28,7 @@ try {
   await writeFile(join(chapter, "10.png"), pages[1]);
   await writeFile(join(chapter, "2.png"), pages[0]);
 
-  // Keep Node built-ins and top-level await in both modules. A web-root
-  // worker URL or a source .ts dependency breaks after moving the bundle.
-  const external = [/^node:/];
-  await build({
-    base: "./",
-    configFile: false,
-    publicDir: false,
-    logLevel: "error",
-    worker: {
-      format: "es",
-      rolldownOptions: { external, output: { entryFileNames: "copy-worker.mjs" } },
-    },
-    build: {
-      target: "node22",
-      outDir: app,
-      minify: false,
-      lib: {
-        entry: fileURLToPath(new URL("native-import.mjs", import.meta.url)),
-        formats: ["es"],
-        fileName: () => "native-import.mjs",
-      },
-      rolldownOptions: { external, output: { codeSplitting: false } },
-    },
-  });
+  await buildWorkerBundle(app);
 
   const env = { ...process.env, HOME: state, NODE_NO_WARNINGS: "1" };
   delete env.NODE_OPTIONS;

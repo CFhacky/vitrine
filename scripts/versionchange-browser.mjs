@@ -114,7 +114,12 @@ async function restore(open, name) {
   );
 }
 
+// A Playwright evaluate awaiting an IndexedDB callback has no implicit
+// deadline. Bound the whole case in Node, including context startup/close,
+// so a stalled renderer cannot also silence the diagnostic.
+let phase;
 async function run(name, operation) {
+  phase = "opening context";
   const context = await browser.newContext();
   try {
     await context.route("**/*", (route) =>
@@ -129,7 +134,9 @@ async function run(name, operation) {
       await page.addScriptTag({ content: script });
       return page;
     }
+    phase = "restoring";
     if (operation === "restore") return await restore(open, name);
+    phase = "seeding stores";
     const tab = await open();
     await tab.evaluate(async () => {
       const api = window.vitrine;
@@ -147,6 +154,7 @@ async function run(name, operation) {
         },
       ]);
     });
+    phase = "pausing refresh";
     // Pause only delivery of a completed read. A late refresh must never
     // overwrite the reload notice or republish stale shelves.
     await tab.evaluate(
@@ -172,6 +180,7 @@ async function run(name, operation) {
           window.pending.catch(reject);
         }),
     );
+    phase = "waiting for peer change";
     const peer = await open();
     const change = peer.evaluate(
       async ({ name, operation }) => {
@@ -226,6 +235,7 @@ async function run(name, operation) {
       await peer.evaluate(() => window.releaseBlocker());
     }
     await Promise.all([change, release()]);
+    phase = "resuming refresh";
     await tab.evaluate(async () => {
       window.resume();
       await window.pending;
@@ -249,6 +259,7 @@ async function run(name, operation) {
       for (const message of result)
         assert.match(message ?? "", /reload|update/i, JSON.stringify(result));
     }
+    phase = "checking stale access";
     await stale(tab);
     if (operation === "delete") {
       // Probe absence without recreating the database.
@@ -296,13 +307,27 @@ async function run(name, operation) {
     }
     console.log("PASS", name, operation, "stale session refused both stores");
   } finally {
+    phase = "closing context";
     await context.close();
   }
 }
 try {
   for (const name of ["vitrine-imports", "vitrine"]) {
     for (const op of ["restore", "delete", "upgrade", "blocked", "abort"]) {
-      await run(name, op);
+      let timer;
+      try {
+        await Promise.race([
+          run(name, op),
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(Error(`${name} ${op} timed out while ${phase}`)),
+              60000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
   }
   assert.deepEqual(errors, []);

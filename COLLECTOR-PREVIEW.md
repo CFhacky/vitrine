@@ -250,7 +250,7 @@ When adding chapters from a ZIP, reuse the original filename and title for the s
 
 Focus the compared pages and use Left or Right to step through both editions. Adjust opacity with the slider. Visual suggestions check cropped margins. Confirm the artwork yourself before changing page alignment. Repeated panels can look alike.
 
-The notebook initially shows up to 24 results. **Show more notes and bookmarks** reveals the next group. Markdown export includes the entire filtered result. Expand a subject to see its references. Closing it hides revealed text previews.
+The notebook initially shows up to 24 results. **Show more notes and bookmarks** reveals the next group. Markdown export includes the entire filtered result. The subject index opens with up to 24 headings. **Show more subjects** moves the keyboard to the first new heading. **Find a subject** searches all eligible tags, including those that have not appeared yet. Expand a subject to see its references. Closing it hides revealed text previews.
 
 Page turns merge changes already saved by another tab, including bookmarks, exports and reading positions in other chapters. A bookmark alone leaves a newer resume point intact. If storage temporarily refuses a save, keep the tab open and try another edit after freeing space. Unsaved changes in memory cannot survive closing the tab. Avoid simultaneous edits to the same page.
 
@@ -301,10 +301,14 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 ```
 
 1. **Stage** records the paths and hashes of up to 4,096 images. Hidden entries, links and other files are skipped. Review the selected and ignored counts. If input validation fails before the queue is saved, keep any partial folder separate and start again with an unused catalog name.
-2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. When the original catalog remains readable, Resume prints an `interrupted` summary and exits with status 130. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
+2. **Resume** runs the copy worker. Keep both folders connected. If the catalog or its object folder changes during a copy, reconnect the original and run **Check** before retrying. Ctrl+C requests a stop. When the original catalog remains readable, Resume prints an `interrupted` summary and exits with status 130. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
 3. **Check** reports unique managed images, integrity failures, pending page count and linked pages. Check for `managedIntact: true` and zero pending pages before disconnecting the input. Check again after disconnecting. A managed checksum cannot establish that the original image is visually correct.
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.
+
+Finish pending copies before you transfer. The command checks the queue when it starts and exports the committed pages it lists. A chapter saved after that list is read appears in the next transfer. To include it, run **Check** and transfer again with a new filename.
+
+For a reading trial with portable progress, first resume interrupted jobs on a separate working copy of the verified snapshot. Make a fresh snapshot with no pending jobs before setting up the trial. Running a copy job inside the trial would change the catalog covered by its receipt.
 
 To include the last confirmed page from a managed reading trial, use the separate command below. For the Linux trial below, close the reader and supply the recovered subdirectory of ReaderTrial. Use managed images only. The ordinary transfer omits progress.
 
@@ -476,3 +480,9 @@ Stop backup cancels a pending original read. Cancelling a folder export can leav
 For a synthetic developer check, use Node 22.16, Playwright Chromium and Python 3.10+ with Pillow available as `python`. Run `VITRINE_BROWSER=chromium node scripts/library-browser.mjs --long-chapter` from a POSIX shell. This checks order, image data, manifest and default address omission in a disposable 1,001-page volume.
 
 In the folder preview you can enter a numbered chapter as 第１２話, 第12章, 第12话, 제 12화 or الفصل ١٢. These labels identify the same chapter as Chapter 12. Automatic folder discovery keeps its existing rules. If Studio is still rendering when you cancel, the encoder may finish in the background. Its output is discarded. Files already written can remain on disk.
+
+## Test a transfer after the reader window closes
+
+On Linux, run `node scripts/electron-background.mjs /absolute/path/to/electron` from the checkout with a local Electron executable. This test uses two generated images and a temporary catalog. It interrupts the transfer before publication, starts a fresh worker and closes the window. When the window reopens, it announces completion only if both the transfer and a separate offline check succeeded. A missing image or interrupted job must never produce that message.
+
+This test does not install a background service, send system notifications or certify recovery after power loss. Continue to keep the command window open for normal preview transfers.

@@ -51,6 +51,8 @@ async function fixture(t) {
   function rejectWatch() {
     assert.equal(run("watch-copy"), "");
     assert.equal(run("watch-reference"), "");
+    assert.equal(run("watch-tree-copy"), "");
+    assert.equal(run("watch-tree-reference"), "");
   }
   return { root, input, catalog, nested, run, rejectWatch };
 }

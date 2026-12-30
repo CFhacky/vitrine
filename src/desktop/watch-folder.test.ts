@@ -401,6 +401,36 @@ for (const alias of [true, false]) {
   });
 }
 
+test("rechecking unchanged pages needs no SQLite writer and still detects damaged objects", async (t) => {
+  const { source, output, bytes } = await fixture(t);
+  await mkdir(join(source, "chapter"));
+  const name = "chapter/one.png";
+  await writeFile(join(source, name), bytes);
+  const writer = await openLocalLibrary(output, source);
+  t.after(() => writer.close());
+  await writer.ingest([name], "copy");
+  const watch = await openLocalLibrary(output, source, "resume");
+  t.after(() => watch.close());
+  const signal = new AbortController().signal;
+  const gate = new DatabaseSync(join(output, "catalog.sqlite"));
+  const original = writer.list();
+  const object = join(output, "objects", String(original[0].digest));
+  try {
+    gate.exec("BEGIN IMMEDIATE");
+    assert.equal(await watch.reconcileImage(name, "copy", signal), 0);
+    assert.equal(await watch.reconcileImage(name, "reference", signal), 0);
+    await writeFile(object, Buffer.concat([bytes, Buffer.from("changed")]));
+    await assert.rejects(watch.reconcileImage(name, "copy", signal), /checksum mismatch/i);
+    assert.deepEqual(watch.list(), original);
+  } finally {
+    gate.close();
+  }
+  await writeFile(object, bytes);
+  await writeFile(join(source, name), Buffer.concat([bytes, Buffer.from("new")]));
+  assert.equal(await watch.reconcileImage(name, "copy", signal), 1);
+  assert.deepEqual(await watch.read(1), bytes);
+});
+
 test("a reference scan repairs a missing unchanged copy but preserves a damaged object", async (t) => {
   const { output, source, bytes, errors, reports } = await fixture(t);
   const file = join(source, "page.png");
@@ -503,5 +533,57 @@ test("a queued copy during final folder validation replaces the scan report", as
     syncBuiltinESMExports();
     await watcher?.close();
     peer.close();
+  }
+});
+
+test("tree monitoring ignores hidden and linked folders, reconnects a replacement and keeps missing originals", async (t) => {
+  const { output, source, bytes, reports, errors } = await fixture(t);
+  const outside = output + "-private",
+    hidden = join(source, ".hidden");
+  const nested = join(source, "Volume Δ");
+  for (const folder of [outside, hidden, nested]) {
+    await mkdir(folder);
+    await writeFile(join(folder, "1.png"), bytes);
+  }
+  await symlink(outside, join(source, "link"), "junction");
+  const watch = await watchFolder(
+    output,
+    source,
+    "copy",
+    (result) => reports.push(result),
+    (error) => errors.push(error),
+    { tree: true },
+  );
+  try {
+    await watch.rescan();
+    assert.deepEqual(reports[0], { saved: 1, failed: [], missing: [] });
+    await rename(nested, output + "-saved");
+    await symlink(outside, nested, "junction");
+    await watch.rescan();
+    assert.deepEqual(reports.at(-1)?.missing, ["Volume Δ/1.png"]);
+    await unlink(nested);
+    await mkdir(nested);
+    await watch.rescan();
+    await writeFile(join(outside, "new"), bytes);
+    await rename(join(outside, "new"), join(nested, "2.png"));
+    const deadline = Date.now() + 6000;
+    while (reports.reduce((n, r) => n + r.saved, 0) < 2 && Date.now() < deadline) await delay(50);
+    assert.deepEqual(errors, []);
+    assert.equal(
+      reports.reduce((n, r) => n + r.saved, 0),
+      2,
+    );
+  } finally {
+    await watch.close();
+  }
+  const db = await openLocalLibrary(output);
+  try {
+    assert.deepEqual(
+      db.list().map((row) => row.name),
+      ["Volume Δ/1.png", "Volume Δ/2.png"],
+    );
+    assert.deepEqual(await db.read(1), bytes);
+  } finally {
+    db.close();
   }
 });

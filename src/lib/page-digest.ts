@@ -1,6 +1,8 @@
+import { readPart } from "./read-part.ts";
+
 /** SHA-256 over the original bytes, independent of filename and MIME metadata. */
 export async function pageDigest(blob: Blob): Promise<string> {
-  return digestBytes(await blob.arrayBuffer());
+  return digestBytes(await readPart(blob));
 }
 
 export async function digestBytes(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<string> {
@@ -18,7 +20,7 @@ export async function checkedBlob(
   digest: string,
   mismatch = "Source checksum does not match.",
 ): Promise<Blob> {
-  const bytes = await blob.arrayBuffer();
+  const bytes = await readPart(blob);
   if ((await digestBytes(bytes)) !== digest) throw Error(mismatch);
   return new Blob([bytes], { type: blob.type });
 }

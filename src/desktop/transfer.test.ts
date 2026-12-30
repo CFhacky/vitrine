@@ -1,12 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, open, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  open,
+  rename,
+  rm,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { decodeBackup, encodeBackup, verifyTransferBackup } from "../lib/backup.ts";
-import { openLocalLibrary } from "./local-library.ts";
+import { openLocalLibrary, verifyRecoverySnapshot } from "./local-library.ts";
 import { previewTransfer } from "./transfer.ts";
 
 // Equal dimensions and length, distinct pixels.
@@ -33,7 +42,7 @@ async function fixture(t: TestContext) {
   await writeFile(join(source, "2.png"), first);
   await writeFile(join(source, "10.png"), second);
   await db.ingest(["2.png", "10.png"], "copy");
-  return { db, source, output };
+  return { db, source, output, root };
 }
 
 async function images(file: Blob) {
@@ -430,4 +439,73 @@ test("a transfer position follows its revision across reordering and identical p
   await db.ingest(["10.png"], "copy");
   assert.equal(book.transferPosition(), null);
   await assert.rejects(previewTransfer(db, "Trial", undefined, position), /Saved page changed/);
+});
+
+test("a recovered chapter transfers before a later chapter committed between reads", async (t) => {
+  const { db, source, root } = await fixture(t);
+  const chapter = ["Chapter 2/10.png", "Chapter 2/2.png"];
+  await mkdir(join(source, "Chapter 2"));
+  await writeFile(join(source, chapter[0]), first);
+  await writeFile(join(source, chapter[1]), second);
+  const job = await db.queueCopy(chapter);
+  const stop = new AbortController();
+  await assert.rejects(
+    db.resumeCopy(job, stop.signal, () => stop.abort()),
+    { name: "AbortError" },
+  );
+
+  const backup = await db.snapshot(root);
+  const working = join(root, "working");
+  const expected = { revisions: 2, references: 0, queued: 2, objects: 2 };
+  const verify = (dir: string) => verifyRecoverySnapshot(dir, backup.catalogDigest);
+  await rename(source, source + "-away");
+  assert.deepEqual(await verify(backup.directory), expected);
+  await cp(backup.directory, working, { recursive: true });
+  assert.deepEqual(await verify(working), expected);
+  await rename(source + "-away", source);
+
+  const restored = await openLocalLibrary(working, source, "resume");
+  try {
+    assert.equal(await restored.resumeCopy(job), 2);
+    assert.deepEqual(restored.pendingCopies(), []);
+    await mkdir(join(source, "Chapter 3"));
+    const extra = "Chapter 3/1.png";
+    await writeFile(join(source, extra), first);
+    const peer = await openLocalLibrary(working, source, "resume");
+    try {
+      let reads = 0;
+      const file = await previewTransfer(
+        {
+          ...restored,
+          async read(revision) {
+            const bytes = await restored.read(revision);
+            if (++reads === 1) {
+              const late = await peer.queueCopy([extra]);
+              assert.equal(await peer.resumeCopy(late), 1);
+            }
+            return bytes;
+          },
+        },
+        "Shelf",
+      );
+      const committed = [
+        ["Shelf/2.png", first],
+        ["Shelf/10.png", second],
+        ["Shelf/Chapter 2/2.png", second],
+        ["Shelf/Chapter 2/10.png", first],
+      ];
+      assert.deepEqual(await images(file), committed);
+      assert.deepEqual(await images(await previewTransfer(restored, "Shelf")), [
+        ...committed,
+        ["Shelf/" + extra, first],
+      ]);
+    } finally {
+      peer.close();
+    }
+  } finally {
+    restored.close();
+  }
+  assert.ok(db.hasPendingCopy(job));
+  assert.equal(db.list().length, 2);
+  assert.deepEqual(await verify(backup.directory), expected);
 });

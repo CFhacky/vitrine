@@ -3,6 +3,7 @@ import { createOcrDecoder } from "./ocr-decode";
 import { createChapterWorker, recognizeInWorker } from "./ocr-worker";
 import { pageDigest } from "./page-digest";
 import { addTextBox, type TextBox } from "./page-text";
+import { readPart } from "./read-part";
 import workerUrl from "tesseract.js/dist/worker.min.js?url";
 import coreUrl from "tesseract.js-core/tesseract-core-lstm.wasm.js?url";
 import modelUrl from "@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url";
@@ -34,7 +35,7 @@ export async function identifyModel(file?: File) {
 async function checkedModel(file: File) {
   if (file.size !== 1130365 && file.size !== 2294433)
     throw Error("Unrecognized OCR model. Choose fra.traineddata or spa.traineddata from tessdata_fast 4.1.0.");
-  const data = new Blob([await file.arrayBuffer()]);
+  const data = new Blob([await readPart(file)]);
   const digest = await pageDigest(data);
   if (
     file.size === 1130365 &&
