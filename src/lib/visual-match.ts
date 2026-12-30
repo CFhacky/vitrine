@@ -1,3 +1,5 @@
+import { createBitmapDecoder } from "./ocr-decode.ts";
+
 // Evaluate only the selected comparison chapter. Never persist previews or
 // fingerprints, and keep just one decoded candidate alive at a time.
 const side = 32;
@@ -41,13 +43,17 @@ function sampleContext() {
   return ctx;
 }
 
+// Rapid cancel/retry can otherwise start unbounded concurrent decodes.
+// Keep the same slot across selection changes and close late bitmaps.
+const decodeImage = createBitmapDecoder((blob) => createImageBitmap(blob), 90_000);
+
 export async function visualSample(
   blob: Blob,
   signal: AbortSignal,
   context?: CanvasRenderingContext2D,
 ): Promise<Sample | null> {
   signal.throwIfAborted();
-  const bitmap = await createImageBitmap(blob);
+  const bitmap = await decodeImage(blob, signal);
   try {
     signal.throwIfAborted();
     if (bitmap.width * bitmap.height > 48_000_000) return null;

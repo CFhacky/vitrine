@@ -2,18 +2,17 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { revealDialogFocus } from "./dialog-focus";
 import { ScanText, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
-import { buildLibrary } from "@/lib/library";
+import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
+import type { ReaderIndex } from "./reader";
 import { chapterRecognizer, identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
 import { createPageTextIndexer, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
 import { readProgress } from "@/lib/progress";
-import { pageIndex } from "@/lib/page-targets";
 import { NotebookSubjects } from "./notebook-subjects";
 import "./text-search.css";
 
-type Props = { current: Piece; onJump: (id: string) => void };
+type Props = { indexData: ReaderIndex; current: Piece; onJump: (id: string) => void };
 const batch = 12;
 
 // Browser decoders and file readers can include private paths in exceptions.
@@ -116,8 +115,7 @@ function watchSearchLayout(description: HTMLParagraphElement | null) {
   return () => observer.disconnect();
 }
 
-function SearchPanel({ current, onJump }: Props) {
-  const { pieces, shelves } = useCabinet();
+function SearchPanel({ indexData: { library, byId, visibleId }, current, onJump }: Props) {
   const [query, setQuery] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
   const [limit, setLimit] = useState(batch);
@@ -171,23 +169,15 @@ function SearchPanel({ current, onJump }: Props) {
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
-  // Build only while the dialog is open. Use the same chapter and page
-  // ordering as the notebook so opening a result lands at its citation.
-  const library = useMemo(
-    () => buildLibrary(pieces, shelves, new Set(), UNSORTED_ID),
-    [pieces, shelves],
-  );
-  const visibleId = useMemo(() => pageIndex(pieces), [pieces]);
   const allowed = useMemo(
     () =>
       readThrough(
         library.find((series) => series.shelfId === current.shelfId),
         current.id,
-        new Set(readProgress().seen),
+        new Set(readProgress().seen.map(visibleId)),
       ),
-    [library, current.id, current.shelfId],
+    [library, current.id, current.shelfId, visibleId],
   );
-  const byId = useMemo(() => new Map(pieces.map((piece) => [piece.id, piece])), [pieces]);
   const indexPage = useMemo(createPageTextIndexer, []);
   const pages = useMemo(() => {
     return library.flatMap((series) =>
@@ -493,7 +483,7 @@ function SearchPanel({ current, onJump }: Props) {
   );
 }
 
-export function TextSearch({ current, onJump }: Props) {
+export function TextSearch({ indexData, current, onJump }: Props) {
   const [open, setOpen] = useState(false);
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
@@ -519,6 +509,7 @@ export function TextSearch({ current, onJump }: Props) {
             </Dialog.Close>
           </div>
           <SearchPanel
+            indexData={indexData}
             current={current}
             key={current.id}
             onJump={(id) => {

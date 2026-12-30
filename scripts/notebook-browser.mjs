@@ -141,6 +141,8 @@ try {
             const blob = await new Promise((r) => canvas.toBlob(r));
             rows.push({
               id,
+              ...(sample === "notes" && id === "3-1-1" ? { joinedIds: ["old-join"] } : {}),
+              ...(sample === "notes" && ["3-1-2", "3-1-3"].includes(id) ? { joinedIds: ["shared-join"] } : {}),
               shelfId: "s" + s,
               title: "Chapter " + n + " image " + j,
               artist: "",
@@ -165,6 +167,12 @@ try {
               ).join("");
             }
           }
+      }
+      if (sample === "aliases") {
+        // A stale join ID can also identify a live page in another series.
+        rows[1].joinedIds = ["shared-join", "2-1-3"];
+        rows[2].joinedIds = ["shared-join"];
+        rows[3].joinedIds = ["former-join"];
       }
       const t = db.transaction(["shelves", "pieces"], "readwrite");
       names.forEach((name, index) =>
@@ -211,29 +219,38 @@ async function checkPageSlider({ freshCabinet, button, seed, errors }) {
   await page.keyboard.press("End");
   const last = page.getByText("120–121 of 121", { exact: true });
   await last.waitFor();
-  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   const slider = page.getByRole("slider", { name: "Page", exact: true });
   await button(page, "Previous page").focus();
   await page.keyboard.press("Tab");
-  for (const [width, height] of [[320, 240], [390, 700], [568, 320]]) {
+  for (const [width, height, scale] of [
+    [320, 240, 200], [390, 700, 200], [568, 320, 200], [390, 300, 400], [320, 240, 400],
+  ]) {
     await page.setViewportSize({ width, height });
+    await page.evaluate((size) => (document.documentElement.style.fontSize = size + "%"), scale);
     assert.ok(await slider.evaluate((el) => {
       const box = el.getBoundingClientRect();
       const footer = el.closest("footer");
       return el === document.activeElement && box.width >= 80 && box.height >= 40 &&
-        footer.scrollWidth <= footer.clientWidth && box.bottom <= innerHeight &&
-        el === document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-    }), "Hidden or collapsed Page slider at " + width);
+        footer.scrollWidth <= footer.clientWidth && footer.getBoundingClientRect().bottom <= innerHeight + 1 &&
+        parseFloat(getComputedStyle(footer.querySelector("output")).fontSize) >= 28 &&
+        document.querySelector(".vr-stage").clientHeight >= 44 &&
+        Array.from(footer.querySelectorAll("button,input")).every((control) => {
+          const rect = control.getBoundingClientRect();
+          return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        });
+    }), `Hidden reader page or controls at ${width}×${height}, ${scale}% text`);
+    if (width === 320) {
+      await page.keyboard.press("Home");
+      await page.getByText("1 of 121", { exact: true }).waitFor();
+      await page.keyboard.press("End");
+      await last.waitFor();
+    }
   }
-  await page.keyboard.press("Home");
-  await page.getByText("1 of 121", { exact: true }).waitFor();
-  await page.keyboard.press("End");
-  await last.waitFor();
   await page.keyboard.press("Escape");
   await page.locator(".vr-stage:focus").waitFor();
   await page.close();
   assert.deepEqual(errors, []);
-  console.log("PASS visible Page slider, Home, End and Escape at 200% text with 121 pages.");
+  console.log("PASS visible reader and Page slider at 200–400% text with 121 pages, Home, End and Escape.");
 }
 
 // Landscape pages can fit entirely above or below the midpoint in a tall
@@ -978,7 +995,7 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
 async function checkReadLater({ freshCabinet, button, seed, errors }) {
   // Another tab records a bookmark after this reader has already loaded.
   const stale = await freshCabinet({}, true);
-  await seed(stale);
+  await seed(stale, "aliases");
   await stale.reload();
   await button(stale, "Start reading").click();
   await stale.waitForFunction(() => JSON.parse(localStorage.getItem("vitrine-progress"))?.history.length);
@@ -987,7 +1004,7 @@ async function checkReadLater({ freshCabinet, button, seed, errors }) {
   await peer.goto(stale.url());
   await peer.evaluate(() => {
     const state = JSON.parse(localStorage.getItem("vitrine-progress"));
-    state.bookmarks = ["2-1-3"];
+    state.bookmarks = ["2-1-3", "shared-join", "former-join"];
     state.seen.push("2-1-3");
     state.history.unshift("2-1-3");
     state.exported = ["2-1-3"];
@@ -1009,11 +1026,29 @@ async function checkReadLater({ freshCabinet, button, seed, errors }) {
   await button(stale, "Next page").click();
   await stale.waitForFunction(() => JSON.parse(localStorage.getItem("vitrine-progress"))?.history[0] === "1-1-2");
   const turn = await stale.evaluate(() => JSON.parse(localStorage.getItem("vitrine-progress")));
-  assert.deepEqual(turn.bookmarks.sort(), ["1-1-1", "2-1-3"]);
+  assert.deepEqual(turn.bookmarks.sort(), ["1-1-1", "2-1-3", "former-join", "shared-join"]);
   assert.deepEqual(turn.exported, ["2-1-3"]);
   assert.ok(turn.seen.includes("2-1-3"));
   assert.equal(turn.page.other, "2-1-3");
   assert.deepEqual(turn.history.slice(1, 3), ["1-1-3", "2-1-3"]);
+  const bookmark = button(stale, "Bookmark");
+  const marks = () => stale.evaluate(() => JSON.parse(localStorage.getItem("vitrine-progress")).bookmarks.sort());
+  await bookmark.focus();
+  const initial = await bookmark.getAttribute("aria-pressed");
+  await stale.keyboard.press("b");
+  assert.deepEqual(await marks(), [...turn.bookmarks, "1-1-2"].sort());
+  assert.equal(initial, "false");
+  assert.equal(await bookmark.getAttribute("aria-pressed"), "true");
+  await stale.keyboard.press("Space");
+  assert.deepEqual(await marks(), turn.bookmarks);
+  await stale.keyboard.press("PageDown");
+  assert.equal(await bookmark.getAttribute("aria-pressed"), "false");
+  await stale.keyboard.press("PageDown");
+  assert.equal(await bookmark.getAttribute("aria-pressed"), "true");
+  await stale.keyboard.press("Enter");
+  assert.deepEqual(await marks(), ["1-1-1", "2-1-3", "shared-join"]);
+  assert.ok(await bookmark.evaluate(el => document.activeElement === el));
+  console.log("PASS keyboard bookmark toggles preserve disputed aliases and other live pages after peer edits.");
   await peer.close();
   await stale.context().close();
   console.log("PASS stale reader preserves another tab's bookmark, export, history and chapter progress.");
@@ -1139,7 +1174,7 @@ async function checkReadLater({ freshCabinet, button, seed, errors }) {
 
 async function checkNotes({ freshCabinet, button, seed, errors }) {
   const page = await freshCabinet({ viewport: { width: 320, height: 700 } });
-  await seed(page);
+  await seed(page, "notes");
   await page.evaluate(() => {
     const notes = Array.from({ length: 144 }, (_, i) => ({
       id: [1 + Math.floor(i / 48), 1 + Math.floor(i / 6) % 8, 1 + i % 6].join("-"),
@@ -1147,6 +1182,9 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
       changed: "2026-01-01", text: "Study " + (i + 1),
       tags: i < 49 ? ["Café"] : ["Outside"],
     }));
+    // After Undo the first page of the third series inherits the join.
+    // Both the saved note and the visit below still use the old ID.
+    notes.find(note => note.id === "3-1-1").id = "old-join";
     localStorage.setItem("vitrine-notebook-v1", JSON.stringify(notes));
   });
   await page.reload();
@@ -1222,6 +1260,7 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   const links = panel.locator("ol li button");
   assert.equal(await links.count(), 0, "Collapsed subjects mounted references");
   const topic = panel.getByText("Topic 1 · 47 notes", { exact: true });
+  assert.equal(await topic.count(), 1, "Read-through lost the old join after Undo");
   await topic.press("Enter");
   await links.first().waitFor();
   assert.equal(await links.count(), 24);
@@ -1269,6 +1308,23 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   await page.getByText("1 of 6", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
   console.log("PASS 320 × 240 at 200% text, visible notebook and search focus wrap, subject descriptions, filter and jump.");
+
+  // A disputed visit cannot count as either earlier page. A future page
+  // must stay out of scope whether skipped (5) or previously visited (6).
+  for (let i = 0; i < 3; i++) await button(page, "Next page").press("Enter");
+  await page.getByText("4 of 6", { exact: true }).waitFor();
+  await page.evaluate(() => {
+    const progress = JSON.parse(localStorage.getItem("vitrine-progress"));
+    progress.seen = ["old-join", "shared-join", "3-1-6"];
+    localStorage.setItem("vitrine-progress", JSON.stringify(progress));
+  });
+  await searchTrigger.press("Enter");
+  await subjects.press("Enter");
+  await panel.getByText("Topic 1 · 2 notes", { exact: true }).press("Enter");
+  await links.first().waitFor();
+  assert.deepEqual(await links.allTextContents(), ["Go to Chapter 1 · p. 1", "Go to Chapter 1 · p. 4"]);
+  assert.deepEqual(errors, []);
+  console.log("PASS disputed join visits and future pages excluded from notebook subjects.");
   await page.close();
 }
 

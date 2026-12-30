@@ -8,7 +8,16 @@ import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2, Minus, Plus } from "lucide-react";
 import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
+import type { Series } from "@/lib/library";
 import "./reader.css";
+
+// The cabinet already grouped the full collection and resolved joined pages.
+// Use the same snapshot for navigation, citations and searchable text.
+export type ReaderIndex = {
+  library: readonly Series[];
+  byId: ReadonlyMap<string, Piece>;
+  visibleId: (id: string) => string;
+};
 
 type Fit = "width" | "height" | "page";
 type Options = { mode: "single" | "spread" | "scroll"; rtl: boolean; fit: Fit; cover: boolean; trim: number };
@@ -36,9 +45,11 @@ function sheets(pieces: Piece[], spread: boolean, cover: boolean) {
 }
 
 export function ReadView({
+  indexData,
   seriesName, chapterLabel, pieces, cursorId, rtl, fit, onCursor, onOpen, onBack, listPosition,
   onPrevChapter, onNextChapter, onBookmark, onSeen, bookmarkIds = [], onNoteJump,
 }: {
+  indexData: ReaderIndex;
   seriesName?: string;
   listPosition?: string;
   chapterLabel: string;
@@ -75,11 +86,15 @@ export function ReadView({
   const alignedTop = useRef<number | null>(null);
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
   const current = pieces[index];
-  const sources = current ? noteSources(current) : { leaves: [], joins: [] };
-  const anchors = current ? pageTargets(current).map(target => target.id) : [];
+  // A disputed alias or an ID now active elsewhere cannot own this
+  // page's bookmark. Use the same projection as the notebook and gallery.
+  const belongsHere = (id: string) => indexData.visibleId(id) === current.id;
+  const anchors = current ? pageTargets(current).map(target => target.id).filter(belongsHere) : [];
+  const parts = current ? noteSources(current).leaves.filter(belongsHere) : [];
+  if (current && !parts.length) parts.push(current.id);
   const bookmarked = anchors.some(id => bookmarkIds.includes(id));
   function toggleBookmark() {
-    onBookmark(bookmarked ? anchors : sources.leaves, !bookmarked);
+    onBookmark(bookmarked ? anchors : parts, !bookmarked);
   }
   const scrolling = prefs.mode === "scroll";
   const groups = sheets(pieces, prefs.mode === "spread", prefs.cover);
@@ -269,10 +284,10 @@ export function ReadView({
         <button onClick={toggleBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
         </button>
-        <Notebook current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
-          parts={sources.leaves} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
+        <Notebook indexData={indexData} current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
+          parts={parts} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
           onJump={jumpToPage}/>
-        <TextSearch current={current} onJump={jumpToPage}/>
+        <TextSearch indexData={indexData} current={current} onJump={jumpToPage}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
         <Dialog.Trigger title="Reading settings" aria-label="Reading settings"><Settings2 /></Dialog.Trigger>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
