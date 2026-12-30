@@ -19,6 +19,31 @@ export function isBookArchive(file: Pick<File, "name">) {
   return /\.(cbz|zip)$/i.test(file.name);
 }
 
+// Browser errors can quote a local path. Retain only known fixed archive and catalog
+// diagnostics, without propagating attached entry or source metadata.
+export async function readImportData<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (
+      error instanceof Error &&
+      [
+        "Image changed or damaged. Original catalog entry retained.",
+        "Source volume changed. Reopen the catalog.",
+        "Object directory changed. Reopen the catalog.",
+        "File changed while reading.",
+        "Invalid CRC32",
+        "Ambiguous archive",
+        "Unsafe filename",
+        "Overlapping entry found",
+        "File contains encrypted entry",
+      ].includes(error.message)
+    ) throw Error(error.message);
+    throw Error("Could not read the selected file. Check access and select it again.");
+  }
+}
+
 // JSZip 3.10 exposes per-entry stream helpers and sizes at runtime only.
 // Bound the real output as well as declared lengths. Avoid checkCRC32:true,
 // which decompresses every entry in parallel before any image policy can run.
@@ -34,7 +59,7 @@ function entryBytes(
 ) {
   const { uncompressedSize: size, crc32: expected } = entry._data;
   if (!Number.isSafeInteger(size) || size < 1 || size > limit)
-    throw Error("Empty or oversized entry: " + entry.name);
+    throw Error("Empty or oversized entry.");
   const result = new Uint8Array(size);
   let written = 0;
   return new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
@@ -43,16 +68,16 @@ function entryBytes(
       .on("data", (chunk) => {
         if (written + chunk.length > size) {
           stream.pause();
-          reject(Error("Expanded entry exceeds declared size: " + entry.name));
+          reject(Error("Expanded entry exceeds declared size."));
           return;
         }
         result.set(chunk, written);
         written += chunk.length;
       })
-      .on("error", reject)
+      .on("error", () => reject(Error("Damaged entry. Choose an intact archive.")))
       .on("end", () => {
         if (written !== size || crc32(result) >>> 0 !== expected >>> 0)
-          reject(Error("Damaged entry: " + entry.name));
+          reject(Error("Damaged entry. Choose an intact archive."));
         else resolve(result);
       })
       .resume();
@@ -86,40 +111,41 @@ function checkDirectory(raw: ArrayBuffer) {
 
 function checkSize(
   { width, height }: { width: number; height: number },
-  name: string,
+  location: string,
 ) {
   if (width * height > MAX_PIXELS || width < 1 || height < 1)
-    throw Error("Invalid or oversized image: " + name);
+    throw Error("Invalid or oversized image" + location);
 }
 
 export async function previewPage(
   bytes: Uint8Array<ArrayBuffer>,
-  name: string,
+  pageNumber?: number,
 ) {
+  const location = pageNumber ? " at page " + pageNumber + "." : ".";
   const mime = sniffImageMime(bytes);
-  if (!mime) throw Error("Unrecognized image: " + name);
+  if (!mime) throw Error("Unrecognized image" + location);
   const blob = new Blob([bytes], { type: mime });
   let size = imageDimensions(bytes);
-  if (size) checkSize(size, name);
+  if (size) checkSize(size, location);
   if (typeof createImageBitmap === "function") {
     const bitmap = await createImageBitmap(blob).catch(() => {
-      throw Error("Unreadable image: " + name);
+      throw Error("Unreadable image" + location);
     });
     size = { width: bitmap.width, height: bitmap.height };
     bitmap.close();
   }
-  if (!size) throw Error("Could not read dimensions: " + name);
-  checkSize(size, name);
+  if (!size) throw Error("Could not read dimensions" + location);
+  checkSize(size, location);
   return { mime, blob, size };
 }
 
 export async function validatePage(
   bytes: Uint8Array<ArrayBuffer>,
-  name: string,
+  pageNumber: number,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const page = await previewPage(bytes, name);
+  const page = await previewPage(bytes, pageNumber);
   signal?.throwIfAborted();
   const sourceDigest = await pageDigest(page.blob);
   signal?.throwIfAborted();
@@ -147,11 +173,14 @@ type Book = { title: string; chapters: number; pages: BookPage[] };
 export async function readBook(file: File): Promise<Book> {
   if (!isBookArchive(file) || file.size > MAX_BOOK)
     throw Error("Choose a CBZ or ZIP up to 256 MiB.");
-  const data = await file.arrayBuffer();
+  const data = await readImportData(() => file.arrayBuffer());
   const count = checkDirectory(data);
   const { default: JSZip } = await import("jszip");
   const { default: crc32 } = await import("jszip/lib/crc32.js");
-  const zip = await JSZip.loadAsync(data);
+  // JSZip can include the original entry name in malformed ZIP errors.
+  const zip = await JSZip.loadAsync(data).catch(() => {
+    throw Error("Could not open this archive. Choose an intact, unencrypted ZIP or CBZ.");
+  });
   const entries = Object.values(zip.files) as LoadedEntry[];
   if (entries.length !== count)
     throw Error("Duplicate or ambiguous paths in ZIP.");
@@ -169,7 +198,7 @@ export async function readBook(file: File): Promise<Book> {
       /[\\\0]/.test(path) ||
       paths.has(key)
     )
-      throw Error("Unsafe or duplicate archive path: " + path);
+      throw Error("Unsafe or duplicate archive path.");
     paths.add(key);
     if (/(?:^|\/)(?:__MACOSX\/|\.)/.test(path)) continue;
     const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
@@ -253,7 +282,7 @@ export async function readBook(file: File): Promise<Book> {
       const bytes = await entryBytes(entry, MAX_IMAGE, crc32);
       const { mime, blob, size, sourceDigest } = await validatePage(
         bytes,
-        entry.name,
+        pages.length + 1,
       );
       pages.push({
         title: label + " Page " + (index + 1),

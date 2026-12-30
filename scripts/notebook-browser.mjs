@@ -4,6 +4,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkDialogWrap } from "./dialog-wrap.mjs";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -33,8 +34,8 @@ try {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
-    import {Toaster} from "sonner";
-    createRoot(document.getElementById("root")!).render(<><CabinetApp/>${largeHistory ? "<Toaster/>" : ""}</>);
+    import {CabinetNotifications} from "../src/components/cabinet/notifications";
+    createRoot(document.getElementById("root")!).render(<><CabinetApp/>${largeHistory ? "<CabinetNotifications/>" : ""}</>);
   `,
   );
   await writeFile(
@@ -898,6 +899,12 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   await button(page, "Notebook").press("Enter");
   const entries = page.locator(".vn-entry");
   await page.getByText("Notebook · 144").waitFor();
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  await checkDialogWrap(page, button(page, "Close notebook"), button(page, "Show more notes and bookmarks"));
   assert.equal(await entries.count(), 24, "Initial notebook rendered too many entries");
   const query = page.getByLabel("Search bookmarks and notes");
   await query.fill("CAFE\u0301");
@@ -947,14 +954,15 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
     for (const note of notes) note.tags = tags;
     localStorage.setItem(key, JSON.stringify(notes));
   });
-  await page.setViewportSize({ width: 320, height: 480 });
   const searchTrigger = button(page, "Search page text");
   await searchTrigger.press("Enter");
   const words = page.getByLabel("Find words or a phrase");
   await words.waitFor();
   assert.ok(await words.evaluate(el => el === document.activeElement));
   const panel = page.locator(".vt-subjects");
-  await panel.getByText("Notebook subjects", { exact: true }).press("Enter");
+  const subjects = panel.getByText("Notebook subjects", { exact: true });
+  await checkDialogWrap(page, button(page, "Close text search"), subjects);
+  await subjects.press("Enter");
   await panel.getByText("16 subjects", { exact: true }).waitFor();
   const links = panel.locator("ol li button");
   assert.equal(await links.count(), 0, "Collapsed subjects mounted references");
@@ -1005,7 +1013,7 @@ async function checkNotes({ freshCabinet, button, seed, errors }) {
   await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Search page text");
   await page.getByText("1 of 6", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("PASS 320 px subject descriptions, keyboard filter, jump and search focus restoration.");
+  console.log("PASS 320 × 240 at 200% text, visible notebook and search focus wrap, subject descriptions, filter and jump.");
   await page.close();
 }
 
@@ -1064,6 +1072,7 @@ async function checkProgress({ freshCabinet, seed, button, errors }) {
 // A bookmark grows progress by only a few characters. Fill the last block
 // down to one character and observe the browser's own write refusal.
 async function checkQuotaRetry(page, button) {
+  await page.setViewportSize({ width: 320, height: 480 });
   await page.evaluate(() => {
     const block = "x".repeat(256 * 1024);
     const put = (key, value) => {
@@ -1107,6 +1116,32 @@ async function checkQuotaRetry(page, button) {
   });
   assert.deepEqual(refused, ["QuotaExceededError", true]);
   await page.getByText("Reading progress is only in this tab. Check browser storage and turn a page to retry before closing.", {exact:true}).waitFor();
+  // Check hit targets while the warning is still on screen. The user may
+  // turn a page to retry without first dismissing the message.
+  const warning = page.locator('[data-sonner-toast][data-mounted="true"]');
+  await warning.hover();
+  assert.ok(await warning.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 &&
+      rect.bottom <= document.querySelector(".vr footer").getBoundingClientRect().top &&
+      el.scrollWidth <= el.clientWidth;
+  }), "Warning clips or covers the reader footer");
+  const controls = page.locator(".vr footer button, .vr footer input");
+  assert.ok(await controls.evaluateAll(items => items.length >= 3 && items.every(item => {
+    const rect = item.getBoundingClientRect();
+    return item.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+  })), "Warning blocks a reader control");
+  const dismiss = button(warning, "Close toast");
+  assert.ok(await dismiss.evaluate(el => el.offsetWidth >= 32 && el.offsetHeight >= 32));
+  await button(page, "Bookmark").focus();
+  await page.keyboard.press("Alt+KeyT");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  assert.ok(await dismiss.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Enter");
+  await warning.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.closest(".vr"));
+  console.log("PASS 320 px progress warning leaves the footer usable and returns keyboard focus to the reader.");
   await button(page, "Next page").click();
   await page.getByText("2 of 6", { exact: true }).waitFor();
   await page.getByText("Reading progress saved.", {exact:true}).waitFor();

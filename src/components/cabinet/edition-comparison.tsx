@@ -1,4 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
+import { revealDialogFocus } from "./dialog-focus";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
@@ -228,7 +229,11 @@ export function EditionComparison(props: Props) {
       <Dialog.Trigger>Compare editions</Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="vm-mask" />
-        <Dialog.Content className="ve-compare" onKeyDown={(event) => event.stopPropagation()}>
+        <Dialog.Content
+          className="ve-compare scroll-py-1"
+          onFocusCapture={revealDialogFocus}
+          onKeyDown={(event) => event.stopPropagation()}
+        >
           <div className="ve-bar">
             <Dialog.Title>Compare editions</Dialog.Title>
             <Dialog.Close aria-label="Close comparison">

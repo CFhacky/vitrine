@@ -1,9 +1,11 @@
 import * as Dialog from "@radix-ui/react-dialog";
+import { revealDialogFocus } from "./dialog-focus";
 import { ScanText, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
 import { identifyModel, recognizePage } from "@/lib/local-ocr";
+import type { TextBox } from "@/lib/page-text";
 import { indexPageText, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
 import { readProgress } from "@/lib/progress";
@@ -13,6 +15,58 @@ import "./text-search.css";
 
 type Props = { current: Piece; onJump: (id: string) => void };
 const batch = 12;
+
+// A single Tab stop for all contributing boxes, including a phrase split
+// across distant lines. The next Tab goes to Open page.
+function HighlightPreview({ id, label, boxes }: { id: string; label: string; boxes: TextBox[] }) {
+  const prefix = useId();
+  const list = useRef<HTMLDivElement>(null);
+  const [index, setIndex] = useState(0);
+  function reveal() {
+    if (list.current === document.activeElement)
+      list.current?.children[index]?.scrollIntoView({ block: "center" });
+  }
+  useLayoutEffect(reveal, [index]);
+
+  return (
+    <div className="w-full">
+      <p id={prefix}>Use the up and down arrows to move between highlighted areas.</p>
+      <div className="vt-search-image">
+        <img alt={"Matches on " + label} src={pieceObjectUrl(id) ?? undefined} onLoad={reveal} />
+        <div
+          ref={list}
+          role="listbox"
+          tabIndex={0}
+          aria-label={"Highlights on " + label}
+          aria-describedby={prefix}
+          aria-activedescendant={prefix + "-" + index}
+          onFocus={reveal}
+          onKeyDown={(event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            if (event.key === "ArrowDown") setIndex(Math.min(boxes.length - 1, index + 1));
+            else if (event.key === "ArrowUp") setIndex(Math.max(0, index - 1));
+            else if (event.key === "Home") setIndex(0);
+            else if (event.key === "End") setIndex(boxes.length - 1);
+            else return;
+            event.preventDefault();
+          }}
+        >
+          {boxes.map(({ x, y, w, h, text }, i) => (
+            <span
+              key={i}
+              id={prefix + "-" + i}
+              role="option"
+              aria-label={text}
+              aria-selected={index === i}
+              onClick={() => setIndex(i)}
+              style={{ left: x * 100 + "%", top: y * 100 + "%", width: w * 100 + "%", height: h * 100 + "%" }}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function SearchPanel({ current, onJump }: Props) {
   const { pieces, shelves } = useCabinet();
@@ -261,6 +315,7 @@ function SearchPanel({ current, onJump }: Props) {
                   >
                     {expanded ? "Hide" : "Preview"} highlights
                   </button>
+                  {expanded && <HighlightPreview id={id} label={label} boxes={hit.boxes} />}
                   <button
                     type="button"
                     aria-label={"Open page · " + label}
@@ -269,23 +324,6 @@ function SearchPanel({ current, onJump }: Props) {
                     Open page
                   </button>
                 </div>
-                {expanded && (
-                  <div className="vt-search-image">
-                    <img alt={"Matches on " + label} src={pieceObjectUrl(id) ?? undefined} />
-                    {hit.boxes.map(({ x, y, w, h }, i) => (
-                      <span
-                        aria-hidden="true"
-                        key={i}
-                        style={{
-                          left: x * 100 + "%",
-                          top: y * 100 + "%",
-                          width: w * 100 + "%",
-                          height: h * 100 + "%",
-                        }}
-                      />
-                    ))}
-                  </div>
-                )}
               </li>
             );
           })}
@@ -310,7 +348,8 @@ export function TextSearch({ current, onJump }: Props) {
       <Dialog.Portal>
         <Dialog.Overlay className="vn-mask" />
         <Dialog.Content
-          className="vn-sheet vt-search"
+          className="vn-sheet vt-search scroll-py-1"
+          onFocusCapture={revealDialogFocus}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             document.querySelector<HTMLInputElement>(".vt-search input")?.focus();

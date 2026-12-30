@@ -248,3 +248,44 @@ test("malformed, oversized, empty or cancelled folder imports produce no page ba
     { name: "AbortError" },
   );
 });
+
+test("a damaged CBZ must not expose inner filenames from the archive parser", async () => {
+  const zip = new JSZip();
+  zip.file("private-cabinet?source=folio.invalid.png", png);
+  const raw = await zip.generateAsync({ type: "nodebuffer" });
+  const directory = raw.indexOf(Buffer.from([0x50, 0x4b, 1, 2]));
+  assert.ok(directory > 0);
+  // Unsupported compression. JSZip includes the entire inner filename in its error.
+  raw.writeUInt16LE(99, 8);
+  raw.writeUInt16LE(99, directory + 10);
+  await assert.rejects(readBook(new File([new Uint8Array(raw)], "book.cbz")), {
+    message: "Could not open this archive. Choose an intact, unencrypted ZIP or CBZ.",
+  });
+});
+
+test("image validation reports position without the source path or title", async () => {
+  const name = "Private?folio.invalid.png";
+  const zip = new JSZip();
+  zip.file(name, "bad");
+  const damaged = new File([await zip.generateAsync({ type: "blob" })], "book.cbz");
+  const error = { message: "Unrecognized image at page 1." };
+  await assert.rejects(readBook(damaged), error);
+  await assert.rejects(prepareFolder(await planFolder([fileAt("Private/" + name, "bad")])), error);
+});
+
+test("browser read errors stay private while cancellation still wins", async () => {
+  const issue = new DOMException("file:///private/folio.invalid", "NotReadableError");
+  const file = fileAt("Private/folio.invalid.png");
+  const plan = await planFolder([file]);
+  const book = new File([png], "Private.cbz");
+  file.arrayBuffer = book.arrayBuffer = async () => { throw issue; };
+  const error = { message: "Could not read the selected file. Check access and select it again." };
+  await assert.rejects(readBook(book), error);
+  await assert.rejects(prepareFolder(plan), error);
+  const controller = new AbortController();
+  file.arrayBuffer = async () => {
+    controller.abort();
+    throw issue;
+  };
+  await assert.rejects(prepareFolder(plan, controller.signal), { name: "AbortError" });
+});

@@ -183,3 +183,15 @@ If a progress save fails, the reader warns you above the page controls. After fr
 ## If a backup stops during an import
 
 Moving a page out of **Held for review** can change two storage records while a backup is being prepared. If Vitrine reports a change, let edits finish in every tab and try the download again. No partial file is offered. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
+
+## Testing the offline reader
+
+These are disposable development fixtures. They generate their own images and do not open your cabinet. The offline preview is separate from the normal web reader.
+
+- Run `VITRINE_BROWSER=chromium VITRINE_VISUAL_PAGES=512 npm run test:reader` for the reader checks. Select `firefox` or `webkit` for the other Playwright engines. The quota case fills only an isolated browser profile. It checks the failure message, frees space and verifies the bookmark and reading position after reload.
+- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. The launcher removes the temporary directory when it exits.
+- To exercise the catalog and queue under the same Electron runtime, run `ELECTRON_RUN_AS_NODE=1 /absolute/path/to/electron --experimental-strip-types --test --test-concurrency=1 src/desktop/*.test.ts`.
+
+Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Direct jumps to missing references report that the source is needed. Normal page turns report how many references were skipped. A damaged managed page stops the turn and offers a retry. Escape closes the preview.
+
+The Electron check runs offscreen on Linux. It does not install a desktop app, test a Windows drive, or settle the choice of native shell.

@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { Piece } from "./cabinet-store.ts";
 import { pageDigest } from "./page-digest.ts";
-import { applyTransfer, copyHeldPage, deleteAndRetain, prepareTransfers } from "./pdf-retention.ts";
+import { applyTransfer, copyHeldPage, copyUndoPage, deleteAndRetain, prepareTransfers } from "./pdf-retention.ts";
 
 function page(id: string): Piece & { blob: Blob } {
   return {
@@ -150,4 +150,27 @@ test("releasing a held spread detaches images, damaged history and PDF without c
   original.pdfSource!.digest = "0".repeat(64);
   await assert.rejects(copyHeldPage(row), /checksum/);
   assert.equal(await original.pdfSource!.blob.text(), "PDF");
+});
+
+test("Undo keeps damaged bytes and their audit digests while held-page release still verifies", async () => {
+  for (const target of ["image", "pdf"]) {
+    const row = await fixture();
+    const child = row.originals![1];
+    if (target === "image")
+      child.blob = new Blob(["?"], { type: child.blob.type });
+    else child.pdfSource!.blob = new Blob(["bad"], { type: "application/pdf" });
+    await assert.rejects(copyHeldPage(row), /checksum/);
+    const copy = await copyUndoPage(row);
+    const saved = copy.originals![1];
+    assert.notEqual(saved.blob, child.blob);
+    assert.notEqual(saved.pdfSource!.blob, child.pdfSource!.blob);
+    assert.equal(saved.sourceDigest, child.sourceDigest);
+    assert.equal(saved.pdfSource!.digest, child.pdfSource!.digest);
+    assert.equal(await saved.blob.text(), target === "image" ? "?" : "x");
+    assert.equal(
+      await saved.pdfSource!.blob.text(),
+      target === "pdf" ? "bad" : "PDF",
+    );
+    assert.equal(await saved.imageHistory![0].blob!.text(), "!");
+  }
 });

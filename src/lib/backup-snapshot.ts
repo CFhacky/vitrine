@@ -53,12 +53,22 @@ export async function captureWithPreferences<T extends { shelves: readonly { id:
     const key = storage.key(index);
     if (key?.startsWith(prefix)) before.set(key, storage.getItem(key));
   }
-  const { library, journal } = await captureBackup(readLibrary, signal, readJournal);
+  // Equal endpoint values can conceal a change followed by a reset while
+  // the library was read. Keep only affected key names until capture ends.
+  const changed = new Set<string | null>();
+  const onStorage = ({ storageArea, key }: StorageEvent) => {
+    if (storageArea === storage && (key === null || before.has(key) || key.startsWith(prefix)))
+      changed.add(key);
+  };
+  globalThis.window?.addEventListener("storage", onStorage);
+  const { library, journal } = await captureBackup(readLibrary, signal, readJournal).finally(() =>
+    globalThis.window?.removeEventListener("storage", onStorage),
+  );
   signal?.throwIfAborted();
   const preferences: Record<string, string | null> = {};
   for (const key of [...keys, ...library.shelves.map((s) => prefix + s.id)]) {
     const saved = before.get(key) ?? null;
-    if (saved !== storage.getItem(key))
+    if (changed.has(null) || changed.has(key) || saved !== storage.getItem(key))
       throw Error(
         "Backup stopped because settings or the import queue changed. Wait for edits to finish and try again.",
       );

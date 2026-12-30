@@ -184,6 +184,78 @@ try {
   assert.deepEqual(retry, ["unsorted"]);
   assert.equal((await inventory()).rows.length, 4);
   console.log("PASS stale shelf inserts roll back the batch, retry after reload deduplicates.");
+
+  const retired = await second.evaluate(async () => {
+    const db = window.db;
+    const { id } = await db.addShelf("Retired");
+    const piece = await db.addPiece(await window.input(id, "undo"));
+    window.undo = { piece, blob: db.pieceBlob(piece.id) };
+    await db.removePiece(piece.id);
+    const joined = await window.input(id, "spread");
+    joined.shelfId = "unsorted";
+    window.spread = await db.addPiece(joined);
+    return id;
+  });
+  await first.reload();
+  await first.waitForFunction(() => !!window.db);
+  await first.evaluate((id) => window.db.removeShelf(id), retired);
+  await second.evaluate(async () => {
+    await window.db.restorePieces([window.undo]);
+    const { blob, ...piece } = window.spread.originals[0];
+    await window.db.restorePieces([{ piece, blob }], [window.spread.id]);
+  });
+  await second.reload();
+  await second.waitForFunction(() => !!window.db);
+  const recovered = await second.evaluate(async () => {
+    const { pages } = await window.db.readRawCabinet();
+    const restored = pages.find((p) => p.title === "undo");
+    const split = pages.find((p) => p.title === "spread");
+    return [
+      restored.shelfId,
+      restored.originals[0].shelfId,
+      split.shelfId,
+      await restored.imageHistory[0].blob.text(),
+      await split.pdfSource.blob.text(),
+    ];
+  });
+
+  const backup = await first.evaluate(async () => {
+    const db = window.db;
+    await db.clearAllPieces();
+    const defaults = { id: "unsorted", name: "Unsorted", createdAt: 0 };
+    const legacy = { id: "v1:章/5", name: "Legacy", createdAt: 3 };
+    const record = {
+      ...(await window.input("retired", "archived")),
+      id: "page:1",
+      savedAt: 1,
+      bytes: 8,
+      order: 0,
+    };
+    for (const shelves of [[defaults], [defaults, legacy, legacy]]) {
+      if (shelves.length > 1) record.shelfId = legacy.id;
+      const message = await db.restoreEmptyCabinet(shelves, [record], "bad").then(
+        () => "unexpected success",
+        (error) => error.message,
+      );
+      if (!/malformed/i.test(message) || (await db.hasCabinetCommit("bad")))
+        throw Error("Invalid restore was accepted");
+    }
+    await db.restoreEmptyCabinet([defaults, legacy], [record], "legacy");
+    const { pages } = await db.readRawCabinet();
+    return [
+      pages[0].shelfId,
+      pages[0].originals[0].shelfId,
+      record.originals[0].shelfId,
+      await pages[0].originals[0].pdfSource.blob.text(),
+      await db.hasCabinetCommit("legacy"),
+    ];
+  });
+
+  assert.deepEqual(recovered, ["unsorted", "unsorted", "unsorted", "undo", "source spread"]);
+  assert.deepEqual(backup, ["v1:章/5", "unsorted", "retired", "source archived", true]);
+  console.log(
+    "PASS undo, split and legacy restore retain bytes without orphaning active or nested pages.",
+  );
 } finally {
   await browser?.close();
   await rm(dir, { recursive: true, force: true });

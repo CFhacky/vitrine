@@ -1,4 +1,4 @@
-import { applyTransfer, attachments, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
+import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
@@ -79,6 +79,15 @@ export function getCabinetSnapshot(): Snapshot {
 
 export function pieceBlob(id: string): Blob | null {
   return blobs.get(id) ?? null;
+}
+
+// WebKit invalidates file-backed Blobs when the owning row is removed.
+// Capture the entire tree before deleting, stitching or splitting. Share
+// this detached copy between the undo stack and the next live snapshot.
+export async function captureOriginal(piece: Piece, blob: Blob) {
+  if (!detachStoredBlobs()) return { piece, blob };
+  const { blob: image, ...original } = await copyUndoPage({ ...piece, blob });
+  return { piece: original, blob: image };
 }
 
 export function nextOrder(shelfId: string): number {
@@ -602,6 +611,17 @@ export async function changePageLink(expected: Piece, id: string, unlink: boolea
   ) });
 }
 
+// Undo may be the only remaining copy. Use the current default shelf when
+// a peer retired its destination, including beneath a stitched page. Copy
+// metadata so a failed transaction leaves the undo entry or backup intact.
+function restoredPlacement<T extends Piece>(piece: T, shelves: Set<string>): T {
+  const shelfId = shelves.has(piece.shelfId) ? piece.shelfId : UNSORTED_ID;
+  if (!shelves.has(shelfId)) throw Error("Missing default shelf. Restore cancelled.");
+  const next = { ...piece, shelfId };
+  if (piece.originals) next.originals = piece.originals.map((row) => restoredPlacement(row, shelves));
+  return next;
+}
+
 export async function restorePieces(rows: { piece: Piece; blob: Blob }[], removeIds: string[] = []): Promise<void> {
   if (rows.length === 0) return;
   const replaced = new Set(removeIds);
@@ -615,22 +635,37 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
     });
   }
   const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
+  const tx = database.transaction(["pieces", "shelves"], "readwrite");
+  const done = transactionDone(tx);
   const store = tx.objectStore("pieces");
-  for (const piece of joined) guardReplacement(store, piece);
-  for (const id of replaced) store.delete(id);
-  const sources=new Set<string>();
-  const write = () => {
-    if (sources.size) rows=rows.map(row=>({...row,piece:withoutExistingSources(row.piece,sources)}));
-    for (const row of rows) store.add({ ...row.piece, blob: row.blob });
-  };
+  const current = tx.objectStore("shelves").getAll();
+  let shelves: Shelf[] = [];
   let failure: unknown;
-  // A deleted page may have been manually linked elsewhere before Undo.
-  if (joined.length) write();
-  else requireFreeIds(store, new Set(rows.flatMap(({ piece }) => pageTargets(piece).map(t => t.id))), write,
-    (error) => { failure = error; tx.abort(); }, sources);
+  const fail = (error: unknown) => {
+    failure = error;
+    tx.abort();
+  };
+  current.onsuccess = () => {
+    try {
+      shelves = inspectRawRecords(current.result, []).shelves;
+      const destinations = new Set(shelves.map((shelf) => shelf.id));
+      rows = rows.map(({piece, blob}) => ({ piece: restoredPlacement(piece, destinations), blob }));
+      for (const piece of joined) guardReplacement(store, piece);
+      for (const id of replaced) store.delete(id);
+      const sources = new Set<string>();
+      const write = () => {
+        if (sources.size) rows = rows.map(({piece, blob}) => ({piece: withoutExistingSources(piece, sources), blob}));
+        for (const row of rows) store.add({ ...row.piece, blob: row.blob });
+      };
+      // A deleted page may have been manually linked elsewhere before Undo.
+      if (joined.length) write();
+      else requireFreeIds(store, new Set(rows.flatMap(({piece}) => pageTargets(piece).map(t => t.id))), write, fail, sources);
+    } catch (error) {
+      fail(error);
+    }
+  };
   try {
-    await transactionDone(tx);
+    await done;
   } catch (error) {
     throw explain(failure ?? error);
   }
@@ -638,7 +673,7 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
   for (const row of rows) blobs.set(row.piece.id, row.blob);
   const have = new Set(snapshot.pieces.map((piece) => piece.id));
   const added = rows.map((row) => row.piece).filter((piece) => !have.has(piece.id));
-  publish({ ...snapshot, pieces: [...added, ...snapshot.pieces.filter(p => !replaced.has(p.id))] });
+  publish({ ...snapshot, shelves, pieces: [...added, ...snapshot.pieces.filter(p => !replaced.has(p.id))] });
 }
 
 
@@ -730,9 +765,15 @@ export async function retireCabinetCommit(restoreId: string) {
 }
 
 export async function restoreEmptyCabinet(shelves: Shelf[], pages: StoredPiece[], restoreId: string) {
-  if (!shelves.some(s => s.id === UNSORTED_ID) || inspectRawRecords(shelves,pages).issues.some(i=>i.severity === "error")) {
+  const destinations = new Set(shelves.map((shelf) => shelf.id));
+  if (!destinations.has(UNSORTED_ID) || destinations.size !== shelves.length ||
+      inspectRawRecords(shelves,pages).issues.some(i=>i.severity === "error") ||
+      pages.some((page) => !destinations.has(page.shelfId))) {
     throw Error("Malformed backup records. Restore cancelled.");
   }
+  // Older backups can contain nested originals from a removed shelf.
+  pages = pages.map((page) => restoredPlacement(page, destinations));
+  shelves = shelves.map((shelf) => ({ ...shelf }));
   const db = await openDb();
   const tx = db.transaction(["pieces", "shelves"], "readwrite", { durability: "strict" });
   const done = transactionDone(tx);

@@ -6,6 +6,7 @@ import {
   picture,
   previewPage,
   readComicInfo,
+  readImportData,
   validatePage,
   type BookPage,
 } from "./book-import.ts";
@@ -20,9 +21,9 @@ export type FolderFile = Pick<File, "name" | "size" | "webkitRelativePath"> & {
 
 async function readBytes(file: FolderFile, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const bytes = new Uint8Array(await file.arrayBuffer(signal));
+  const bytes = new Uint8Array(await readImportData(() => file.arrayBuffer(signal), signal));
   signal?.throwIfAborted();
-  if (bytes.length !== file.size) throw Error("File changed during import: " + file.name);
+  if (bytes.length !== file.size) throw Error("File changed during import. Select it again.");
   return bytes;
 }
 
@@ -30,7 +31,7 @@ async function readBytes(file: FolderFile, signal?: AbortSignal) {
 // it. Only the later import can commit pages and needs the source digest.
 export async function previewFolderPage(file: FolderFile, signal: AbortSignal) {
   if (!file.size || file.size > MAX_IMAGE) throw Error("Empty image or file over 32 MiB.");
-  const page = await previewPage(await readBytes(file, signal), file.name);
+  const page = await previewPage(await readBytes(file, signal));
   signal.throwIfAborted();
   return page.blob;
 }
@@ -84,11 +85,11 @@ export async function planFolder(
       continue;
     }
     const key = path.toLowerCase();
-    if (seen.has(key)) throw Error("Duplicate path: " + path);
+    if (seen.has(key)) throw Error("Duplicate path. Check for files with the same name.");
     seen.add(key);
     const dir = parts.slice(0, -1).join("/");
     if (!picture.test(path)) {
-      if (file.size > 256 * 1024) throw Error("ComicInfo file exceeds 256 KiB: " + path);
+      if (file.size > 256 * 1024) throw Error("ComicInfo file exceeds 256 KiB.");
       info.set(dir, file);
       continue;
     }
@@ -167,15 +168,13 @@ export function folderSelection(plan: FolderPlan) {
       const label = chapterLabel(ch.label);
       if (!label || labels.has(label))
         throw Error(
-          "Each selected chapter in " +
-            group.title +
-            " needs a different label, such as Chapter 2 or Extra.",
+          "Each selected chapter in a series needs a different label, such as Chapter 2 or Extra.",
         );
       labels.add(label);
       chapters++;
       for (const f of ch.files) {
         if (!Number.isSafeInteger(f.size) || f.size < 1 || f.size > MAX_IMAGE)
-          throw Error("Empty image or file over 32 MiB: " + f.webkitRelativePath);
+          throw Error("Empty image or file over 32 MiB at page " + (count + 1) + ".");
         bytes += f.size;
         count++;
       }
@@ -223,7 +222,7 @@ export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onPr
       for (const [index, file] of ch.files.entries()) {
         const { mime, blob, size, sourceDigest } = await validatePage(
           await readBytes(file, signal),
-          file.webkitRelativePath,
+          done + 1,
           signal,
         );
         pages.push({

@@ -1,12 +1,12 @@
-import { MAX_ENTRIES, MAX_IMAGE, isBookArchive } from "./book-import.ts";
+import { MAX_ENTRIES, MAX_IMAGE, isBookArchive, readImportData } from "./book-import.ts";
 import type { FolderFile } from "./folder-import.ts";
 
 const MiB = 1024 * 1024;
 
 // Bound the directory before asking the ZIP reader to allocate or parse it.
 // Only single-disk classic and ZIP64 archives with conventional trailers.
-async function entryCount(file: Blob) {
-  const tail = new DataView(await file.slice(-65633).arrayBuffer());
+async function entryCount(file: Blob, signal?: AbortSignal) {
+  const tail = new DataView(await readImportData(() => file.slice(-65633).arrayBuffer(), signal));
   const end = tail.byteLength;
   const u16 = (i: number) => tail.getUint16(i, true);
   const u32 = (i: number) => tail.getUint32(i, true);
@@ -48,7 +48,7 @@ export async function archiveFiles(file: File, signal?: AbortSignal): Promise<Fo
   signal?.throwIfAborted();
   if (!isBookArchive(file) || file.size > 8 * 1024 * MiB)
     throw Error("Choose a ZIP or CBZ up to 8 GiB.");
-  const count = await entryCount(file);
+  const count = await entryCount(file, signal);
   signal?.throwIfAborted();
   const { ZipReader, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
   const reader = new ZipReader(new BlobReader(file), {
@@ -59,7 +59,7 @@ export async function archiveFiles(file: File, signal?: AbortSignal): Promise<Fo
     checkOverlappingEntry: true,
     checkCrc32: true,
   });
-  const entries = await reader.getEntries({ signal });
+  const entries = await readImportData(() => reader.getEntries({ signal }), signal);
   signal?.throwIfAborted();
   if (entries.length !== count) throw Error("Inconsistent archive directory.");
   const root = file.name.replace(/\.(cbz|zip)$/i, "") || "Archive";
@@ -100,7 +100,7 @@ export async function archiveFiles(file: File, signal?: AbortSignal): Promise<Fo
             cursor += chunk.length;
           },
         });
-        await entry.getData(sink, { signal: readSignal });
+        await readImportData(() => entry.getData(sink, { signal: readSignal }), readSignal);
         readSignal?.throwIfAborted();
         if (cursor !== size) throw Error("Incomplete archive entry.");
         return bytes.buffer;

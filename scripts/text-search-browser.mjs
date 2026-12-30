@@ -125,6 +125,12 @@ try {
             ctx.fillText("MOON", 50, 85);
             ctx.fillText("VALLEY", 50, 163);
           }
+          if (id === "Orchard24") {
+            // Unspaced search across two extracted glyphs far apart on a tall page.
+            words.push("日", "本");
+            ctx.fillText("日", 24, 38);
+            ctx.fillText("本", 84, 326);
+          }
           const blob = await new Promise((resolve) => canvas.toBlob(resolve));
           const digest = Array.from(
             new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())),
@@ -156,8 +162,8 @@ try {
                     source: target ? "ocr" : "pdf",
                     boxes: words.map((text, index) => ({
                       text,
-                      x: 0.1 + 0.25 * index,
-                      y: 0.2,
+                      x: 0.1 + 0.25 * (index % 2),
+                      y: index === 2 ? 0.05 : index === 3 ? 0.85 : 0.2,
                       w: 0.2,
                       h: 0.08,
                     })),
@@ -407,6 +413,57 @@ try {
   console.log(
     "PASS offline PDF/OCR search, stale exclusion, pagination, aligned highlights, keyboard focus, cross-series navigation and real OCR cancellation, retry and reload.",
   );
+
+  // Tab must reach the marked areas between Preview and Open page.
+  await p.setViewportSize({ width: 320, height: 240 });
+  await p.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  await query.fill("日本");
+  assert.equal(await panel.locator("mark").textContent(), "日 本");
+  await panel.getByRole("button", { name: /Preview highlights on Orchard/ }).press("Enter");
+  await panel.getByRole("img").evaluate(img => img.decode());
+  assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+  const highlights = panel.getByRole("listbox", { name: /Highlights on Orchard/ });
+  for (const [key, glyph] of [["Tab", "日"], ["ArrowDown", "本"], ["ArrowUp", "日"], ["End", "本"], ["Home", "日"]]) {
+    await p.keyboard.press(key);
+    assert(await highlights.evaluate((el, glyph) => {
+      const selected = el.querySelector('[aria-selected="true"]');
+      const rect = selected.getBoundingClientRect();
+      return el === document.activeElement && el.getAttribute("aria-activedescendant") === selected.id &&
+        selected.getAttribute("aria-label") === glyph && rect.top >= 0 && rect.bottom <= innerHeight;
+    }, glyph), "Highlight missing or offscreen after " + key);
+  }
+  await p.keyboard.press("Tab");
+  assert(await panel.getByRole("button", { name: /Open page · Orchard · Chapter 2 · p. 4/ })
+    .evaluate(el => el === document.activeElement));
+  await p.keyboard.press("Enter");
+  await panel.waitFor({ state: "hidden" });
+  await p.waitForFunction(() => document.activeElement?.classList.contains("vr-stage"));
+  await button(p, "Reading settings").press("Enter");
+  await p.getByLabel("Layout").selectOption("scroll");
+  await button(p, "Done").press("Enter");
+  const previous = button(p, "Previous page");
+  const next = button(p, "Next page");
+  async function atPage(control, chapter, index) {
+    await p.locator(".vr h2").filter({ hasText: "OrchardChapter " + chapter }).waitFor();
+    await p.getByText(index + " of 5", { exact: true }).waitFor();
+    assert(await control.evaluate(el => el === document.activeElement));
+    assert(await p.locator(".vr-stage").evaluate((el, index) =>
+      Math.abs(el.querySelectorAll("img")[index - 1].getBoundingClientRect().top -
+        el.getBoundingClientRect().top) < 2, index));
+  }
+  await next.press("Enter");
+  await atPage(next, 2, 5);
+  await previous.press("Enter");
+  await atPage(previous, 2, 4);
+  await p.keyboard.press("[");
+  await atPage(previous, 1, 1);
+  await p.keyboard.press("]");
+  await atPage(previous, 2, 4);
+  assert.deepEqual(errors, []);
+  console.log("PASS split Japanese glyphs, keyboard highlights, cross-series jump and continuous reader focus at 320 × 240 and 200% text.");
 } finally {
   try {
     await browser?.close();

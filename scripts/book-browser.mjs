@@ -214,6 +214,17 @@ try {
       }),
     };
     const input = page.locator('input[accept*=".cbz"]');
+    const broken = new JSZip();
+    broken.file("Private?source=folio.invalid.png", "not a picture");
+    await input.setInputFiles({
+      name: "broken.cbz",
+      mimeType: "application/zip",
+      buffer: await broken.generateAsync({ type: "nodebuffer" }),
+    });
+    await page.locator("p").filter({ hasText: "Unrecognized image at page 1." }).waitFor();
+    assert.doesNotMatch(await page.locator("body").innerText(), /folio\.invalid/);
+    assert.equal(await page.locator(".vt-volume").count(), 0);
+    console.log("PASS corrupt CBZ reported its page number without exposing the inner filename.");
     await input.setInputFiles(file);
     await page.locator(".vt-volume").first().waitFor();
     assert.match(await page.locator("body").innerText(), /Proof & Ink/);
@@ -345,7 +356,7 @@ try {
     await page.evaluate(() => window.pendingRead.release());
     await preview
       .getByRole("alert")
-      .filter({ hasText: "File changed during import: 1.png" })
+      .filter({ hasText: "File changed during import. Select it again." })
       .waitFor();
     await order.selectOption("1");
     await preview.getByAltText("Preview of 2.png").waitFor();

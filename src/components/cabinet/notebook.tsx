@@ -1,4 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
+import { revealDialogFocus } from "./dialog-focus";
 import { NotebookPen, X } from "lucide-react";
 import { useLayoutEffect, useMemo, useState, useRef } from "react";
 import { changePageLink, useCabinet, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
@@ -418,7 +419,11 @@ export function Notebook(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="vn-mask" />
-        <Dialog.Content className="vn-sheet" onKeyDown={(e) => e.stopPropagation()}>
+        <Dialog.Content
+          className="vn-sheet scroll-py-1"
+          onFocusCapture={revealDialogFocus}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
           <div className="vn-row">
             <Dialog.Title>Reading notebook</Dialog.Title>
             <Dialog.Close aria-label="Close notebook">

@@ -288,3 +288,11 @@ test("a later ZIP chapter cannot silently combine editions with the same filenam
   assert.equal(saved[0].artist, "Indigo");
   assert.equal(saved[0].notes, "Batch/A Chapter 2/1.png");
 });
+
+test("directory read failure does not expose a browser path", async () => {
+  const file = new File([new Uint8Array(await sample())], "Private.cbz");
+  file.slice = () => { throw new DOMException("file:///private/folio.invalid", "NotReadableError"); };
+  await assert.rejects(archiveFiles(file), {
+    message: "Could not read the selected file. Check access and select it again.",
+  });
+});

@@ -65,13 +65,22 @@ async function open(context) {
   return page;
 }
 
-async function pauseCapture(reader, action) {
-  await reader.evaluate(() => {
+async function pauseCapture(reader, action, bracket = false) {
+  await reader.evaluate((bracket) => {
     delete window.resumeBackup;
+    delete window.resumeJournal;
     const getAll = IDBObjectStore.prototype.getAll;
     IDBObjectStore.prototype.getAll = function (...args) {
       const request = getAll.apply(this, args);
       const tx = this.transaction;
+      if (bracket && tx.db.name === "vitrine-imports" && this.name === "jobs") {
+        request.addEventListener("success", () => {
+          const done = tx.oncomplete;
+          tx.oncomplete = (event) => {
+            window.resumeJournal = () => done.call(tx, event);
+          };
+        });
+      }
       if (tx.db.name === "vitrine" && tx.mode === "readonly" && this.name === "pieces") {
         IDBObjectStore.prototype.getAll = getAll;
         request.addEventListener("success", () => {
@@ -84,9 +93,9 @@ async function pauseCapture(reader, action) {
       }
       return request;
     };
-  });
+  }, bracket);
   await button(reader, action).click();
-  await reader.waitForFunction(() => !!window.resumeBackup);
+  await reader.waitForFunction((b) => !!(b ? window.resumeJournal : window.resumeBackup), bracket);
 }
 
 const images = [
@@ -178,6 +187,36 @@ async function run(incremental) {
   const history = JSON.stringify([
     { title: "Prior export", format: "PDF", count: 1, outcome: "requested", time: 1234 },
   ]);
+  // The temporary shelf never existed without this setting. Checking
+  // only the values at the two endpoints would export an impossible pair.
+  await pauseCapture(reader, action, true);
+  const shelf = await writer.evaluate(
+    async ([k, v]) => {
+      localStorage.setItem(k, v);
+      return window.api.addShelf("Transient");
+    },
+    [key, value],
+  );
+  await reader.waitForFunction(([k, v]) => localStorage.getItem(k) === v, [key, value]);
+  await reader.evaluate(() => window.resumeJournal());
+  await reader.waitForFunction(() => !!window.resumeBackup);
+  await writer.evaluate(
+    async ([id, k]) => {
+      await window.api.removeShelf(id);
+      localStorage.removeItem(k);
+    },
+    [shelf.id, key],
+  );
+  await reader.waitForFunction((k) => localStorage.getItem(k) === null, key);
+  await reader.evaluate(() => window.resumeBackup());
+  await status.filter({ hasText: /Backup stopped|download requested/i }).waitFor();
+  assert.match(
+    await status.innerText(),
+    /Backup stopped because settings or the import queue changed/,
+  );
+  assert.equal(downloads.length, 0);
+  console.log("PASS", action, "rejected a cross-tab edit reverted during capture.");
+
   await reader.evaluate((v) => localStorage.setItem("vitrine-export-history-v1", v), history);
   await pauseCapture(reader, action);
   await writer.evaluate(([k, v]) => localStorage.setItem(k, v), [key, value]);

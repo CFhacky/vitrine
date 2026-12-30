@@ -4,6 +4,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkDialogWrap } from "./dialog-wrap.mjs";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -443,8 +444,18 @@ try {
     document.documentElement.style.fontSize = "200%";
     document.body.style.fontSize = "1rem";
   });
-  for (const [width, height] of [[320, 480], [568, 320]]) {
+  for (const [width, height] of [[320, 240], [320, 480], [568, 320]]) {
     await restored.setViewportSize({ width, height });
+    const close = button(pair, "Close comparison");
+    const pages = pair.getByRole("group", { name: "Compared pages" });
+    await checkDialogWrap(restored, close, pages);
+    if (height === 240) {
+      const overlay = pair.getByLabel("Overlay pages");
+      await overlay.press("Space");
+      await pair.getByRole("slider").press("Home");
+      await checkDialogWrap(restored, close, pages);
+      await overlay.press("Space");
+    }
     const edition = pair.getByLabel("Second edition", { exact: true });
     await edition.focus();
     assert.ok(await focused(edition));

@@ -88,7 +88,9 @@
   align-items: center;
 }
 .ve-images {
-  flex: 1 0 15rem;
+  /* Keep the entire focused panel visible, even with a tall overlay. */
+  min-height: 0;
+  flex: 1 0 min(15rem, 90dvh);
   grid-template-rows: minmax(0, 1fr);
   background: #131416;
 }

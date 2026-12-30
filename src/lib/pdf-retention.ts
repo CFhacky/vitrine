@@ -32,15 +32,27 @@ export function collectPdfOriginals(pages: Piece[], held: Record<string, HeldPag
 
 // An IndexedDB Blob may still depend on its journal record. Detach every
 // payload before committing to the cabinet and deleting the held record.
-export async function copyHeldPage(input: PieceInput): Promise<PieceInput> {
+export function copyHeldPage(input: PieceInput): Promise<PieceInput> {
+  return copyPayloads(input, true);
+}
+
+// Undo must keep the actual bytes of even a damaged image. Preserve its
+// recorded digest too, so a later audit will still flag the damage.
+export function copyUndoPage(input: Piece & { blob: Blob }) {
+  return copyPayloads(input, false);
+}
+
+async function copyPayloads<T extends PieceInput>(input: T, verify: boolean): Promise<T> {
   const page = structuredClone(input);
   const copy = async (blob: Blob) => new Blob([await blob.arrayBuffer()], { type: blob.type });
   async function detach(part: PieceInput) {
-    part.blob = part.sourceDigest
+    part.blob = verify && part.sourceDigest
       ? await checkedBlob(part.blob, part.sourceDigest)
       : await copy(part.blob);
     if (part.pdfSource) {
-      part.pdfSource.blob = await checkedBlob(part.pdfSource.blob, part.pdfSource.digest);
+      part.pdfSource.blob = verify
+        ? await checkedBlob(part.pdfSource.blob, part.pdfSource.digest)
+        : await copy(part.pdfSource.blob);
     }
     // History may intentionally retain damaged originals.
     for (const item of part.imageHistory ?? []) {

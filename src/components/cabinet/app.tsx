@@ -57,6 +57,7 @@ import { appPath } from "@/lib/app-path";
 import {
   UNSORTED_ID,
   addPiecesBatch,
+  captureOriginal,
   bootCabinet,
   clearAllPieces,
   ensureShelf,
@@ -1826,7 +1827,9 @@ function ReadyCabinet() {
         const bottomBlob = pieceBlob(bottom.id);
         if (!topBlob || !bottomBlob) throw Error("An original is unavailable. Repair this chapter.");
         const stitched = await stitchPairBlob(topBlob, bottomBlob);
-        undoRows.push({ piece: top, blob: topBlob }, { piece: bottom, blob: bottomBlob });
+        const first = await captureOriginal(top, topBlob);
+        const second = await captureOriginal(bottom, bottomBlob);
+        undoRows.push(first, second);
         removeIds.push(top.id, bottom.id);
         inputs.push({
           shelfId: top.shelfId,
@@ -1840,7 +1843,7 @@ function ReadyCabinet() {
           width: stitched.width,
           height: stitched.height,
           mime: stitched.mime,
-          originals: [{ ...top, blob: topBlob }, { ...bottom, blob: bottomBlob }],
+          originals: [{ ...first.piece, blob: first.blob }, { ...second.piece, blob: second.blob }],
           sourceDigest: await pageDigest(stitched.blob),
           blob: stitched.blob,
           order: top.order,
@@ -1928,15 +1931,21 @@ function ReadyCabinet() {
     if (ids.length === 0) return;
     const undoRows: { piece: Piece; blob: Blob }[] = [];
     const urls: string[] = [];
-    for (const id of ids) {
-      const piece = pieceById.get(id);
-      const blob = pieceBlob(id);
-      if (piece && blob) undoRows.push({ piece, blob });
-      if (piece?.imageUrl) urls.push(piece.imageUrl);
+    try {
+      for (const id of ids) {
+        const piece = pieceById.get(id);
+        const blob = pieceBlob(id);
+        if (!piece || !blob) throw Error("Page changed. Reload the cabinet and try again.");
+        undoRows.push(await captureOriginal(piece, blob));
+        if (piece.imageUrl) urls.push(piece.imageUrl);
+      }
+      await removePieces(ids);
+    } catch (error) {
+      toast.error(errorMessage(error, "Could not save originals for Undo. Deletion cancelled."));
+      return;
     }
     if (rememberDismissed) markDismissed(urls);
     else unmarkDismissed(urls);
-    await removePieces(ids);
     if (undoRows.length > 0) {
       undoStack.current.push({ rows: undoRows });
       setUndoCount(undoStack.current.length);
@@ -2826,7 +2835,11 @@ function ReadyCabinet() {
                                         return;
                                       }
                                       try {
-                                        await restorePieces(originals.map(({blob,...piece})=>({piece,blob})), joined.map(p => p.id));
+                                        const rows = [];
+                                        for (const { blob, ...piece } of originals) {
+                                          rows.push(await captureOriginal(piece, blob));
+                                        }
+                                        await restorePieces(rows, joined.map(p => p.id));
                                       } catch (error) {
                                         toast.error(errorMessage(error, "Restore failed. Reload the chapter and try again."));
                                         return;

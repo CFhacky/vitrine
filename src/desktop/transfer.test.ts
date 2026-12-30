@@ -190,16 +190,21 @@ for (const [label, rows, expected] of [
 
 test("the exact 256 MiB transfer boundary reaches the first read with a bounded inventory", async () => {
   let requested: number | undefined;
+  let reads = 0;
   const catalog = {
     list(limit?: number) {
       requested = limit;
       return fullBatch;
     },
     async read(): Promise<never> {
-      throw Error("First read reached");
+      reads++;
+      throw Error("Private path /fixture/hidden-title.png");
     },
   };
-  await assert.rejects(previewTransfer(catalog, "Shelf"), /First read reached/);
+  await assert.rejects(previewTransfer(catalog, "Shelf"), {
+    message: "Could not read the selected file. Check access and select it again.",
+  });
+  assert.equal(reads, 1);
   assert.equal(requested, 4097);
 });
 
