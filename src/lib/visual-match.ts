@@ -86,35 +86,69 @@ export function sampleDistance(a: Sample, b: Sample) {
   for (const crop of b.crops) best = Math.min(best, distance(a.full, crop));
   return best;
 }
+// Dialog-local identity for visible and pending suggestions. A peer can
+// replace a legacy page without assigning a revision. Keep no image bytes
+// in React keys and do not invalidate on an unrelated metadata change.
+export function createVisualPageKey(blobFor: (id: string) => Blob | null) {
+  const serials = new WeakMap<Blob, number>();
+  let next = 0;
+  return (page: { id: string; imageRevision?: string; width: number; height: number }) => {
+    const blob = blobFor(page.id);
+    if (blob && !serials.has(blob)) serials.set(blob, ++next);
+    return [page.id, page.imageRevision, page.width, page.height, blob && serials.get(blob)];
+  };
+}
+
+type Candidate = { id: string; blob: Blob };
+
 // Scoped to the open comparison and selected candidate chapter. Blob
 // identity changes on replacement, even when a page retains its ID. Never
 // retain bitmaps, page names, original bytes or persistent fingerprints.
 // Four 16×16 Float32 layouts per page, at most 2 MiB of sample arrays.
 export function createVisualIndex() {
-  const samples = new WeakMap<Blob, Sample | null>();
+  let samples = new WeakMap<Blob, Sample | null>();
   let entries = 0;
-  return async (blob: Blob, signal: AbortSignal, context: CanvasRenderingContext2D) => {
+  const lookup = async (blob: Blob, signal: AbortSignal, context: CanvasRenderingContext2D) => {
     signal.throwIfAborted();
-    const saved = samples.get(blob);
+    const scope = samples;
+    const saved = scope.get(blob);
     if (saved !== undefined) return saved;
     const sample = await visualSample(blob, signal, context);
     signal.throwIfAborted();
-    if (entries < 512) {
+    if (samples === scope && entries < 512 && !samples.has(blob)) {
       samples.set(blob, sample);
       entries++;
     }
     return sample;
   };
+  // WeakMap cannot tell us when obsolete keys were collected. Carry over
+  // only live candidates so replacement pages can reuse their slots.
+  lookup.retain = (candidates: readonly Candidate[]) => {
+    const retained = new WeakMap<Blob, Sample | null>();
+    let count = 0;
+    for (const { blob } of candidates) {
+      if (count === entries) break;
+      const saved = samples.get(blob);
+      if (saved !== undefined && !retained.has(blob)) {
+        retained.set(blob, saved);
+        count++;
+      }
+    }
+    samples = retained;
+    entries = count;
+  };
+  return lookup;
 }
 
 export async function closestPage(
   query: Blob,
-  candidates: { id: string; blob: Blob }[],
+  candidates: readonly Candidate[],
   signal: AbortSignal,
-  index: ReturnType<typeof createVisualIndex> = visualSample,
+  index: ReturnType<typeof createVisualIndex> | typeof visualSample = visualSample,
   progress?: (checked: number, skipped: number) => void,
 ) {
   signal.throwIfAborted();
+  if ("retain" in index) index.retain(candidates);
   const context = sampleContext();
   const reference = await visualSample(query, signal, context);
   if (!reference) throw Error("Choose a more detailed page to compare.");

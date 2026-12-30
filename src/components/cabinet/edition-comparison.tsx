@@ -2,10 +2,10 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { dialogFocus } from "./dialog-focus";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
-import { pieceObjectUrl } from "@/lib/cabinet-store";
+import { pieceBlob, pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter, Series } from "@/lib/library";
 import type { SeriesRecords } from "@/lib/series-metadata";
-import { createVisualIndex } from "@/lib/visual-match";
+import { createVisualIndex, createVisualPageKey } from "@/lib/visual-match";
 import { EditionLookup } from "./edition-lookup";
 import "./edition-comparison.css";
 
@@ -67,17 +67,23 @@ function Pair({ current, alternatives, records }: Props) {
   const other = alternatives.find((book) => book.shelfId === otherId);
   const left = current.chapters.find((ch) => ch.key === leftId);
   const right = other?.chapters.find((ch) => ch.key === rightId);
-  const visualIndex = useMemo(() => right && createVisualIndex(), [right]);
+  // A library refresh rebuilds every chapter object, even for an unrelated
+  // edit. Keep unchanged samples while the comparison chapter stays open.
+  const chapterKey = right?.key;
+  const comparison = useMemo(
+    () => chapterKey ? { index: createVisualIndex(), pageKey: createVisualPageKey(pieceBlob) } : null,
+    [chapterKey],
+  );
   // A repair or undo keeps the page ID. Invalidate suggestions and any
   // pending search when the images or their order change, but not when
   // the reader merely selects another suggested page.
   const candidateKey = useMemo(
-    () => JSON.stringify(right?.pieces.map(({ id, imageRevision }) => [id, imageRevision])),
-    [right],
+    () => comparison && JSON.stringify(right?.pieces.map(comparison.pageKey)),
+    [right, comparison],
   );
   const first = left?.pieces[leftPage];
   const second = right?.pieces[rightPage];
-  if (!other || !left || !right || !first || !second)
+  if (!comparison || !other || !left || !right || !first || !second)
     return <p role="alert">The selection changed. Reopen the comparison to choose new pages.</p>;
 
   const leftPosition = releasePosition(current, left);
@@ -208,8 +214,8 @@ function Pair({ current, alternatives, records }: Props) {
         )}
       </div>
       <EditionLookup
-        key={JSON.stringify([first.id, first.imageRevision, other.shelfId, right.key]) + candidateKey}
-        index={visualIndex}
+        key={JSON.stringify([comparison.pageKey(first), other.shelfId, right.key]) + candidateKey}
+        index={comparison.index}
         query={first.id}
         chapter={right}
         selected={rightPage}
