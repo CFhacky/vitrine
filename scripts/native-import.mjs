@@ -128,32 +128,37 @@ async function resume(input, directory) {
   // A storage failure stops the worker before it visits the remaining
   // jobs. Report the actual queue, including requests added during the run.
   const db = await openLocalLibrary(directory, undefined, "resume", undefined, pin);
+  let counts;
   try {
-    const counts = pendingCounts(db);
-    signal.throwIfAborted();
-    checkCatalogPin(directory, pin);
-    output({
-      state: "finished",
-      saved: results.reduce((n, r) => n + r.pages, 0),
-      pending: counts.pendingJobs,
-      ...counts,
-    });
-    if (counts.pendingJobs) process.exitCode = 1;
+    counts = pendingCounts(db);
   } finally {
     db.close();
   }
+  signal.throwIfAborted();
+  // A disconnected volume may have been replaced by another valid catalog.
+  checkCatalogPin(directory, pin);
+  output({
+    state: "finished",
+    saved: results.reduce((n, r) => n + r.pages, 0),
+    pending: counts.pendingJobs,
+    ...counts,
+  });
+  if (counts.pendingJobs) process.exitCode = 1;
 }
 
-async function transfer(db, directory, name, title) {
+async function transfer(db, directory, name, title, pin) {
   const path = resolve(name);
   if (!/\.vitrine$/i.test(path)) throw new Guidance("Use a new .vitrine filename.");
   const { parent, check } = await destinationParent(path);
-  requireOutside(await realpath(directory), parent);
+  // Keep the requested location and the original catalog pinned across
+  // the separate bookmark read. Two books can share a revision and page.
+  checkCatalogPin(directory, pin);
+  requireOutside(pin.root, parent);
   const file = join(parent, basename(path));
   let position;
   if (action === "transfer-position") {
     const { openResumableBook } = await import("../src/desktop/offline-resume.ts");
-    const book = await openResumableBook(directory);
+    const book = await openResumableBook(pin.root);
     try {
       position = book.transferPosition();
       if (!position)
@@ -162,7 +167,9 @@ async function transfer(db, directory, name, title) {
       book.close();
     }
   }
+  checkCatalogPin(directory, pin);
   const data = await previewTransfer(db, title, signal, position);
+  checkCatalogPin(directory, pin);
   signal.throwIfAborted();
   const pending = join(parent, ".vitrine-export-" + randomUUID());
   check();
@@ -205,6 +212,7 @@ async function transfer(db, directory, name, title) {
     )
       throw new Guidance("Transfer readback failed. Keep the catalog.");
     signal.throwIfAborted();
+    checkCatalogPin(directory, pin);
     await link(pending, file);
     try {
       // Linking changes ctime. A same-length write on a coarse clock can
@@ -212,6 +220,7 @@ async function transfer(db, directory, name, title) {
       const published = owned(file);
       const finalDigest = await digest();
       const final = owned(file);
+      checkCatalogPin(directory, pin);
       if (
         finalDigest !== expected ||
         final.size !== verified.size ||
@@ -239,7 +248,8 @@ async function transfer(db, directory, name, title) {
 }
 
 async function inspect(directory, destination, title) {
-  const db = await openLocalLibrary(directory);
+  const pin = action === "transfer" || action === "transfer-position" ? pinCatalog(directory) : undefined;
+  const db = await openLocalLibrary(directory, undefined, "open", undefined, pin);
   try {
     if (action === "check") {
       const { verified, missing, mismatched, unreadable } = await db.verifyCopies(signal);
@@ -272,7 +282,7 @@ async function inspect(directory, destination, title) {
       return;
     }
     if (db.pendingCopies().length) throw new Guidance("Finish pending work before transferring.");
-    await transfer(db, directory, destination, title);
+    await transfer(db, directory, destination, title, pin);
   } finally {
     db.close();
   }

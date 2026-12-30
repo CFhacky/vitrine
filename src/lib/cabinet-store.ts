@@ -4,6 +4,7 @@ import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
 import { checkedBlob, detachStoredBlobs, pageDigest } from "./page-digest";
+import { readPart } from "./read-part";
 import { sniffImageMime } from "./image-probe";
 import { useSyncExternalStore } from "react";
 import { sequencePieces } from "@/lib/order";
@@ -995,9 +996,24 @@ export async function savePageText(guard: Piece, pageText: PageText, signal?: Ab
   }, signal);
 }
 
+// Files can disappear between choosing and confirming a replacement. Keep
+// platform error details (including local paths) out of the repair dialog.
+export class ReplacementReadError extends Error {}
+
+async function replacementBytes(file: File, length = file.size) {
+  try {
+    const part = length === file.size ? file : file.slice(0, length);
+    const bytes = await part.arrayBuffer();
+    if (bytes.byteLength === length) return bytes;
+  } catch {
+    // A failed read and a truncated read both require a new selection.
+  }
+  throw new ReplacementReadError("Could not read the replacement image. Original retained. Check access and choose the file again.");
+}
+
 export async function replaceDamagedImage(guard: ImageGuard, originalHash:string, file:File) {
   if (!file.size) throw Error("Choose a nonempty image.");
-  const type = sniffImageMime(new Uint8Array(await file.slice(0,32).arrayBuffer()));
+  const type = sniffImageMime(new Uint8Array(await replacementBytes(file, Math.min(32, file.size))));
   if (!type) throw Error("Choose a JPEG, PNG, WebP, GIF, AVIF or BMP image.");
   // A replacement retains the original in history and needs all its own bytes.
   // Browser estimates are advisory. The actual transaction can still abort.
@@ -1005,7 +1021,7 @@ export async function replaceDamagedImage(guard: ImageGuard, originalHash:string
   if (estimate?.quota && estimate.usage !== undefined && file.size > estimate.quota-estimate.usage) {
     throw Error("Insufficient browser quota to keep both copies. Original retained.");
   }
-  const blob = new Blob([await file.arrayBuffer()], {type});
+  const blob = new Blob([await replacementBytes(file)], {type});
   let bitmap: ImageBitmap;
   try { bitmap = await createImageBitmap(blob); }
   catch { throw Error("That image cannot be decoded. Original retained."); }
@@ -1043,7 +1059,7 @@ export async function undoImageReplacement(guard: ImageGuard) {
   if (!saved) throw Error("No earlier image available.");
   // Undo may intentionally restore damaged bytes with a mismatched checksum.
   const original = saved.blob
-    ? new Blob([await saved.blob.arrayBuffer()], { type: saved.blob.type })
+    ? new Blob([await readPart(saved.blob)], { type: saved.blob.type })
     : new Blob([], { type: saved.emptyType });
   await changeImage(guard,row=>{
     const history = [...(row.imageHistory ?? [])];

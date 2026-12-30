@@ -10,9 +10,9 @@ import { pathToFileURL } from "node:url";
 import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 
 const checkout = process.argv[2];
-assert.ok(checkout, "Pass a checkout of c2be466 containing the native v1 sources.");
+let guidance = "Pass a checkout of c2be466 containing the native v1 sources.";
 const hash = (input) => createHash("sha256").update(input).digest("hex");
-const scratch = await mkdtemp(join(tmpdir(), "vitrine-native-rollback-"));
+let scratch;
 
 async function loadLegacy() {
   const code = join(scratch, "old");
@@ -23,12 +23,17 @@ async function loadLegacy() {
     ],
     ["src/lib/image-probe.ts", "ac1d4551abbeec501c95b5b9cda42cfab747e14d7de8e634f2031bf2e05044bc"],
   ]) {
+    // Only these fixed relative module names are safe to print.
+    guidance = "Cannot read " + file + ". Check the c2be466 checkout and its permissions.";
     const body = (await readFile(join(checkout, file), "utf8")).replaceAll("\r\n", "\n");
-    assert.equal(hash(body), digest, "Use the unmodified c2be466 sources.");
+    guidance = "Use the unmodified c2be466 sources. Unexpected contents in " + file + ".";
+    assert.equal(hash(body), digest, guidance);
+    guidance = "Cannot stage the historical sources. Check temporary storage and permissions.";
     await mkdir(dirname(join(code, file)), { recursive: true });
     await writeFile(join(code, file), body);
   }
   await writeFile(join(code, "package.json"), '{"type":"module"}');
+  guidance = "Cannot load the historical sources. Use Node 22.16 with type stripping.";
   return import(pathToFileURL(join(code, "src/desktop/local-library.ts")).href);
 }
 
@@ -42,7 +47,11 @@ function version(root) {
 }
 
 try {
+  assert.ok(checkout, guidance);
+  guidance = "Cannot create a temporary rollback folder. Check storage and permissions.";
+  scratch = await mkdtemp(join(tmpdir(), "vitrine-native-rollback-"));
   const old = await loadLegacy();
+  guidance = "The historical catalog setup failed. Check space and hard-link support.";
   const input = join(scratch, "source");
   const root = join(scratch, "managed");
   const dest = join(scratch, "copies");
@@ -78,6 +87,7 @@ try {
       library.close();
     }
   }
+  guidance = "The detached v1 snapshot or migration check failed.";
   // Preserve a verified detached v1 copy before binding the source.
   const reader = await openLocalLibrary(root);
   let copy;
@@ -101,6 +111,7 @@ try {
   await assert.rejects(old.openLocalLibrary(root, input), /Unsupported desktop catalog version/);
   await inspect(await openLocalLibrary(root, input));
 
+  guidance = "The older build failed the v2 refusal or snapshot verification check.";
   // This v1 build rejects v2 before enabling WAL. Earlier implementations
   // could invalidate a receipt even when refusing the newer schema.
   const current = await openLocalLibrary(root);
@@ -115,6 +126,7 @@ try {
   await assert.rejects(old.openLocalLibrary(refused, input), /Unsupported desktop catalog version/);
   assert.deepEqual(await verifyRecoverySnapshot(refused, upgraded.catalogDigest), expected);
 
+  guidance = "The v1 rollback, receipt or second migration check failed.";
   // Restore to a different directory. Keep the preserved copy detached.
   const restored = join(scratch, "rollback");
   await cp(directory, restored, { recursive: true });
@@ -139,6 +151,13 @@ try {
   console.log(
     "PASS Historical SQLite v1, mismatch refused, v2 upgrade, older build refused v2, rollback to fresh v1 and second upgrade. Both managed revisions and one reference survived.",
   );
+} catch {
+  console.error(guidance);
+  process.exitCode = 1;
 } finally {
-  await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+  if (scratch)
+    await rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+      console.error("Could not remove the temporary rollback folder. Check temporary storage.");
+      process.exitCode = 1;
+    });
 }

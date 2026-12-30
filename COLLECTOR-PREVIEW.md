@@ -238,7 +238,7 @@ When adding chapters from a ZIP, reuse the original filename and title for the s
 
 Focus the compared pages and use Left or Right to step through both editions. Adjust opacity with the slider. Visual suggestions check cropped margins. Confirm the artwork yourself before changing page alignment. Repeated panels can look alike.
 
-The notebook initially shows up to 24 results. **Show more notes and bookmarks** reveals the next group. Markdown export includes the entire filtered result. Expand a subject to see its references. Closing it hides revealed text previews.
+The notebook initially shows up to 24 results. **Show more notes and bookmarks** reveals the next group. Markdown export includes the entire filtered result. The subject index opens with up to 24 headings. **Show more subjects** moves the keyboard to the first new heading. **Find a subject** searches all eligible tags, including those that have not appeared yet. Expand a subject to see its references. Closing it hides revealed text previews.
 
 Page turns merge changes already saved by another tab, including bookmarks, exports and reading positions in other chapters. A bookmark alone leaves a newer resume point intact. If storage temporarily refuses a save, keep the tab open and try another edit after freeing space. Unsaved changes in memory cannot survive closing the tab. Avoid simultaneous edits to the same page.
 
@@ -289,7 +289,7 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 ```
 
 1. **Stage** records the paths and hashes of up to 4,096 images. Hidden entries, links and other files are skipped. Review the selected and ignored counts. If input validation fails before the queue is saved, keep any partial folder separate and start again with an unused catalog name.
-2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
+2. **Resume** runs the copy worker. Keep both folders connected. If the catalog or its object folder changes during a copy, reconnect the original and run **Check** before retrying. Ctrl+C requests a stop. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
 3. **Check** reports unique managed images, integrity failures, pending page count and linked pages. Check for `managedIntact: true` and zero pending pages before disconnecting the input. Check again after disconnecting. A managed checksum cannot establish that the original image is visually correct.
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.
@@ -441,3 +441,9 @@ The current reader displays the first two pages in sequence while keeping their 
 Run `node --experimental-strip-types scripts/historical-catalog.mjs` in a full checkout with the original native revisions `ccd9778` and `4cb5be1`. The drill uses temporary directories, pinned source files and generated images. It checks two historical revisions of an image, a linked page, source changes and queued work.
 
 Keep the verified snapshot separate. The first native version can change SQLite's journal mode before it refuses to open a newer catalog. Even this failed attempt changes the catalog digest. Open only a disposable working copy with an older client. If that copy changes, return to an untouched snapshot and verify it with the digest saved at creation.
+
+## Test a transfer after the reader window closes
+
+On Linux, run `node scripts/electron-background.mjs /absolute/path/to/electron` from the checkout with a local Electron executable. This test uses two generated images and a temporary catalog. It interrupts the transfer before publication, starts a fresh worker and closes the window. When the window reopens, it announces completion only if both the transfer and a separate offline check succeeded. A missing image or interrupted job must never produce that message.
+
+This test does not install a background service, send system notifications or certify recovery after power loss. Continue to keep the command window open for normal preview transfers.
