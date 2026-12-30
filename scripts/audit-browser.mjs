@@ -1,5 +1,6 @@
 // Run from the repository root after npm ci: node scripts/audit-browser.mjs
 // Set VITRINE_BROWSER to chromium, webkit or firefox for a bundled browser.
+// Add --backup-focus for just the two-page keyboard and reflow regression.
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -14,7 +15,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".audit-test-"));
 const origin = "https://vitrine.test";
 let browser;
-try {
+async function run() {
+  const focusOnly = process.argv.includes("--backup-focus");
   await writeFile(
     join(dir, "library.css"),
     '@import "../src/styles.css"; @source "../src";',
@@ -189,13 +191,27 @@ try {
   assert.notEqual(before[1].sourceDigest, before[0].sourceDigest);
   await p.reload();
   await p.locator(".vt-volume").first().waitFor();
-  await button(p, "Cabinet backup").click();
-  await button(p, "Verify cabinet").click();
+  if (focusOnly) {
+    await p.setViewportSize({ width: 320, height: 240 });
+    await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  }
+  await button(p, "Cabinet backup").press("Enter");
+  await button(p, "Verify cabinet").press("Enter");
   const dialog = p.getByRole("dialog");
   await dialog
     .getByRole("status")
     .filter({ hasText: "Checked 2 pages" })
     .waitFor();
+  const focusedInDialog = async (target) => {
+    assert(await target.evaluate((el) => {
+      const box = el.closest('[role="dialog"]').getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return el === document.activeElement &&
+        rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1 &&
+        el.scrollHeight <= el.clientHeight + 1;
+    }), String(target));
+  };
+  await focusedInDialog(dialog.getByRole("status"));
   const report = await dialog.innerText();
   assert.match(report, /Checksum mismatch/i);
   assert.deepEqual(await snapshot(), before);
@@ -210,28 +226,64 @@ try {
   ]);
   const salvagePath = join(dir, "salvage.vitrine");
   await salvage.saveAs(salvagePath);
+  const waitMessage = (page, hint) => page.getByRole("dialog").getByRole("status")
+    .filter({hasText: hint}).waitFor();
+  if (focusOnly) {
+    await waitMessage(p, "Download requested.");
+    await focusedInDialog(dialog.getByRole("status"));
+  }
   const review = await freshCabinet();
   await review.setViewportSize({ width: 320, height: 480 });
   await review.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   await button(review, "Cabinet backup").press("Enter");
-  await review.locator("input[accept='.vitrine']").setInputFiles(salvagePath);
+  const trusted = review.locator("input[accept='.vitrine']");
+  if (focusOnly) {
+    await review.setViewportSize({ width: 320, height: 240 });
+    await stallRead(review, "header", () => trusted.setInputFiles(salvagePath));
+    await focusedInDialog(button(review, "Stop backup"));
+    await cancelBackup(review);
+    await focusedInDialog(review.getByRole("dialog").getByRole("status"));
+    assert.equal(await button(review, "Restore into empty cabinet").count(), 0);
+  }
+  await trusted.setInputFiles(salvagePath);
   await review.getByRole("alert").filter({hasText: "Original checksum mismatches (1)"}).waitFor();
   const recovery = button(review, "Restore into empty cabinet");
   await recovery.waitFor();
-  assert(await review.getByRole("dialog").getByRole("status").evaluate((el) =>
-    el === document.activeElement && el.getBoundingClientRect().top < innerHeight,
-  ));
+  const sheet = review.getByRole("dialog");
+  for (const [width, height] of [[320, 480], [568, 240], [320, 240]]) {
+    await review.setViewportSize({ width, height });
+    await review.evaluate(() => new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    ));
+    assert(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await focusedInDialog(sheet.getByRole("status"));
+  }
   await review.keyboard.press("Tab");
+  await focusedInDialog(recovery);
   assert(await recovery.evaluate((el) =>
-    el === document.activeElement && el.scrollHeight <= el.clientHeight + 1 &&
     document.getElementById(el.getAttribute("aria-describedby"))?.textContent.includes("checksum mismatches"),
   ));
+  await review.keyboard.press("Tab");
+  await focusedInDialog(button(review, "Close"));
+  await review.keyboard.press("Shift+Tab");
+  await focusedInDialog(recovery);
+  if (focusOnly) {
+    await review.keyboard.press("Shift+Tab");
+    await focusedInDialog(review.locator("input[accept='.vitrine-delta']"));
+    await review.keyboard.press("Escape");
+    await sheet.waitFor({ state: "hidden" });
+  }
   assert.deepEqual(await snapshot(review), []);
   await review.context().close();
   console.log("PASS damaged source flagged despite valid backup file; recovery still available.");
+  if (focusOnly) {
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual(errors, []);
+    console.log("PASS backup results, stop, retry and reverse navigation at 200% text in",
+      process.env.VITRINE_BROWSER || "chrome");
+    return;
+  }
   const fileInput = p.getByLabel("Choose a local replacement");
-  const waitMessage = (page, hint) => page.getByRole("dialog").getByRole("status")
-    .filter({hasText: hint}).waitFor();
   const replace = button(p,"Replace image");
   await fileInput.setInputFiles({name:"wrong.png",mimeType:"image/png",buffer:Buffer.from("invalid")});
   await replace.click();
@@ -633,6 +685,10 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS malformed shelves, metadata, orphan records and missing blobs detected before and after cold boot. Backup failed closed and raw data stayed intact.");
 
+}
+
+try {
+  await run();
 } finally {
   try {
     await browser?.close();

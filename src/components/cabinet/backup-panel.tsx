@@ -1,5 +1,6 @@
 import { PdfOriginals } from "./pdf-originals";
-import { restoreCabinetCopy } from "@/lib/restore-recovery";
+import { captureWithPreferences } from "@/lib/backup-snapshot";
+import { restoreCabinetCopy, withImportAccess } from "@/lib/restore-recovery";
 import { validateBackupPreferences } from "@/lib/backup-preferences";
 import { pageDigest } from "@/lib/page-digest";
 import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
@@ -15,6 +16,25 @@ import { formatBytes } from "@/lib/format";
 
 type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
 const keys = ["vitrine-export-history-v1","vitrine-series-meta-v1","vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
+// Keep the result or action in view when the dialog reflows. The first
+// line of a long warning must remain readable even on a short screen.
+function revealBackupFocus(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) return;
+  if (target.matches('[role="status"]')) target.scrollIntoView({ block: "start" });
+  else if (target.matches(":is(button,input,summary):focus-visible"))
+    target.scrollIntoView({ block: "nearest" });
+}
+
+function watchBackupDialog(dialog: HTMLDivElement | null) {
+  if (!dialog) return;
+  const observer = new ResizeObserver(() => {
+    const active = document.activeElement;
+    if (dialog.contains(active)) revealBackupFocus(active);
+  });
+  observer.observe(dialog);
+  return () => observer.disconnect();
+}
+
 export function BackupPanel({disabled=false, held, onRepair}: {
  held: Record<string, HeldPage[]>;
  disabled?: boolean;
@@ -32,10 +52,11 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  useLayoutEffect(() => {
    if (busy || !showResult.current) return;
    showResult.current = false;
-   status.current?.focus();
-   status.current?.scrollIntoView({ block: "start" });
+   status.current?.focus({ preventScroll: true });
+   revealBackupFocus(status.current);
  }, [busy, message]);
  async function run(task:()=>Promise<void>){
+   showResult.current = true;
    setBusy(true); setMessage("Checking cabinet…");
    try {await task()} catch(e){setMessage(e instanceof Error ? e.message : "Backup operation failed.")}
    finally {setBusy(false)}
@@ -44,7 +65,6 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  async function runBackup(task:(options:BackupOptions)=>Promise<void>){
    const controller = new AbortController();
    const {signal} = controller;
-   showResult.current = true;
    setOperation(controller);
    await run(async ()=>{
      try {
@@ -175,15 +195,20 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    });
  }
  async function backup(options:BackupOptions,base?: File){
-   const raw=await readRawCabinet();
+   const capture = () => captureWithPreferences(readRawCabinet, {
+     keys, storage: localStorage, signal: options.signal,
+   });
+   // Keep restore and clear out of the capture window. Hashing never
+   // holds the lock. Read-only backups also work without Web Locks.
+   const { library: raw, journal, preferences } =
+     await (navigator.locks ? withImportAccess(capture) : capture());
    const shelfIds=new Set(raw.shelves.map(s=>s.id));
    if(raw.issues.some(i=>i.severity==="error") ||
      raw.pages.some(p=>!p.blob.size || !shelfIds.has(p.shelfId))) {
      throw Error("Backup stopped to avoid omitting stored records. Verify the cabinet and resolve malformed rows, empty images or missing shelves first.");
    }
    const pages = raw.pages.map(p=>({...p,tags:p.tags??[],order:p.order??0}));
-   const preferences=Object.fromEntries([...keys,...raw.shelves.map(s=>"vitrine-reader:"+s.id)].map(k=>[k,localStorage.getItem(k)]));
-   const data = {pages,shelves:raw.shelves,journal:await readImportArchive(),preferences};
+   const data = { pages, shelves: raw.shelves, journal, preferences };
    validateBackupPreferences(preferences);
    const file = await encodeBackup(data,base,options);
    options.signal?.throwIfAborted();
@@ -196,7 +221,6 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  }
  async function restore(){
    if(!copy) return;
-   showResult.current = true;
    status.current?.focus();
    const [before, raw]=await Promise.all([readImportArchive(),readRawCabinet()]);
    if(cabinet.pieces.length || raw.pages.length || raw.issues.length || raw.shelves.length!==1 || before.jobs.length || before.quarantine.length) throw Error("Restore requires an empty cabinet. Open a fresh browser profile.");
@@ -214,9 +238,11 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  <Dialog.Trigger aria-label="Cabinet backup" title="Cabinet backup" disabled={disabled||!cabinet.ready||!!cabinet.error}><Database size={19}/></Dialog.Trigger>
  <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/60"/>
  <Dialog.Content
+   ref={watchBackupDialog}
+   onFocusCapture={({ target }) => revealBackupFocus(target)}
    onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
    onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
-   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto rounded-lg bg-surface text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
+   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto scroll-py-1 rounded-lg bg-surface text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
  <Dialog.Title className="font-display text-2xl">Cabinet backup</Dialog.Title>
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>

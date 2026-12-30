@@ -1,3 +1,4 @@
+import { ignoreObserverRejection } from "./observer.ts";
 import { storageFailure } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
@@ -72,7 +73,7 @@ export async function watchFolder(
         }
       }
       await checkSource();
-      if (!signal.aborted) report({ saved, missing, failed });
+      if (!signal.aborted) ignoreObserverRejection(report({ saved, missing, failed }));
     } while (pending && !signal.aborted);
   }
   function rescan(): Promise<void> | undefined {
@@ -80,7 +81,7 @@ export async function watchFolder(
     pending = true;
     running ??= reconcile()
       .catch((error) => {
-        if (!signal.aborted) onError(error);
+        if (!signal.aborted) ignoreObserverRejection(onError(error));
       })
       .finally(() => {
         running = undefined;
@@ -96,7 +97,7 @@ export async function watchFolder(
       clearTimeout(timer);
       timer = setTimeout(rescan, 150);
     });
-    watcher.on("error", onError);
+    watcher.on("error", (error) => ignoreObserverRejection(onError(error)));
     let closing: Promise<void> | undefined;
     void rescan();
     return {

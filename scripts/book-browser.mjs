@@ -4,7 +4,7 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
@@ -104,6 +104,24 @@ try {
       } finally {
         db.close();
       }
+      // Recreate the v1 schema on this throwaway catalog. Confirm the
+      // source before disconnecting it for the offline transfer.
+      const { DatabaseSync } = await import("node:sqlite");
+      const path = join(nativeRoot, "catalog.sqlite");
+      const legacy = new DatabaseSync(path);
+      try {
+        legacy.exec("DROP TABLE source_binding; PRAGMA user_version=1;");
+      } finally {
+        legacy.close();
+      }
+      const upgraded = await openLocalLibrary(nativeRoot, source);
+      upgraded.close();
+      const check = new DatabaseSync(path, { readOnly: true });
+      try {
+        assert.equal(check.prepare("PRAGMA user_version").get().user_version, 2);
+      } finally {
+        check.close();
+      }
       await rm(source, { recursive: true });
       const offline = await openLocalLibrary(nativeRoot, source);
       const transfer = join(dir, "test.vitrine");
@@ -115,11 +133,15 @@ try {
       }
       const target = await freshPage();
       const action = (name) => target.getByRole("button", { name, exact: true });
+      // Transfers omit browser preferences. Even the original spelling
+      // of an existing notebook must survive the restore and the next delta.
+      await target.evaluate(() => localStorage.setItem("vitrine-notebook-v1", "[ ]"));
       await action("Cabinet backup").click();
       await target.locator("input[accept='.vitrine']").setInputFiles(transfer);
       await action("Restore into empty cabinet").click();
       await target.locator(".vt-volume").first().waitFor();
       await target.reload();
+      assert.equal(await target.evaluate(() => localStorage.getItem("vitrine-notebook-v1")), "[ ]");
       await action("Start reading").click();
       await target
         .locator(".vr-stage img")
@@ -147,9 +169,35 @@ try {
           Array.from(bytes),
         ]),
       );
+      await action("Library").click();
+      await action("Cabinet backup").click();
+      await target.locator("input[accept='.vitrine']").setInputFiles(transfer);
+      const [download] = await Promise.all([
+        target.waitForEvent("download"),
+        action("Download incremental backup").click(),
+      ]);
+      const { decodeBackup } = await import("../src/lib/backup.ts");
+      const delta = await readFile(await download.path());
+      await download.delete();
+      // Four-byte index length and 64-byte checksum, with no image payload.
+      assert.equal(delta.length, 68 + delta.readUInt32BE(0));
+      const updated = await decodeBackup(new Blob([delta]), new Blob([await readFile(transfer)]));
+      assert.equal(updated.preferences["vitrine-notebook-v1"], "[ ]");
+      assert.deepEqual(
+        await Promise.all(
+          updated.pages
+            .sort((a, b) => a.order - b.order)
+            .map(async (page) => [
+              page.notes,
+              page.sourceDigest,
+              Array.from(new Uint8Array(await page.blob.arrayBuffer())),
+            ]),
+        ),
+        reading,
+      );
       await target.close();
       console.log(
-        "PASS native offline copy to verified browser backup, restore, three hashes, natural order and reader decode.",
+        "PASS native v1 upgrade, offline restore, three hashes, natural order, reader decode and metadata-only incremental backup with notebook preserved.",
       );
     }
     for (const item of ["10", "2", "1"]) zip.file("0001-Chapter-012.5/" + item + ".png", bytes);
@@ -469,7 +517,6 @@ try {
       page.waitForEvent("download"),
       button("Save original PDF").click(),
     ]);
-    const { readFile } = await import("node:fs/promises");
     assert.deepEqual(await readFile(await pdfDownload.path()), book.buffer);
     await button("Close").click();
     await input.setInputFiles(book);

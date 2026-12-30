@@ -15,6 +15,25 @@ export type PdfProgress = {
   ready?: { fileName: string; choose: () => void };
 };
 
+function revealButton({ target }: { target: EventTarget }) {
+  if (target instanceof HTMLButtonElement && target.matches(":focus-visible"))
+    target.scrollIntoView({ block: "nearest" });
+}
+
+// A long filename or message can move the focused control outside the
+// scrollable area after rotation, without generating another focus event.
+function watchDialog(node: HTMLDivElement | null) {
+  if (!node) return;
+  const observer = new ResizeObserver(() => {
+    const target = document.activeElement;
+    if (!target || !node.contains(target)) return;
+    if (target.matches('[role="alert"]')) target.scrollIntoView({ block: "start" });
+    else revealButton({ target });
+  });
+  observer.observe(node);
+  return () => observer.disconnect();
+}
+
 export function PdfExportDialog({
   open,
   chapterCount,
@@ -63,7 +82,12 @@ export function PdfExportDialog({
     <Dialog.Root open onOpenChange={next=>{if (!next) progress.cancel?.();}}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content className="vs-window" style={{width:"min(94vw,26rem)",height:"fit-content",maxHeight:"94dvh"}}>
+        <Dialog.Content
+          ref={watchDialog}
+          onFocusCapture={revealButton}
+          className="vs-window scroll-py-1"
+          style={{ width: "min(94vw,26rem)", height: "fit-content", maxHeight: "94dvh" }}
+        >
           <Dialog.Title className="vt-heading">
             {progress.ready ? (progress.done ? "PDF ready" : "Choose ZIP64 destination") : "Preparing PDF"}
           </Dialog.Title>
@@ -88,10 +112,8 @@ export function PdfExportDialog({
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
         <Dialog.Content
           {...handoffFocus}
-          onFocusCapture={({ target }) => {
-            if (target instanceof HTMLButtonElement && target.matches(":focus-visible"))
-              target.scrollIntoView({ block: "nearest" });
-          }}
+          ref={watchDialog}
+          onFocusCapture={revealButton}
           className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto scroll-py-1 max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-[min(1.5rem,24px)] text-fg shadow-xl wrap-anywhere">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="font-display text-lg font-semibold">Export PDF</Dialog.Title>

@@ -648,3 +648,118 @@ test("transfer verification requires all source digests in order and checks ever
     /Incomplete/,
   );
 });
+
+for (const [label, damage] of Object.entries({
+  "a raw imagePart impersonating an original"(copy: CabinetCopy) {
+    // The held and visible images have different bytes but identical sizes.
+    // A reference to part zero would silently substitute the visible image.
+    Object.assign(copy.journal.quarantine[0].input, { blob: { imagePart: 0 } });
+  },
+  "a reserved binary reference hidden in extension metadata"(copy: CabinetCopy) {
+    Object.assign(copy.pages[0], { extension: { imagePart: 0 } });
+  },
+  "a sparse tag array serialized with a null entry"(copy: CabinetCopy) {
+    copy.pages[0].tags = new Array<string>(1);
+  },
+  "a preference map serialized as empty settings"(copy: CabinetCopy) {
+    Object.assign(copy, { preferences: new Map(Object.entries(copy.preferences)) });
+  },
+  "a nonfinite setting serialized as a reset"(copy: CabinetCopy) {
+    Object.assign(copy.preferences, { "vitrine-theme": NaN });
+  },
+  "an undefined setting dropped by JSON"(copy: CabinetCopy) {
+    Object.assign(copy.preferences, { "vitrine-theme": undefined });
+  },
+  "page notes converted from a Date"(copy: CabinetCopy) {
+    Object.assign(copy.pages[0], { notes: new Date(0) });
+  },
+})) {
+  test("full and incremental snapshots reject " + label, async () => {
+    const full = await encodeBackup(source);
+    for (const base of [undefined, full]) {
+      const copy = structuredClone(source);
+      damage(copy);
+      await assert.rejects(encodeBackup(copy, base), /invalid/i);
+    }
+  });
+}
+
+test("legacy pages and omitted optional fields survive cancellation and a fresh retry", async () => {
+  const copy = structuredClone(source);
+  const page = copy.pages[0];
+  Reflect.deleteProperty(page, "tags");
+  Reflect.deleteProperty(page, "order");
+  page.sourceDigest = undefined;
+  copy.preferences["vitrine-theme"] = null;
+  const full = await encodeBackup(copy);
+  for (const base of [undefined, full]) {
+    const controller = new AbortController();
+    const reason = new Error("Stop at the last binary part");
+    await assert.rejects(
+      encodeBackup(copy, base, {
+        signal: controller.signal,
+        onProgress({ phase, completed, total }) {
+          if (phase === "encode" && completed === total) controller.abort(reason);
+        },
+      }),
+      reason,
+    );
+    const restored = await decodeBackup(await encodeBackup(copy, base), base);
+    assert.equal(restored.pages[0].order, undefined);
+    assert.equal(restored.pages[0].tags, undefined);
+    assert.equal(restored.preferences["vitrine-theme"], null);
+    assert.equal(await restored.pages[0].blob.text(), "joined");
+    assert.equal(await restored.journal.quarantine[0].input.blob.text(), "review");
+  }
+});
+
+test("an abort queued by progress prevents even the next payload slice", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const phase of ["verify", "base"]) {
+    const controller = new AbortController();
+    const reason = new Error("Stop between parts");
+    const reads: number[] = [];
+    class Probe extends Blob {
+      override slice(start = 0, end?: number, type?: string) {
+        if (controller.signal.aborted) reads.push(start);
+        return super.slice(start, end, type);
+      }
+    }
+    const input = new Probe([full]);
+    const options = {
+      signal: controller.signal,
+      onProgress(event: BackupProgress) {
+        if (event.phase === phase && event.completed === 1)
+          queueMicrotask(() => controller.abort(reason));
+      },
+    };
+    const check =
+      phase === "base"
+        ? inspectBackup(delta, input, options)
+        : inspectBackup(input, undefined, options);
+    await assert.rejects(check, reason);
+    assert.deepEqual(reads, []);
+  }
+});
+
+test("a deferred stop at the last verification report wins before metadata validation", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  const empty = await encodeBackup({ ...source, pages: [], journal: { jobs: [], quarantine: [] } });
+  for (const [file, base] of [[full, undefined], [delta, full], [empty, undefined]] as const) {
+    const controller = new AbortController();
+    const reason = new Error("Stop before validating the manifest");
+    await assert.rejects(
+      inspectBackup(file, base, {
+        signal: controller.signal,
+        onProgress({ phase, completed, total }) {
+          if (phase === "verify" && completed === total)
+            setTimeout(() => controller.abort(reason), 0);
+        },
+      }),
+      reason,
+    );
+    await inspectBackup(file, base);
+  }
+});

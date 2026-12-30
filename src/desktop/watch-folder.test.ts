@@ -221,3 +221,39 @@ test("a junction to the moved source must not count as a reconnected watch", asy
     await active.close();
   }
 });
+
+test("rejected watch notifications leave published scans intact and synchronous faults observable", async (t) => {
+  const { output, source, bytes, reports, errors } = await fixture(t);
+  await writeFile(join(source, "page.png"), bytes);
+  const fault = Error("Report failed synchronously");
+  const watcher = await watchFolder(
+    output,
+    source,
+    "copy",
+    (report) => {
+      reports.push(report);
+      if (reports.length === 1) throw fault;
+      return Promise.reject(Error("Report view disconnected"));
+    },
+    async (error) => {
+      errors.push(error);
+      throw Error("Error view disconnected");
+    },
+  );
+  try {
+    await watcher.rescan();
+    await watcher.rescan();
+    await delay(0);
+    assert.deepEqual(errors, [fault]);
+    assert.deepEqual(reports.slice(0, 2).map((r) => r.saved), [1, 0]);
+  } finally {
+    await watcher.close();
+  }
+  const offline = await openLocalLibrary(output);
+  try {
+    assert.equal(offline.list().length, 1);
+    assert.deepEqual(await offline.read(1), bytes);
+  } finally {
+    offline.close();
+  }
+});
