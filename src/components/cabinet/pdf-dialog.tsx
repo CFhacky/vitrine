@@ -20,6 +20,7 @@ export function PdfExportDialog({
   chapterCount,
   pageCount,
   busy,
+  canStream,
   progress,
   onClose,
   onExport,
@@ -28,9 +29,10 @@ export function PdfExportDialog({
   chapterCount: number;
   pageCount: number;
   busy: boolean;
+  canStream: boolean;
   progress?: PdfProgress;
   onClose: () => void;
-  onExport: (mode: PdfMode, quality: PdfQuality) => void;
+  onExport: (mode: PdfMode, quality: PdfQuality, stream?: boolean) => void;
 }) {
   const handoffFocus = useModalFocus();
   const [mode, setMode] = useState<PdfMode>("combined");
@@ -41,7 +43,9 @@ export function PdfExportDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
         <Dialog.Content className="vs-window" style={{width:"min(94vw,26rem)",height:"fit-content",maxHeight:"94dvh"}}>
-          <Dialog.Title className="vt-heading">{progress.ready ? "PDF ready" : "Preparing PDF"}</Dialog.Title>
+          <Dialog.Title className="vt-heading">
+            {progress.ready ? (progress.done ? "PDF ready" : "Choose ZIP64 destination") : "Preparing PDF"}
+          </Dialog.Title>
           <Dialog.Description role="status">
             {progress.ready ? <span className="break-all">{progress.ready.fileName} · {progress.total} pages</span> :
               progress.stopping ? "Cancelling after this operation…" :
@@ -132,6 +136,18 @@ export function PdfExportDialog({
             ))}
           </fieldset>
 
+          {mode !== "combined" && canStream && (
+            <div className="mb-4 space-y-2">
+              <Button tone="quiet" disabled={busy || chapterCount === 0}
+                onClick={() => onExport(mode, quality, true)}>
+                Stream PDF ZIP64
+              </Button>
+              <p className="text-sm text-muted">
+                Choose a file first and write one PDF at a time. Check that your archive reader supports ZIP64.
+                Export PDF below downloads a classic ZIP.
+              </p>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <Button tone="quiet" disabled={busy} onClick={onClose}>
               Cancel

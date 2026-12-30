@@ -233,6 +233,19 @@ try {
     await dialog.waitFor();
     assert.equal(await p.getByRole("dialog").count(), 1, name + " exposes background dialogs");
     await audit(name);
+    if (name === "Search page text") {
+      const summary = dialog.locator(".vt-model summary");
+      await summary.press("Enter");
+      const model = dialog.getByLabel("Local language model");
+      await model.setInputFiles({
+        name: "missing-language.traineddata",
+        mimeType: "application/octet-stream",
+        buffer: Buffer.from("invalid"),
+      });
+      await dialog.getByText(/Unrecognized OCR model/).waitFor();
+      await audit("OCR language picker");
+      await model.focus();
+    }
     assert(
       await p.getByRole("dialog").evaluate((node) => {
         const rect = node.getBoundingClientRect();

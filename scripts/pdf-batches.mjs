@@ -7,6 +7,7 @@ import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName } from "pdf-lib";
 // its title and the destination of every outline after crossing series.
 export async function checkPdfBatches(page) {
   const click = (name) => page.getByRole("button", { name, exact: true }).click();
+  await exerciseStreaming(page, click);
   const noFilePicker = await page.addInitScript(() => {
     delete window.showOpenFilePicker;
     delete window.showSaveFilePicker;
@@ -34,12 +35,14 @@ export async function checkPdfBatches(page) {
     }
     assert.equal(entry, undefined);
   }
-  // Stop while the first PDF is being read for ZIP checksumming. Later
-  // parts must remain unread, even when they have finished encoding.
+  // Stop while the first PDF is being read for ZIP checksumming. No later
+  // chapter should have been prepared or read.
   const history = await page.evaluate(() => {
     const read = Blob.prototype.arrayBuffer;
     window.checkedPDFs = 0;
+    window.checkedImages = 0;
     Blob.prototype.arrayBuffer = async function () {
+      if (this.type === "image/png") window.checkedImages++;
       if (this.type === "application/pdf" && ++window.checkedPDFs === 1) {
         await new Promise((resolve) => {
           window.releasePdfRead = resolve;
@@ -57,6 +60,7 @@ export async function checkPdfBatches(page) {
   page.on("download", received);
   await click("PDF (24)");
   await page.getByLabel("One PDF per chapter (ZIP)", { exact: true }).check();
+  assert.equal(await page.getByRole("button", { name: "Stream PDF ZIP64" }).count(), 0);
   await click("Export PDF");
   await page.waitForFunction(() => !!window.releasePdfRead, null, { timeout: 60000 });
   await click("Cancel PDF export");
@@ -64,13 +68,19 @@ export async function checkPdfBatches(page) {
   await page.getByRole("button", { name: "Export PDF", exact: true }).waitFor();
   const result = await page.evaluate(() => {
     window.restorePdfRead();
-    return [window.checkedPDFs, localStorage.getItem("vitrine-export-history-v1")];
+    return [
+      window.checkedPDFs,
+      window.checkedImages,
+      localStorage.getItem("vitrine-export-history-v1"),
+    ];
   });
-  assert.deepEqual(result, [1, history]);
+  assert.deepEqual(result, [1, 6, history]);
   assert.deepEqual(downloads, []);
   page.off("download", received);
   await click("Cancel");
-  console.log("PASS cancelled PDF ZIP after one checksum read without download or history entry.");
+  console.log(
+    "PASS cancelled PDF ZIP after six pages and one checksum read without download or history entry.",
+  );
   for (const [label, size] of [
     ["One PDF per chapter (ZIP)", 1],
     ["Split every 10 chapters (ZIP)", 10],
@@ -109,4 +119,156 @@ export async function checkPdfBatches(page) {
   console.log(
     "PASS 3 series, 24 chapters, 144 pages in combined, per-chapter and ten-chapter PDF exports with verified labels and destinations.",
   );
+  await checkSlowConfirmation(page, click);
+}
+
+async function exerciseStreaming(page, click) {
+  await page.reload();
+  await click("List view");
+  await click("Select all");
+  await click("PDF (24)");
+  assert.equal(await page.getByRole("button", { name: "Stream PDF ZIP64" }).count(), 0);
+  await page.getByLabel("One PDF per chapter (ZIP)", { exact: true }).check();
+  const baseline = await page.evaluate(async () => {
+    const directory = await navigator.storage.getDirectory();
+    const dest = await directory.getFileHandle("test.zip", { create: true });
+    const initial = await dest.createWritable();
+    await initial.write("prior archive");
+    await initial.close();
+    const state = (window.streamCheck = { picks: 0, reads: 0, atPicker: [] });
+    window.readPrior = async () => (await dest.getFile()).text();
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function () {
+      if (this.type === "image/png") {
+        state.reads++;
+        // Stall the second PDF of the successful retry until transient
+        // activation expires naturally. The picker must not reopen.
+        if (state.picks === 4 && state.reads === 7) {
+          while (navigator.userActivation.isActive) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          state.expired = true;
+        }
+        if (state.picks === 3 && state.reads === 1)
+          await new Promise((r) => {
+            window.unblockPart = r;
+          });
+      }
+      return read.call(this);
+    };
+    window.showSaveFilePicker = async ({ suggestedName }) => {
+      state.reads = 0;
+      state.atPicker.push([suggestedName, navigator.userActivation.isActive]);
+      if (++state.picks === 1) throw new DOMException("Cancelled", "AbortError");
+      if (state.picks === 2)
+        return {
+          async createWritable() {
+            return new WritableStream({
+              write() {
+                throw Error("Disk full");
+              },
+            });
+          },
+        };
+      return dest;
+    };
+    return localStorage.getItem("vitrine-export-history-v1");
+  });
+  const downloads = [];
+  const record = (item) => downloads.push(item.suggestedFilename());
+  page.on("download", record);
+  for (let n = 1; n <= 4; n++) {
+    await click("Stream PDF ZIP64");
+    await page.waitForFunction((expected) => window.streamCheck.picks === expected, n);
+    if (n === 3) {
+      await page.waitForFunction(() => !!window.unblockPart);
+      await click("Cancel PDF export");
+      await page.evaluate(() => window.unblockPart());
+    }
+    if (n < 4) {
+      await page.getByRole("button", { name: "Stream PDF ZIP64" }).waitFor();
+      assert.equal(await page.evaluate(() => window.readPrior()), "prior archive");
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem("vitrine-export-history-v1")),
+        baseline,
+      );
+      assert.equal(await page.evaluate(() => window.streamCheck.reads), [0, 6, 1][n - 1]);
+    }
+  }
+  await page.waitForFunction(() => window.streamCheck.expired, undefined, { timeout: 20000 });
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await page.waitForFunction(
+    (before) => localStorage.getItem("vitrine-export-history-v1") !== before,
+    baseline,
+  );
+  const latest = await page.evaluate(
+    () => JSON.parse(localStorage.getItem("vitrine-export-history-v1"))[0],
+  );
+  assert.deepEqual([latest.format, latest.outcome, latest.count], ["ZIP64", "written", 24]);
+  const result = await page.evaluate(() => window.streamCheck);
+  assert.deepEqual(result.atPicker, Array(4).fill(["vitrine-collection-pdfs.zip", true]));
+  assert.equal(result.reads, 144);
+  assert.deepEqual(downloads, []);
+  page.off("download", record);
+  console.log(
+    "PASS PDF ZIP64 picker cancellation, write failure, mid-render stop, prior file, retry beyond gesture expiry and history.",
+  );
+}
+
+// Confirming an incomplete chapter can take longer than Chromium's initial
+// gesture. Exercise the real confirmation and keyboard handoff in this
+// disposable cabinet, after all other tests on this page have finished.
+async function checkSlowConfirmation(page, click) {
+  await page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("vitrine-imports", 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const tx = db.transaction("jobs", "readwrite");
+      const missing = ["https://example.org/missing.jpg"];
+      tx.objectStore("jobs").put({
+        url: "https://example.org/comic/book1-chapter-1/?fixture-ticket=book-private",
+        shelfId: "s1",
+        label: "Chapter 1",
+        expected: missing,
+        missing,
+        state: "incomplete",
+        reason: "missing",
+      });
+      await new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+  });
+  await page.reload();
+  await page.getByText("Incomplete imports (1)").waitFor();
+  await click("List view");
+  await click("Select all");
+  await click("PDF (24)");
+  await page.getByLabel("One PDF per chapter (ZIP)", { exact: true }).check();
+  await page.evaluate(() => {
+    window.activations = [];
+    window.showSaveFilePicker = async () => {
+      window.activations.push(navigator.userActivation.isActive);
+      throw new DOMException("Cancelled", "AbortError");
+    };
+  });
+  const dialogPromise = page.waitForEvent("dialog");
+  const action = page.getByRole("button", { name: "Stream PDF ZIP64" }).click({ timeout: 20000 });
+  const confirm = await dialogPromise;
+  await new Promise((resolve) => setTimeout(resolve, 6200));
+  await confirm.accept();
+  await action;
+  assert.match(confirm.message(), /unresolved imports/);
+  await page.getByRole("dialog", { name: "Choose ZIP64 destination" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.activations), []);
+  await page.getByRole("button", { name: "Choose where to save" }).press("Enter");
+  await page.getByRole("button", { name: "Stream PDF ZIP64" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.activations), [true]);
+  console.log("PASS fresh ZIP64 picker gesture after a slow incomplete chapter confirmation.");
 }

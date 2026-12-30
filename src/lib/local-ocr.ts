@@ -14,12 +14,16 @@ function localAsset(path: string) {
 // The optional files are the uncompressed tessdata_fast 4.1.0 releases.
 // Pin bytes before handing the model to the worker and never use its filename
 // as a language identifier, URL or cache key.
-async function identifyModel(file?: File) {
+const modelCopies = new WeakMap<File, Blob>();
+export async function identifyModel(file?: File) {
   if (!file) return { code: "eng", label: "English", data: undefined };
   // Read removable media once. The worker receives the same bytes we checked.
   if (file.size !== 1130365 && file.size !== 2294433)
     throw Error("Unrecognized OCR model. Choose fra.traineddata or spa.traineddata from tessdata_fast 4.1.0.");
-  const data = new Blob([await file.arrayBuffer()]);
+  // Reuse the UI selection snapshot for recognition, even if the source
+  // drive disappears. The weak key allows a dismissed file to be collected.
+  const data = modelCopies.get(file) ?? new Blob([await file.arrayBuffer()]);
+  modelCopies.set(file, data);
   const digest = await pageDigest(data);
   if (
     file.size === 1130365 &&

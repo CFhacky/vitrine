@@ -6,6 +6,8 @@ Extract this branch into its own folder. With Node 22.16 and npm installed, run 
 
 This preview opens a separate browser origin. An empty collection on first launch is expected. Your old library remains at its existing address in the original browser profile. Do not point the preview at a live cabinet. Use sample files or a copy.
 
+Keep the original cabinet at **http://localhost:8080/** if that is where you used it. Even on the same port, 127.0.0.1 and localhost have separate storage. The development server now listens on loopback only. The original Windows launcher checks the page before opening it. If another service occupies the port, the launcher stops. The Vitrine title and description help identify accidental port conflicts but cannot authenticate a server.
+
 ## What to try
 
 1. Import a chapter or local pictures. A failed page appears in Incomplete imports. Reopen the preview and retry to request missing images. Held for review lets you inspect and restore suspected credits.
@@ -72,7 +74,7 @@ In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a pos
 
 Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.
 
-This preview has no automatic migration, native installer, background daemon, ZIP64 import, full print layout, OCR or visual indexing. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
+The browser preview has no automatic migration, native installer or background service. Large ZIP selection, print controls and local OCR have the limits below. Visual matches are calculated on request. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
 
 ## Incremental backup and recovery
 
@@ -144,10 +146,14 @@ Choose **Stop backup** while preparing or verifying a backup to cancel before do
 
 ## Optional OCR languages
 
-In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. The preview recognizes those two files by their contents. A renamed file from another version may be refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image.
+In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the raw [French model](https://github.com/tesseract-ocr/tessdata_fast/blob/4.1.0/fra.traineddata) or [Spanish model](https://github.com/tesseract-ocr/tessdata_fast/blob/4.1.0/spa.traineddata) from tessdata_fast 4.1.0. The preview recognizes those two files by their contents. A renamed file from another version may be refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image.
 
 If a held page and a visible page share a source address, move the visible page to another shelf before retrying Restore. The review queue keeps the held copy until the restore adds its own page.
 
 ## Saving large PDFs
 
 If **PDF ready** appears after a long render, choose **Choose where to save** to open the picker. Cancelling discards the prepared PDF without adding an export history entry. If a chosen file fails, check permissions and free space before retrying. Browsers without a picker use a normal download.
+
+For a split export in a supported top-level browser window, **Stream PDF ZIP64** writes one PDF at a time. Pick a new destination. An interrupted write needs review before you retry. Open the ZIP in a ZIP64-compatible reader and check the chapters. **Export PDF** still uses a classic ZIP for split output.
+
+Keep batches small for now. Repeated 1,500-image writes to the same browser-private file stalled or crashed in stress tests. Preserve the originals and avoid overwriting your only copy.
