@@ -1,17 +1,19 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowLeft, ArrowRight, Undo2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCcw, RotateCw, Undo2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter } from "@/lib/library";
-import { movePage, orderPages } from "@/lib/studio";
+import { rotatePage, type Crop, type Rotation } from "@/lib/page-rotation";
+import { movePage, orderPages, type StudioChapter } from "@/lib/studio";
+import { CropEditor, CropImage } from "./crop-editor";
 import { Button } from "./button";
 
 const PER_SHEET = 24;
 
 type Props = {
   source: Chapter;
-  chapter: Chapter | null;
-  apply: (ids: string[]) => void;
+  chapter: StudioChapter | null;
+  apply: (ids: string[], rotations: Map<string, Rotation>, crops: Map<string, Crop>) => void;
 };
 
 export function ContactSheet(props: Props) {
@@ -35,7 +37,11 @@ export function ContactSheet(props: Props) {
 function PageEditor({ source, chapter, apply }: Props) {
   const [ids, setIds] = useState(() => (chapter ?? source).pieces.map((p) => p.id));
   const [selected, setSelected] = useState(ids[0]);
-  const [history, setHistory] = useState<string[][]>([]);
+  const [rotations, setRotations] = useState(() => new Map(chapter?.rotations));
+  const [crops, setCrops] = useState(() => new Map(chapter?.crops));
+  const [history, setHistory] = useState<
+    { ids: string[]; rotations: Map<string, Rotation>; crops: Map<string, Crop> }[]
+  >([]);
   const [target, setTarget] = useState("");
   const index = ids.indexOf(selected);
   const start = Math.floor(index / PER_SHEET) * PER_SHEET;
@@ -43,7 +49,8 @@ function PageEditor({ source, chapter, apply }: Props) {
   const destination = Number(target) - 1;
   const valid = Number.isInteger(destination) && destination >= 0 && destination < ids.length;
   const original = new Map(source.pieces.map((piece, i) => [piece.id, i + 1]));
-  const current = orderPages(source, ids);
+  const current = orderPages(source, ids, undefined, crops.size ? [...crops] : undefined);
+  const page = source.pieces.find((piece) => piece.id === selected);
   const changed = ids.some((id, i) => original.get(id) !== i + 1);
 
   const selectedButton = useRef<HTMLButtonElement>(null);
@@ -55,9 +62,11 @@ function PageEditor({ source, chapter, apply }: Props) {
     setSelected(id);
     setTarget("");
   }
-  function edit(next: string[]) {
-    if (next === ids) return;
-    setHistory([...history.slice(-19), ids]);
+  function edit(next: string[], turns = rotations, trims = crops) {
+    if (next === ids && turns === rotations && trims === crops) return;
+    setHistory([...history.slice(-19), { ids, rotations, crops }]);
+    setCrops(trims);
+    setRotations(turns);
     setIds(next);
     setTarget("");
   }
@@ -67,8 +76,8 @@ function PageEditor({ source, chapter, apply }: Props) {
       <div>
         <Dialog.Title className="vt-heading">{source.label} · Contact sheet</Dialog.Title>
         <Dialog.Description>
-          Choose a page and move it within this chapter. Apply, then save the volume to keep the
-          order.
+          Crop, rotate or move a page. Edited pages export as still PNGs in archives. Originals stay
+          unchanged. Apply, then save the volume.
         </Dialog.Description>
       </div>
       {!current ? (
@@ -76,8 +85,8 @@ function PageEditor({ source, chapter, apply }: Props) {
       ) : (
         !chapter && (
           <p role="alert">
-            The saved order no longer matches. Review the current library pages before applying a
-            new order.
+            Pages changed. Applying this new order replaces previous crops and rotations for the
+            chapter. Cancel to keep them.
           </p>
         )
       )}
@@ -103,15 +112,51 @@ function PageEditor({ source, chapter, apply }: Props) {
       <div className="vs-grid" role="group" aria-label="Chapter pages" key={start}>
         {ids.slice(start, end).map((id, i) => {
           const url = pieceObjectUrl(id);
+          const angle = rotations.get(id) ?? 0;
+          const crop = crops.get(id);
           return (
             <button
               key={id}
               ref={id === selected ? selectedButton : undefined}
               aria-pressed={id === selected}
-              aria-label={"Page " + (start + i + 1) + ", original " + original.get(id)}
+              aria-label={
+                "Page " +
+                (start + i + 1) +
+                ", original " +
+                original.get(id) +
+                (angle ? ", rotated " + angle + " degrees" : "") +
+                (crop ? ", cropped" : "")
+              }
               onClick={() => select(id)}
             >
-              {url ? <img src={url} alt="" loading="lazy" /> : <span>Unavailable</span>}
+              {url && crop ? (
+                <svg
+                  className="vs-cropped"
+                  aria-hidden="true"
+                  viewBox={[
+                    crop.left,
+                    crop.top,
+                    crop.width - crop.left - crop.right,
+                    crop.height - crop.top - crop.bottom,
+                  ].join(" ")}
+                  style={{
+                    transform: "rotate(" + angle + "deg) scale(" + (angle % 180 ? 0.75 : 1) + ")",
+                  }}
+                >
+                  <CropImage crop={crop} url={url} />
+                </svg>
+              ) : url ? (
+                <img
+                  src={url}
+                  alt=""
+                  loading="lazy"
+                  style={{
+                    transform: "rotate(" + angle + "deg) scale(" + (angle % 180 ? 0.75 : 1) + ")",
+                  }}
+                />
+              ) : (
+                <span>Unavailable</span>
+              )}
               <strong>{start + i + 1}</strong>
               <small>Original {original.get(id)}</small>
             </button>
@@ -119,7 +164,8 @@ function PageEditor({ source, chapter, apply }: Props) {
         })}
       </div>
       <p role="status">
-        Original {original.get(selected)} is at page {index + 1} of {ids.length}.
+        Original {original.get(selected)} is at page {index + 1} of {ids.length}. Rotation{" "}
+        {rotations.get(selected) ?? 0}°.
       </p>
       <form
         className="vs-tools"
@@ -144,6 +190,32 @@ function PageEditor({ source, chapter, apply }: Props) {
         >
           Later
         </Button>
+        <Button
+          tone="quiet"
+          aria-label="Rotate left"
+          onClick={() => edit(ids, rotatePage(rotations, selected, -90))}
+        >
+          <RotateCcw size={18} />
+        </Button>
+        <Button
+          tone="quiet"
+          aria-label="Rotate right"
+          onClick={() => edit(ids, rotatePage(rotations, selected, 90))}
+        >
+          <RotateCw size={18} />
+        </Button>
+        {page && (
+          <CropEditor
+            page={page}
+            crop={crops.get(selected)}
+            onApply={(crop) => {
+              const next = new Map(crops);
+              if (crop) next.set(selected, crop);
+              else next.delete(selected);
+              edit(ids, rotations, next);
+            }}
+          />
+        )}
         <label>
           Position{" "}
           <input
@@ -165,7 +237,9 @@ function PageEditor({ source, chapter, apply }: Props) {
           tone="quiet"
           disabled={!history.length}
           onClick={() => {
-            setIds(history[history.length - 1]);
+            setIds(history[history.length - 1].ids);
+            setRotations(history[history.length - 1].rotations);
+            setCrops(history[history.length - 1].crops);
             setHistory(history.slice(0, -1));
             setTarget("");
           }}
@@ -184,7 +258,7 @@ function PageEditor({ source, chapter, apply }: Props) {
           <Button tone="quiet">Cancel</Button>
         </Dialog.Close>
         <Dialog.Close asChild>
-          <Button disabled={!current} onClick={() => apply(ids)}>
+          <Button disabled={!current} onClick={() => apply(ids, rotations, crops)}>
             Apply order
           </Button>
         </Dialog.Close>

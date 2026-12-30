@@ -12,7 +12,7 @@ This preview opens a separate browser origin. An empty collection on first launc
 2. Choose a title, open a chapter row, select one page and set a custom cover. Switch between gallery and list. Try Archive, Midnight and Monochrome.
 3. Try single-page, facing pages and vertical scrolling in Reading settings. Inspect and bookmark a page. Return to the library and resume.
 4. Choose the database icon and download a backup. Select that file for verification. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
-5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. Choose a folder or smaller batches for large collections.
+5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. For large collections use Stream ZIP64 in supported browsers, choose a folder or use smaller batches.
 
 ## Check a collection
 
@@ -58,7 +58,7 @@ The import suite covers explicit page errors, truncated streams, reload, targete
 
 The stitch suite aborts an IndexedDB write and compares original hashes, then checks immediate undo and restoration after reload. The restore suite closes a tab at three write boundaries, preserves concurrent edits, and retries an interrupted rollback.
 
-For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 compact`. Choose 50, 1000 or 5000 pages, and compact (240×360 JPEGs) or scan (1600×2400 synthetic pages with repeated panel patterns). Allow several GiB of free disk space for 5000 scans. A temporary profile restarts three times for smaller fixtures and five times at 5000 pages. The gallery and reader timings include image decoding and two frame callbacks. The reader opens automatically after the first cover is ready. Heap measures JavaScript only. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
+For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 compact`. Choose 50, 1000 or 5000 pages, and compact (240×360 JPEGs), scan (1600×2400 synthetic pages with repeated panel patterns) or mixed (varied aspect ratios). Allow several GiB of free disk space for 5000 scans. A temporary profile restarts three times for smaller fixtures and five times at 5000 pages. The gallery and reader timings include image decoding and two frame callbacks. The reader opens automatically after the first cover is ready. Heap measures JavaScript only. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
 Set VITRINE_PAGES=5000 to run the larger benchmark with 100 titles and five browser restarts.
 
@@ -72,4 +72,18 @@ In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a pos
 
 Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.
 
-This preview has no automatic migration, native installer, background daemon, ZIP64, full print layout, OCR or visual indexing. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
+This preview has no automatic migration, native installer, background daemon, ZIP64 import, full print layout, OCR or visual indexing. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.
+
+## Incremental backup and recovery
+
+Download a full backup and verify the .vitrine file in **Cabinet backup**. After making changes, verify that same full file and select **Download incremental backup**. Keep the original full file and the new .vitrine-delta together. The update records the current state, including deletions. It omits image bytes already in the full file. Each update needs its matching full file only. Both files contain unencrypted private information.
+
+In an empty profile, verify the full file, then choose the update under **Verify an incremental backup**. Wait for **Verified incremental backup** before choosing **Restore into empty cabinet**. Restoring with only the full file selected gives you the older state. Make a new full backup periodically, especially after large imports.
+
+## Reading and publishing
+
+Use **Smart collection** in the gallery to narrow the shelves. **Reading history** reopens recent pages. **Read later** orders chapters already on this device across series. A chapter without its saved page anchor needs review. **Trim margins** hides up to 12% per edge on supported browsers. Press T to compare the untrimmed page.
+
+Studio crops the original pixel margins before applying quarter turns. Cropped or rotated exports are still images, even for animated originals. Run **Check pages** to review problems before export. Archive metadata omits source addresses by default. Opting in includes web paths for that export. Check names, paths and embedded image metadata before sharing.
+
+**Stream ZIP64** writes directly to a file in browsers with a save picker. Use it for large sets after checking the destination reader. Smaller sets can use the classic ZIP or CBZ download. Vitrine's local book importer still expects a classic archive.

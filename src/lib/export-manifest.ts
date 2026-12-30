@@ -1,3 +1,4 @@
+import type { Crop } from "./page-rotation.ts";
 export type ManifestPage = {
   index: number;
   file: string;
@@ -8,6 +9,7 @@ export type ManifestPage = {
   bytes: number;
   sha256: string;
   sourceUrl: string;
+  derivative?: { clockwiseDegrees: number; crop?: Crop; originalSha256: string };
 };
 
 export type ManifestChapter = {
@@ -54,3 +56,17 @@ export function buildSeriesManifest(input: {
   };
 }
 
+
+// Archive copies can leave the machine. The cabinet backup, not the
+// publication manifest, is the place for exact source URLs.
+export function publicationAddress(raw: string, include = false): string {
+  if (!include) return "";
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url.origin + url.pathname
+      : "";
+  } catch {
+    return "";
+  }
+}

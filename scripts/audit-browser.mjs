@@ -1,7 +1,7 @@
 // Run from the repository root after npm ci: node scripts/audit-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -28,8 +28,8 @@ try {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
-    import {updatePiece, movePieces, tagPieces} from "../src/lib/cabinet-store";
-    window.testEdits={updatePiece, movePieces, tagPieces};
+    import {updatePiece, movePieces, tagPieces, addPiece, removePiece} from "../src/lib/cabinet-store";
+    window.testEdits={updatePiece, movePieces, tagPieces, addPiece, removePiece};
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
   );
@@ -296,6 +296,123 @@ try {
     assert.deepEqual(undone,before);
   }
   console.log("PASS prior image survived reload and a fresh-profile backup restore. Both rollbacks restored bytes, IDs, digests and placement.");
+
+  // Restore the same full backup in a separate source profile. A real removal,
+  // a new PNG and a new resume point must apply as one cumulative change.
+  async function loadBase(page, base) {
+    await button(page, "Cabinet backup").click();
+    await page.locator("input[accept='.vitrine']").setInputFiles(base);
+    await waitMessage(page, "Verified 2 pages");
+  }
+  async function applyCopy(page) {
+    await button(page, "Restore into empty cabinet").click();
+    await page.locator(".vt-volume").first().waitFor();
+  }
+  const source = await freshCabinet();
+  await loadBase(source, path);
+  await applyCopy(source);
+  const progress = await source.evaluate(async () => {
+    const { removePiece, addPiece } = window.testEdits;
+    await removePiece("test-page-2");
+    const canvas = document.createElement("canvas");
+    canvas.width = 120;
+    canvas.height = 170;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#631";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+    const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    const added = await addPiece({
+      shelfId: "s1", title: "Chapter 1 image 3", notes: "New since backup", tags: ["new"],
+      sourcePage: "https://example.org/comic/test-chapter-1/",
+      imageUrl: "https://example.org/1/3.png", host: "example.org", artist: "",
+      width: canvas.width, height: canvas.height, mime: blob.type, blob, order: 2,
+      sourceDigest: Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2,"0")).join(""),
+    });
+    const value = {
+      history: [added.id], seen: ["test-page-1"], bookmarks: [added.id],
+      page: { "s1\nexample.org|/comic/test|1": added.id },
+      exported: [], rtl: false, fit: "width",
+    };
+    localStorage.setItem("vitrine-progress", JSON.stringify(value));
+    return value;
+  });
+  const expected = JSON.parse(JSON.stringify(await snapshot(source)));
+  assert.equal(expected.length, 2);
+  assert.ok(expected.some(row => row.id === progress.history[0]));
+  assert.ok(!expected.some(row => row.id === "test-page-2"));
+  await loadBase(source, path);
+  const [increment] = await Promise.all([
+    source.waitForEvent("download"),
+    button(source, "Download incremental backup").click(),
+  ]);
+  assert.match(increment.suggestedFilename(), /\.vitrine-delta$/);
+  const deltaPath = join(dir, "changed.vitrine-delta");
+  await increment.saveAs(deltaPath);
+  const [latest] = await Promise.all([
+    source.waitForEvent("download"),
+    button(source, "Download backup").click(),
+  ]);
+  const latestPath = join(dir, "changed.vitrine");
+  await latest.saveAs(latestPath);
+  const delta = await readFile(deltaPath);
+  const full = await readFile(latestPath);
+  assert.deepEqual(JSON.parse(JSON.stringify(await snapshot(source))), expected);
+  assert.ok(delta.length < full.length, "Expected reuse of the base images");
+  const destination = await freshCabinet();
+  const deltaInput = destination.locator("input[accept='.vitrine-delta']");
+  async function rejectedDelta(file, reason) {
+    await deltaInput.setInputFiles(file);
+    await waitMessage(destination, reason);
+    assert.equal(await button(destination, "Restore into empty cabinet").count(), 0);
+    assert.deepEqual(await snapshot(destination), []);
+    assert.equal(await destination.evaluate(() => localStorage.getItem("vitrine-progress")), null);
+  }
+  // Change an actual on-disk File between reads. A browser may report a
+  // stale handle or read the changed file and detect the wrong base.
+  const mutablePath = join(dir, "mutable.vitrine");
+  const originalBytes = await readFile(path);
+  await writeFile(mutablePath, originalBytes);
+  await loadBase(destination, mutablePath);
+  await writeFile(mutablePath, full);
+  await rejectedDelta(deltaPath, /could not be read|different full backup|invalid|damaged|changed/i);
+  await button(destination, "Close").click();
+  await loadBase(destination, latestPath);
+  await rejectedDelta(deltaPath, /different full backup/i);
+  await button(destination, "Close").click();
+  await loadBase(destination, path);
+  const corrupt = Buffer.from(delta);
+  corrupt[corrupt.length - 1] ^= 1;
+  await rejectedDelta({
+    name: "corrupt.vitrine-delta", mimeType: "application/octet-stream", buffer: corrupt,
+  }, /invalid|damaged/i);
+  await button(destination, "Close").click();
+  // A successfully verified pair must no longer depend on live file
+  // handles. Replace both files before committing the restore.
+  await writeFile(mutablePath, originalBytes);
+  await loadBase(destination, mutablePath);
+  await deltaInput.setInputFiles(deltaPath);
+  await waitMessage(destination, "Verified incremental backup");
+  await writeFile(mutablePath, full);
+  await writeFile(deltaPath, corrupt);
+  await applyCopy(destination);
+  assert.deepEqual(await snapshot(destination), expected);
+  assert.deepEqual(await destination.evaluate(() => JSON.parse(localStorage.getItem("vitrine-progress"))), progress);
+  await button(destination, "Resume").click();
+  await destination.getByText("2 of 2", { exact: true }).waitFor();
+  await destination.reload();
+  await button(destination, "Cabinet backup").click();
+  await button(destination, "Verify cabinet").click();
+  await waitMessage(destination, "0 findings");
+  await destination.getByText("Image replacements (1)").click();
+  destination.once("dialog", d => d.accept());
+  await button(destination, "Undo replacement").click();
+  await waitMessage(destination, "Restored previous bytes");
+  assert.deepEqual((await snapshot(destination)).find(row => row.id === before[0].id), before[0]);
+  await source.context().close();
+  await destination.context().close();
+  console.log("PASS incremental backup", delta.length, "vs", full.length,
+    "bytes. Wrong base and corrupt payload rejected. Verified independent bytes after changing both files, new and deleted pages, resume and prior versions.");
 
   // Simulate a separate tab changing a row while the confirmation is open.
   // Source metadata is deliberately unchanged to test actual byte comparison.

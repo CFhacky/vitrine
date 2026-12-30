@@ -20,6 +20,7 @@ export function BackupPanel({disabled=false, onRepair}: {
  onRepair?: (url: string) => void;
 }) {
  const cabinet = useCabinet();
+ const [full,setFull] = useState<File|null>(null);
  const [copy,setCopy] = useState<CabinetCopy|null>(null);
  const [message,setMessage] = useState("");
  const [busy,setBusy] = useState(false);
@@ -103,7 +104,22 @@ export function BackupPanel({disabled=false, onRepair}: {
    setIssues([]);
    setMessage("Restored previous bytes for "+page.title+". Verify again to inspect them.");
  }
- async function backup(){
+ async function verifyFile(file: File, base?: File) {
+   setCopy(null);
+   if (!base) setFull(null);
+   await run(async () => {
+     const data = await decodeBackup(file, base);
+     validateBackupPreferences(data.preferences);
+     const records = inspectRawRecords(data.shelves, data.pages);
+     if (records.issues.some(i => i.severity === "error")) throw Error("Malformed cabinet records. This backup cannot be restored.");
+     if (!base) setFull(file);
+     setCopy(data);
+     setMessage((base ? "Verified incremental backup. " : "Verified ") + data.pages.length + " pages and " +
+       data.journal.quarantine.length + " hidden images. " + (cabinet.pieces.length ?
+         "Restore in a fresh browser profile." : "Restoring will replace reading preferences."));
+   });
+ }
+ async function backup(base?: File){
    const raw=await readRawCabinet();
    const shelfIds=new Set(raw.shelves.map(s=>s.id));
    if(raw.issues.some(i=>i.severity==="error") ||
@@ -112,12 +128,15 @@ export function BackupPanel({disabled=false, onRepair}: {
    }
    const pages = raw.pages.map(p=>({...p,tags:p.tags??[],order:p.order??0}));
    const preferences=Object.fromEntries([...keys,...raw.shelves.map(s=>"vitrine-reader:"+s.id)].map(k=>[k,localStorage.getItem(k)]));
-   const file=await encodeBackup({pages,shelves:raw.shelves,journal:await readImportArchive(),preferences});
+   const data = {pages,shelves:raw.shelves,journal:await readImportArchive(),preferences};
+   validateBackupPreferences(preferences);
+   const file = await encodeBackup(data,base);
    const link=document.createElement("a");
    link.href=URL.createObjectURL(file);
-   link.download="Vitrine-"+new Date().toISOString().slice(0,10)+".vitrine";
+   link.download="Vitrine-"+new Date().toISOString().slice(0,10)+(base ? ".vitrine-delta" : ".vitrine");
    link.click(); setTimeout(()=> URL.revokeObjectURL(link.href),60000);
-   setMessage("Download requested. Choose the downloaded file below to verify it.");
+   setMessage(base ? "Incremental download requested (" + formatBytes(file.size) + "). Keep " + base.name +
+     " with it. Select the new file below to verify the pair." : "Download requested. Choose the downloaded file below to verify it.");
  }
  async function restore(){
    if(!copy) return;
@@ -128,7 +147,7 @@ export function BackupPanel({disabled=false, onRepair}: {
    location.reload();
  }
  return <Dialog.Root onOpenChange={open=>{
-   if(!open){cancel.requested=true;setReplacement(null);setCopy(null);setIssues([]);setMessage("");return}
+   if(!open){cancel.requested=true;setReplacement(null);setCopy(null);setFull(null);setIssues([]);setMessage("");return}
    navigator.storage?.estimate?.().then(({usage,quota})=>{
      if(quota) setStorage(formatBytes(usage??0)+" used of "+formatBytes(quota)+" browser allowance");
    }).catch(()=>{});
@@ -187,14 +206,22 @@ export function BackupPanel({disabled=false, onRepair}: {
  <label>Verify a trusted backup
  <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{
  const file=e.target.files?.[0];if(!file)return;
- setCopy(null);e.target.value="";
- void run(async()=>{const data=await decodeBackup(file);
- validateBackupPreferences(data.preferences);
- const records=inspectRawRecords(data.shelves,data.pages);
- if(records.issues.some(i=>i.severity==="error")) throw Error("Malformed cabinet records. This backup cannot be restored.");
- setCopy(data);
- setMessage("Verified "+data.pages.length+" pages and "+data.journal.quarantine.length+" hidden images. "+(cabinet.pieces.length?"Restore in a fresh browser profile.":"Restoring will replace reading preferences."))});
+ e.target.value="";
+ void verifyFile(file);
  }} disabled={busy}/></label>
+ {full && <section className="flex flex-col gap-3 text-sm border-t border-line pt-3">
+   <h3 className="font-semibold">Incremental backups</h3>
+   <p className="break-words">Full backup · {full.name}</p>
+   <p>Keep both files. Each update includes all current records and only the image data missing from this full backup. To restore, verify this full backup first, then select one update.</p>
+   {cabinet.pieces.length > 0 && <Button tone="quiet" disabled={busy} onClick={() => void run(() => backup(full))}>Download incremental backup</Button>}
+   <label>Verify an incremental backup
+     <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine-delta" disabled={busy} onChange={e=>{
+       const file=e.target.files?.[0];
+       e.target.value="";
+       if(file) void verifyFile(file,full);
+     }}/>
+   </label>
+ </section>}
  <p role="status">{message}</p>
  {copy && !cabinet.pieces.length && <Button disabled={busy} onClick={()=>void run(restore)}>Restore into empty cabinet</Button>}
  <Dialog.Close disabled={busy}>Close</Dialog.Close>

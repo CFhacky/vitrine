@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { streamZip64 } from "@/lib/stream-archive";
 import { Button } from "@/components/cabinet/button";
 import {
   cbzDownloadName,
@@ -25,6 +26,13 @@ export function SaveDesk({
   const [busy, setBusy] = useState(false);
   const [archiveHref, setArchiveHref] = useState<string | null>(null);
   const [archiveName, setArchiveName] = useState("");
+  const active = useRef<AbortController | null>(null);
+  const [streaming, setStreaming] = useState(false);
+  const [canStream, setCanStream] = useState(false);
+  useEffect(() => {
+    setCanStream(!framed && "showSaveFilePicker" in window);
+    return () => active.current?.abort();
+  }, [files, framed]);
   const zipName = zipDownloadName(label);
   const cbzName = cbzDownloadName(label);
 
@@ -66,6 +74,33 @@ export function SaveDesk({
       setNote(error instanceof Error ? error.message : "Could not write that folder.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function saveLargeArchive() {
+    if (!files.length || busy) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true);
+    setStreaming(true);
+    setNote("Choose a ZIP destination…");
+    try {
+      const picker = window as unknown as {
+        showSaveFilePicker(options: {suggestedName:string}): Promise<FileSystemFileHandle>;
+      };
+      const handle = await picker.showSaveFilePicker({suggestedName:zipName});
+      await streamZip64(files, () => handle.createWritable(), controller.signal,
+        (done,total) => setNote("Writing ZIP64 · " + done + " of " + total));
+      onWritten?.();
+      setNote("Wrote ZIP64 · " + files.length + " files. Check the archive before deleting originals.");
+    } catch (error) {
+      if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError"))
+        setNote("ZIP64 save cancelled.");
+      else setNote(error instanceof Error ? error.message : "Could not write ZIP64.");
+    } finally {
+      active.current = null;
+      setBusy(false);
+      setStreaming(false);
     }
   }
 
@@ -115,8 +150,12 @@ export function SaveDesk({
       <div className="flex flex-wrap gap-2">
         {framed ? null : (
           <Button disabled={busy || files.length === 0} onClick={() => void chooseFolder()}>
-            {busy && !archiveHref ? note || "Writing" : "Choose a folder"}
+            Choose a folder
           </Button>
+        )}
+        {canStream && (streaming ?
+          <Button tone="quiet" onClick={() => active.current?.abort()}>Cancel ZIP64</Button> :
+          <Button tone="quiet" disabled={busy || !files.length} onClick={() => void saveLargeArchive()}>Stream ZIP64</Button>
         )}
         {archiveHref ? (
           <a
@@ -138,7 +177,8 @@ export function SaveDesk({
           </>
         )}
       </div>
-      {note ? <p className="text-sm text-muted">{note}</p> : null}
+      {canStream && <p className="text-sm text-muted">Stream ZIP64 writes directly to a file for large sets. Check that your reader supports ZIP64.</p>}
+      {note ? <p role="status" className="text-sm text-muted">{note}</p> : null}
     </div>
   );
 }

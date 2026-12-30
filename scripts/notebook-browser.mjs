@@ -114,6 +114,11 @@ try {
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
             ctx.fillRect(0, 0, canvas.width, canvas.height);
             ctx.fillStyle = "white";
+            if (!pairs) {
+              ctx.strokeStyle = "white";
+              ctx.lineWidth = 16;
+              ctx.strokeRect(0,0,canvas.width,canvas.height);
+            }
             ctx.font = "16px serif";
             ctx.fillText(id, 20, 55);
             const blob = await new Promise((r) => canvas.toBlob(r));
@@ -247,6 +252,28 @@ try {
   assert.equal(await p.getByLabel("Page note").inputValue(), "Weathervane");
   assert.deepEqual(errors, []);
   console.log("PASS save, bookmark, export, reload, search, jump.");
+
+  await button(p, "Close notebook").click();
+  await button(p, "Library").click();
+  const select = p.getByLabel("Smart collection");
+  for(const [collection,count] of [["reading",1],["bookmarked",1],["unopened",2],["gaps",0]]) {
+    await select.selectOption(collection);
+    assert.equal(await p.locator(".vt-volume").count(),count);
+  }
+  await button(p,"Show all series").click();
+  assert.equal(await p.locator(".vt-volume").count(),3);
+  await button(p,"Reading history").click();
+  const recent = p.getByRole("region",{name:"Reading history"}).getByRole("button");
+  assert.match(await recent.first().textContent(),/Chapter 1 · Page 1 of 6/);
+  assert.equal(await p.evaluate(()=>document.documentElement.scrollWidth),320);
+  await recent.filter({hasText:"Chapter 2 · Page 2 of 6"}).click();
+  await p.locator(".vr h2").filter({hasText:"Chapter 2"}).waitFor();
+  await p.getByText("2 of 6",{exact:true}).waitFor();
+  await p.reload();
+  await button(p,"Reading history").click();
+  assert.match(await recent.first().textContent(),/Chapter 2 · Page 2 of 6/);
+  console.log("PASS gallery smart collections, empty state, 320px history, exact page jump and reload.");
+
   // Exercise the real stitching and both un-stitching paths with four PNGs.
   const joined = await freshCabinet();
   await seed(joined, true);
@@ -408,6 +435,10 @@ try {
   await joined.getByText("1 of 2",{exact:true}).waitFor();
   await click("Library");
   await joined.setViewportSize({width:1280,height:844});
+  await click("Read later");
+  await click("Add chapter");
+  await joined.getByText("Added Chapter 1.").waitFor();
+  await click("Close reading list");
   await click("Cabinet backup");
   const [file] = await Promise.all([
     joined.waitForEvent("download"), click("Download backup"),
@@ -442,6 +473,9 @@ try {
   assert.ok(await restored.getByRole("button",{name:/Previous join/}).count() >= 2);
   await restoreClick("Close notebook");
   await restoreClick("Library");
+  await restoreClick("Read later");
+  assert.match(await restored.locator(".vl-open").textContent(),/Twin panels.*4 pages/);
+  await restoreClick("Close reading list");
   await restoreClick("Cabinet backup");
   await restoreClick("Verify cabinet");
   await restored.getByText(/0 findings\./).waitFor();
@@ -571,6 +605,128 @@ try {
   await button(phone,"Library").waitFor();
   assert.deepEqual(errors,[]);
   console.log("PASS Chromium touch gestures, reading direction, pan, spread, continuous scroll and keyboard focus.");
+
+  // Compare rendered pixels with the unmodified image and verify that
+  // the chosen margin survives reopening, independently of temporary reveal.
+  const borderColor = async page => {
+    const frame = await page.locator(".vr-pages img").first().screenshot();
+    return page.evaluate(async bytes => {
+      const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bitmap,0,0);
+      const rgb = [...ctx.getImageData(5, Math.floor(bitmap.height / 2),1,1).data];
+      bitmap.close();
+      return rgb;
+    },Array.from(frame));
+  };
+  const originalDigest = () => phone.locator(".vr-pages img").first().evaluate(async img =>
+    Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await (await fetch(img.src)).arrayBuffer())))
+  );
+  const white = [255,255,255,255];
+  const original = await originalDigest();
+  assert.deepEqual(await borderColor(phone),white);
+  await press("Reading settings");
+  const margin = phone.getByRole("slider",{name:"Trim margins",exact:true});
+  const supported = await phone.evaluate(()=>CSS.supports("object-view-box","inset(5%)"));
+  if (supported) {
+    await margin.focus();
+    for(let i=0;i<5;i++) await phone.keyboard.press("ArrowRight");
+    assert.equal(await margin.getAttribute("aria-valuetext"),"5% per edge");
+    await press("Done");
+    const trimmed = await borderColor(phone);
+    assert.notDeepEqual(trimmed,white);
+    await phone.keyboard.press("t");
+    assert.deepEqual(await borderColor(phone),white);
+    await phone.reload();
+    await press("Resume");
+    assert.deepEqual(await borderColor(phone),trimmed);
+    assert.deepEqual(await originalDigest(),original);
+    await press("Reading settings");
+    await press("Reset trim");
+    await press("Done");
+    assert.deepEqual(await borderColor(phone),white);
+    assert.deepEqual(errors,[]);
+    console.log("PASS 5% reader trim, full-margin comparison, reload and reset with unchanged original image SHA-256.");
+    await phone.addInitScript(() => {
+      const native = CSS.supports.bind(CSS);
+      CSS.supports = (...args) => args[0] !== "object-view-box" && native(...args);
+    });
+  }
+  await phone.evaluate(()=>{
+    const key = Object.keys(localStorage).find(key=>key.startsWith("vitrine-reader:"));
+    localStorage.setItem(key,JSON.stringify({...JSON.parse(localStorage.getItem(key)), trim:5}));
+  });
+  await phone.reload();
+  await press("Resume");
+  assert.deepEqual(await borderColor(phone),white);
+  await press("Reading settings");
+  await phone.getByText(/This browser cannot trim/).waitFor();
+  assert.equal(await margin.count(),0);
+  assert.deepEqual(errors,[]);
+  console.log("PASS unsupported trim fallback renders full margins.");
+
+  const queued = await freshCabinet();
+  await seed(queued);
+  await queued.reload();
+  const listClick = name=>button(queued,name).click();
+  await queued.setViewportSize({width:320,height:700});
+  await listClick("Read later");
+  const listDialog = queued.getByRole("dialog",{name:"Read later"});
+  const books = listDialog.getByRole("combobox",{name:"Series",exact:true});
+  const releases = listDialog.getByRole("combobox",{name:"Chapter",exact:true});
+  await books.selectOption("s2");
+  await releases.selectOption({index:1});
+  await listClick("Add chapter");
+  await listDialog.getByText("Added Chapter 2.").waitFor();
+  await books.selectOption("s1");
+  await listClick("Add chapter");
+  await listDialog.getByText("Added Chapter 1.").waitFor();
+  await listClick("Move Ash & Iron · Chapter 1 up");
+  await listDialog.getByText("Moved to position 1.").waitFor();
+  assert.ok(await listDialog.evaluate(el=>el.scrollWidth <= el.clientWidth));
+  await queued.reload();
+  await listClick("Read later");
+  const first = listDialog.locator(".vl-open").first();
+  assert.match(await first.textContent(),/Ash & Iron/);
+  await queued.context().setOffline(true);
+  await first.click();
+  await queued.locator(".vr h2").filter({hasText:"Read later · 1 of 2"}).waitFor();
+  await queued.keyboard.press("End");
+  await listClick("Next page");
+  await queued.locator(".vr h2").filter({hasText:/Read later · 2 of 2.*The Blue Orchard.*Chapter 2/}).waitFor();
+  await queued.keyboard.press("[");
+  await queued.getByText("6 of 6",{exact:true}).waitFor();
+  await listClick("Library");
+  await queued.context().setOffline(false);
+  await listClick("Read later");
+  await listClick("Remove The Blue Orchard · Chapter 2");
+  await listDialog.getByText("Removed from the list. Files kept.").waitFor();
+  assert.equal(await listDialog.locator(".vl-open").count(),1);
+  await listClick("Close reading list");
+  await listClick("List view");
+  await button(queued,"Select Chapter 3").first().click();
+  await button(queued,"Select Chapter 4").first().click();
+  await listClick("Read later");
+  await listClick("Add selected chapters (2)");
+  await listDialog.getByText("Added selected chapters.").waitFor();
+  assert.equal(await listDialog.locator(".vl-open").count(),3);
+  await queued.evaluate(()=>{
+    const state=JSON.parse(localStorage.getItem("vitrine-progress"));
+    state.readLater.reverse();
+    localStorage.setItem("vitrine-progress",JSON.stringify(state));
+  });
+  await listClick("Remove Ash & Iron · Chapter 1");
+  await listDialog.getByText(/list changed in another tab/).waitFor();
+  await listClick("Close reading list");
+  await listClick("Read later");
+  assert.match(await first.textContent(),/Chapter 4/);
+  assert.equal(await listDialog.locator(".vl-open").count(),3);
+  await listClick("Close reading list");
+  assert.deepEqual(errors,[]);
+  console.log("PASS offline Read later, cross-series order, back navigation, restart, removal and batch selection.");
 
 } finally {
   try {

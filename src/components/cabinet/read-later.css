@@ -1,0 +1,17 @@
+.vl-dialog { position:fixed; z-index:41; left:50%; top:50%; transform:translate(-50%,-50%); width:min(42rem,94vw); max-height:90dvh; padding:clamp(14px,3vw,28px); overflow:auto; overscroll-behavior:contain; background:var(--color-bg); border:1px solid var(--color-line); color:var(--color-fg); border-radius:6px; }
+.vl-dialog header,.vl-dialog li,.vl-dialog li div { display:flex; align-items:center; justify-content:space-between; }
+.vl-dialog p,.vl-open span { font-size:.9rem; color:var(--color-muted); }
+.vl-dialog p:not(:empty) { margin:.75rem 0; }
+.vl-picker { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; align-items:end; gap:.75rem; padding-block:.5rem; }
+.vl-picker select { display:block; padding-inline:.5rem; min-height:44px; width:100%; border:1px solid var(--color-line); color:var(--color-fg); background:var(--color-surface); }
+.vl-dialog li { border-top:1px solid var(--color-line); padding-block:.55rem; gap:.5rem; }
+.vl-open { display:grid; text-align:left; overflow-wrap:anywhere; min-width:0; flex:1; }
+.vl-open strong { font:600 1.15rem var(--font-display); }
+.vl-dialog :is(li div,header) button { width:44px; height:44px; display:grid; place-items:center; }
+.vl-dialog :is(li,header) button:enabled:hover { color:var(--color-brass); }
+.vl-dialog button:disabled { opacity:.55; }
+@media(max-width:540px) {
+  .vl-picker { grid-template-columns:minmax(0,1fr); }
+  .vl-dialog li { align-items:stretch; flex-direction:column; }
+  .vl-dialog li div { justify-content:flex-end; }
+}

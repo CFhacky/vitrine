@@ -1,3 +1,4 @@
+import { readListProgress } from "./read-later.ts";
 export type Progress = {
   seen: string[];
   page: Record<string, string>;
@@ -8,7 +9,7 @@ export type Progress = {
   exported: string[];
 };
 
-const KEY = "vitrine-progress";
+export const PROGRESS_KEY = "vitrine-progress";
 
 const EMPTY: Progress = {
   seen: [],
@@ -22,7 +23,7 @@ const EMPTY: Progress = {
 
 export function readProgress(): Progress {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(PROGRESS_KEY);
     if (!raw) return EMPTY;
     const parsed = JSON.parse(raw) as Partial<Progress>;
     return {
@@ -41,9 +42,12 @@ export function readProgress(): Progress {
   }
 }
 
-export function writeProgress(progress: Progress) {
+export function writeProgress(progress: Progress, storage?: Pick<Storage, "getItem" | "setItem">) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(progress));
+    // Page turns must not replace a list edited since this tab was opened.
+    storage ??= localStorage;
+    const { readLater } = readListProgress(storage.getItem(PROGRESS_KEY));
+    storage.setItem(PROGRESS_KEY, JSON.stringify({ ...progress, readLater }));
   } catch {
     // Private mode can refuse storage.
   }

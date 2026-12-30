@@ -19,6 +19,7 @@ test("preflight accepts current preferences without mutating them", () => {
       "vitrine-reader:s": JSON.stringify({
         mode: "spread",
         cover: false,
+        trim: 12,
         fit: "page",
         rtl: true,
       }),
@@ -111,6 +112,10 @@ test("malformed legacy fingerprints and nested reader settings fail preflight", 
     { fit: "auto" },
     { rtl: "true" },
     { cover: 1 },
+    { trim: -1 },
+    { trim: "5" },
+    { trim: 13 },
+    { trim: 1.5 },
   ])
     assert.throws(
       () => check({ "vitrine-reader:s": JSON.stringify(value) }),

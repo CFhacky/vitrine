@@ -1,0 +1,148 @@
+import * as Dialog from "@radix-ui/react-dialog";
+import { useEffect, useRef, useState } from "react";
+import { getCabinetSnapshot, pieceBlob } from "@/lib/cabinet-store";
+import type { StudioChapter, Volume } from "@/lib/studio";
+import { reviewVolume } from "@/lib/volume-review";
+import { Button } from "./button";
+
+type Props = { chapters: StudioChapter[]; print: Volume["print"] };
+type Report = Awaited<ReturnType<typeof reviewVolume>>;
+
+export function VolumeReview({ chapters, print }: Props) {
+  return (
+    <Dialog.Root>
+      <Dialog.Trigger asChild>
+        <Button disabled={!chapters.length} tone="quiet">
+          Check pages
+        </Button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/60" />
+        <Dialog.Content className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
+          <CheckPages chapters={chapters} print={print} />
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function CheckPages({ chapters, print }: Props) {
+  const [report, setReport] = useState<Report>();
+  const [minimum, setMinimum] = useState(150);
+  const [count, setCount] = useState<number>();
+  const [error, setError] = useState("");
+  const current = useRef<AbortController | null>(null);
+  const total = chapters.reduce((sum, chapter) => sum + chapter.pieces.length, 0);
+  const busy = count !== undefined;
+  useEffect(() => () => current.current?.abort(), []);
+
+  async function run() {
+    const controller = new AbortController();
+    current.current = controller;
+    setReport(undefined);
+    setError("");
+    setCount(0);
+    try {
+      const baseline = new Map(
+        getCabinetSnapshot().pieces.map((piece) => [piece.id, piece.sourceDigest]),
+      );
+      const result = await reviewVolume({
+        chapters,
+        print,
+        minimumPpi: minimum,
+        signal: controller.signal,
+        original: (id) => ({ blob: pieceBlob(id), digest: baseline.get(id) }),
+        progress: setCount,
+      });
+      setReport(result);
+    } catch {
+      if (!controller.signal.aborted) setError("The review stopped. Reopen the volume and retry.");
+    } finally {
+      if (!controller.signal.aborted) setCount(undefined);
+    }
+  }
+
+  function download() {
+    const url = URL.createObjectURL(
+      new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }),
+    );
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "volume-review.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  return (
+    <>
+      <Dialog.Title className="vt-heading">Check volume pages</Dialog.Title>
+      <Dialog.Description>
+        Review {total} pages in export order. Checks the current originals for unreadable images,
+        repeated bytes and changed checksums. No pages are removed.
+      </Dialog.Description>
+      {print && (
+        <label>
+          Flag print resolution below
+          <select
+            disabled={busy}
+            value={minimum}
+            onChange={(e) => {
+              setReport(undefined);
+              setMinimum(Number(e.target.value));
+            }}
+          >
+            {[100, 150, 200, 300].map((n) => (
+              <option key={n} value={n}>
+                {n} ppi
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <p role="status">
+        {busy
+          ? "Checked " + count + " of " + total
+          : report
+            ? report.total +
+              " checked · " +
+              report.flagged +
+              " flagged · " +
+              report.unverified +
+              " without checksum verification"
+            : error}
+      </p>
+      <ol className="vs-list grow" aria-label="Page findings">
+        {report?.rows
+          .filter((row) => row.issues.length)
+          .slice(0, 100)
+          .map((row) => (
+            <li key={row.page} className="border-b border-line py-2">
+              <strong>Page {row.page}</strong> · Chapter {row.section} in volume, page{" "}
+              {row.position}
+              <p>{row.issues.join(" ")}</p>
+            </li>
+          ))}
+      </ol>
+      {report && (
+        <p>
+          Showing up to 100 flagged pages. The JSON report lists every page by position and omits
+          titles, addresses and hashes.
+        </p>
+      )}
+      <footer>
+        <Dialog.Close asChild>
+          <Button tone="quiet">{busy ? "Cancel review" : "Close review"}</Button>
+        </Dialog.Close>
+        <span />
+        {report && (
+          <Button tone="quiet" onClick={download}>
+            Download report
+          </Button>
+        )}
+        <Button disabled={busy} onClick={() => void run()}>
+          Run review
+        </Button>
+      </footer>
+    </>
+  );
+}

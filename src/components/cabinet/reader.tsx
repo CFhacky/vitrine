@@ -1,3 +1,4 @@
+import { MAX_READER_TRIM, validReaderTrim } from "@/lib/reader-trim";
 import { pageTargets } from "@/lib/page-targets";
 import { noteSources } from "@/lib/notebook";
 import { Notebook } from "./notebook";
@@ -7,7 +8,7 @@ import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
 import "./reader.css";
 
 type Fit = "width" | "height" | "page";
-type Options = { mode: "single" | "spread" | "scroll"; rtl: boolean; fit: Fit; cover: boolean };
+type Options = { mode: "single" | "spread" | "scroll"; rtl: boolean; fit: Fit; cover: boolean; trim: number };
 
 function loadOptions(key: string, rtl: boolean, fit: Fit): Options {
   let saved: Partial<Options> = {};
@@ -17,6 +18,7 @@ function loadOptions(key: string, rtl: boolean, fit: Fit): Options {
     rtl: typeof saved.rtl === "boolean" ? saved.rtl : rtl,
     fit: saved.fit === "height" || saved.fit === "width" || saved.fit === "page" ? saved.fit : fit,
     cover: saved.cover !== false,
+    trim: validReaderTrim(saved.trim) ? saved.trim : 0,
   };
 }
 
@@ -31,10 +33,11 @@ function sheets(pieces: Piece[], spread: boolean, cover: boolean) {
 }
 
 export function ReadView({
-  seriesName, chapterLabel, pieces, cursorId, rtl, fit, onCursor, onOpen, onBack,
+  seriesName, chapterLabel, pieces, cursorId, rtl, fit, onCursor, onOpen, onBack, listPosition,
   onPrevChapter, onNextChapter, onBookmark, onSeen, bookmarkIds = [], onNoteJump,
 }: {
   seriesName?: string;
+  listPosition?: string;
   chapterLabel: string;
   pieces: Piece[];
   cursorId: string | null;
@@ -54,6 +57,9 @@ export function ReadView({
 }) {
   const key = "vitrine-reader:" + pieces[0]?.shelfId;
   const [prefs, setPrefs] = useState(() => loadOptions(key, rtl, fit));
+  const canTrim = typeof CSS !== "undefined" && CSS.supports("object-view-box", "inset(5%)");
+  const [showFull, setShowFull] = useState(false);
+  const trim = canTrim && !showFull ? prefs.trim : 0;
   const [zoom, setZoom] = useState(100);
   const focalPoint = useRef<{ x: number; y: number } | null>(null);
   const [hidden, setHidden] = useState(false);
@@ -199,6 +205,9 @@ export function ReadView({
       else if (k === "w" || k === "a" || k === "pageup" || k === "arrowup") advance(-1);
       else if (k === "home") jump(0);
       else if (k === "end") jump(pieces.length - 1);
+      else if (k === "t" && canTrim && prefs.trim > 0) {
+        if (!event.repeat) setShowFull((full) => !full);
+      }
       else if (k === "b") toggleBookmark();
       else if (k === "i" && current) onOpen(current.id);
       else if (k === "h" || k === " " || (k === "enter" && target === stage.current)) toggle();
@@ -228,7 +237,9 @@ export function ReadView({
     <section className="vr" aria-label="Reader" data-hidden={hidden}>
       {!hidden && <header className="vr-tools">
         <button onClick={onBack} aria-label="Library" title="Library"><ArrowLeft /></button>
-        <h2>{seriesName && <small>{seriesName}</small>}{chapterLabel}</h2>
+        <h2>{seriesName && <small>{listPosition && "Read later · " + listPosition + " · "}{seriesName}</small>}{chapterLabel}
+          {trim > 0 && <small>Trimmed {trim}% per edge</small>}
+        </h2>
         {zoomButtons}
         <button onClick={toggleBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
@@ -255,6 +266,27 @@ export function ReadView({
         <label>Direction <select aria-label="Direction" value={prefs.rtl ? "rtl" : "ltr"} onChange={e => change({ rtl: e.target.value === "rtl" })}>
           <option value="rtl">Right to left</option><option value="ltr">Left to right</option>
         </select></label>
+        {canTrim ? (
+          <div className="vr-trim">
+            <label>Trim margins
+              <input type="range" min={0} max={MAX_READER_TRIM} step={1} value={prefs.trim}
+                aria-label="Trim margins" aria-valuetext={prefs.trim + "% per edge"}
+                onChange={e => { setShowFull(false); change({ trim: Number(e.target.value) }); }} />
+              <span>{prefs.trim}%</span>
+            </label>
+            {prefs.trim > 0 && <>
+              <p>Hides {prefs.trim}% from each edge for this series. Original files and exports stay intact.</p>
+              <div>
+                <button aria-pressed={showFull} aria-keyshortcuts="T" onClick={() => setShowFull(!showFull)}>
+                  Show full margins (T)
+                </button>
+                <button onClick={() => { setShowFull(false); change({ trim: 0 }); }}>Reset trim</button>
+              </div>
+            </>}
+          </div>
+        ) : (
+          <p>This browser cannot trim margins. Showing the full image.</p>
+        )}
         <p>Use + and - to zoom, 0 to reset and Shift with the arrow keys to pan.</p>
         <p>Tap the centre or press H to show or hide controls. Swipe or tap an edge to turn a page when it fits the screen. Drag to pan when zoomed.</p>
         <p>Use arrows to turn pages and [ or ] for chapters.</p>
@@ -294,6 +326,7 @@ export function ReadView({
           {area.map(i => {
             const piece = pieces[i];
             return <img key={piece.id} src={pieceObjectUrl(piece.id) ?? undefined} alt={piece.title}
+              style={trim ? { objectViewBox: "inset(" + trim + "%)" } : undefined}
               loading={scrolling && i !== index ? "lazy" : "eager"} draggable={false}
               width={piece.width || 600} height={piece.height || 900}
               onLoad={() => { if (i !== index && !scrolling) onSeen?.(piece.id); }} />;

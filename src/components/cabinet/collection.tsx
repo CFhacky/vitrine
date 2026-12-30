@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, BookOpen, LibraryBig, Moon, Sun } from "lucide-react";
+import { ArrowRight, BookOpen, LibraryBig, Moon, Sun, History } from "lucide-react";
 import type { Chapter, Series } from "@/lib/library";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
-import type { Progress } from "@/lib/progress";
+import { collections, galleryIndex, type Collection, type ShelfOrder } from "@/lib/gallery";
+import "./gallery.css";
 
 type Appearance = "archive" | "midnight" | "mono";
 const themes: Appearance[] = ["archive", "midnight", "mono"];
@@ -61,44 +62,52 @@ export function ReadingSpotlight({ chapter, pageId, isResume, onRead, coverId }:
   );
 }
 
-export type ShelfOrder = "recent" | "title" | "added" | "unread";
-export function CoverGallery({ series, progress, onOpen, order, covers }: {
+export type { ShelfOrder } from "@/lib/gallery";
+
+export function CoverGallery({ series, history, bookmarks, onRead, onOpen, order, covers }: {
   series: Series[];
-  progress: Progress;
+  history: string[];
+  bookmarks: string[];
+  onRead: (chapterKey: string, pageId: string) => void;
   onOpen: (shelfId: string) => void;
   order: ShelfOrder;
   covers: Record<string, string>;
 }) {
-  const history = new Map(progress.history.map((id, i) => [id, i]));
-  const entries = series.map((book) => {
-    let recency = Infinity;
-    let newest = 0;
-    let position = "";
-    let hasCover = false;
-    for (const chapter of book.chapters) {
-      for (const [index, piece] of chapter.pieces.entries()) {
-        const rank = history.get(piece.id);
-        if (rank !== undefined && rank < recency) {
-          recency = rank;
-          position = chapter.label + " · p. " + (index + 1);
-        }
-        if (piece.id === covers[book.shelfId]) hasCover = true;
-        newest = Math.max(newest, piece.savedAt);
-      }
-    }
-    const cover = hasCover ? covers[book.shelfId] : book.coverId;
-    return { book, cover, recency, newest, position };
-  });
-  entries.sort((a, b) => {
-    const byTitle = a.book.name.localeCompare(b.book.name, undefined, { numeric: true });
-    if (order === "title") return byTitle;
-    if (order === "unread") return b.book.unread - a.book.unread || byTitle;
-    if (order === "recent" && a.recency !== b.recency) return a.recency - b.recency;
-    return b.newest - a.newest || byTitle;
-  });
+  const [collection, setCollection] = useState<Collection>("all");
+  const [showHistory, setShowHistory] = useState(false);
+  const { entries, visits } = galleryIndex(series, history, bookmarks, order, covers);
+  const shown = entries.filter((entry) => entry.matches[collection]);
   return (
-    <div className="vt-gallery">
-      {entries.map(({ book, cover, position }) => {
+    <>
+      {entries.length > 0 && <div className="vt-collections">
+        <label>Collection
+          <select value={collection} aria-label="Smart collection" onChange={(event) => setCollection(event.target.value as Collection)}>
+            {(Object.keys(collections) as Collection[]).map((key) =>
+              <option key={key} value={key}>{collections[key]} ({entries.filter((entry) => entry.matches[key]).length})</option>
+            )}
+          </select>
+        </label>
+        <span role="status" className="sr-only">{shown.length} series shown</span>
+        {visits.length > 0 && <button type="button" aria-expanded={showHistory} aria-controls="vt-history"
+          onClick={() => setShowHistory(!showHistory)}><History size={18} /> Reading history</button>}
+      </div>}
+      {visits.length > 0 && <section id="vt-history" className="vt-history" aria-label="Reading history" hidden={!showHistory}>
+        <p>Up to 60 recent pages from all series, most recent first. Choose a page to reopen it.</p>
+        {showHistory && <ol>
+          {visits.map((visit) => <li key={visit.pageId}>
+            <button type="button" onClick={() => onRead(visit.chapterKey, visit.pageId)}>
+              <strong>{visit.series}</strong>
+              <span>{visit.chapter} · Page {visit.page} of {visit.total}</span>
+            </button>
+          </li>)}
+        </ol>}
+      </section>}
+      {entries.length > 0 && !shown.length && <div className="vt-empty">
+        <p>No series in this collection.</p>
+        <button type="button" onClick={() => setCollection("all")}>Show all series</button>
+      </div>}
+      <div className="vt-gallery">
+      {shown.map(({ book, cover, position }) => {
         const src = cover && pieceObjectUrl(cover);
         const count = book.chapters.length;
         return (
@@ -117,6 +126,7 @@ export function CoverGallery({ series, progress, onOpen, order, covers }: {
           </button>
         );
       })}
-    </div>
+      </div>
+    </>
   );
 }

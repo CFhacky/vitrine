@@ -1,3 +1,5 @@
+import { validReadingList } from "./read-later.ts";
+import { validReaderTrim } from "./reader-trim.ts";
 import { NOTEBOOK_KEY, readNotes } from "./notebook.ts";
 import { SERIES_METADATA_KEY, decodeSeriesRecords } from "./series-metadata.ts";
 import { STUDIO_KEY, readVolumes } from "./studio.ts";
@@ -32,6 +34,7 @@ function readingOptions(value: Record<string, unknown>) {
 // take readProgress defaults. Present fields must survive restore without loss.
 function progress(value: unknown) {
   if (!record(value) || !readingOptions(value)) return false;
+  if (value.readLater !== undefined && !validReadingList(value.readLater)) return false;
   if (value.page !== undefined && !placements(value.page)) return false;
   return ["seen", "history", "bookmarks", "exported"].every((key) => {
     const rows = value[key];
@@ -47,6 +50,7 @@ function reader(value: unknown) {
       value.mode === "single" ||
       value.mode === "spread" ||
       value.mode === "scroll") &&
+    (value.trim === undefined || validReaderTrim(value.trim)) &&
     (value.cover === undefined || typeof value.cover === "boolean")
   );
 }

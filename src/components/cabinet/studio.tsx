@@ -2,24 +2,26 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowDown, ArrowUp, BookMarked, Check, Plus, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
-import type { Chapter, Series } from "@/lib/library";
+import type { Series } from "@/lib/library";
 import {
-  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, setPageOrder, STUDIO_KEY, type Volume,
+  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, setPageOrder, STUDIO_KEY, type StudioChapter, type Volume,
 } from "@/lib/studio";
 import { Button } from "./button";
+import { VolumeReview } from "./volume-review";
 import { PrintSettings } from "./print-settings";
 import { ContactSheet } from "./contact-sheet";
 import "./studio.css";
 
-type Output = (chapters: Chapter[], title: string, print?: Volume["print"]) => void | Promise<void>;
+type Output = (chapters: StudioChapter[], title: string, print?: Volume["print"]) => void | Promise<void>;
 
 export function Studio({series, busy, onPdf, onSave}: {
   series: Series[];
   busy: boolean;
   onPdf: Output;
-  onSave: Output;
+  onSave: (chapters: StudioChapter[], title: string, includeAddresses: boolean) => void | Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const [includeAddresses, setIncludeAddresses] = useState(false);
   const [raw, setRaw] = useState<string | null>(null);
   const [projects, setProjects] = useState<Volume[]>([]);
   const [project, setProject] = useState<Volume>(newVolume);
@@ -35,6 +37,7 @@ export function Studio({series, busy, onPdf, onSave}: {
 
   function load(next: Volume) {
     setProject(next);
+    setIncludeAddresses(false);
     setFilter("");
     setNote("");
     setDraft(false);
@@ -46,6 +49,7 @@ export function Studio({series, busy, onPdf, onSave}: {
   }
   function show(next: boolean) {
     setOpen(next);
+    setIncludeAddresses(false);
     if (!next) return;
     try {
       const current = localStorage.getItem(STUDIO_KEY);
@@ -90,10 +94,11 @@ export function Studio({series, busy, onPdf, onSave}: {
     const remaining = projects.filter(p => p.id !== project.id);
     persist(remaining, remaining[0] ?? newVolume(series[0]), "Volume deleted.");
   }
-  function exportVolume(callback: Output) {
+  function exportVolume(kind: "files" | "pdf") {
     if (!ready) return;
     setOpen(false);
-    void callback(chapters,project.title.trim(),project.print);
+    if (kind === "pdf") void onPdf(chapters,project.title.trim(),project.print);
+    else void onSave(chapters,project.title.trim(),includeAddresses);
   }
 
   return <Dialog.Root open={open} onOpenChange={show}>
@@ -163,13 +168,13 @@ export function Studio({series, busy, onPdf, onSave}: {
               {rows.map(({item,source,chapter,page}, index) => {
                 const cover = chapter && pieceObjectUrl(chapter.pieces[0].id);
                 return <li className="vs-entry" key={item.key}>
-                  {cover && <img src={cover} alt="" loading="lazy"/>}
+                  {cover && <img src={cover} alt="" loading="lazy" style={{transform:"rotate(" + (chapter?.rotations?.get(chapter.pieces[0].id) ?? 0) + "deg)"}}/>}
                   <div><strong>{item.label}</strong>
                     <small>{chapter ? "p. " + page + " · " + chapter.pieces.length + " pp." : source ? "Review order" : "Missing"}</small>
-                    {chapter && item.pageOrder && <small>Custom order</small>}
+                    {chapter && item.pageOrder && <small>{item.crops || item.rotations ? "Edited pages" : "Custom order"}</small>}
                   </div>
                   {source && <ContactSheet source={source} chapter={chapter}
-                    apply={ids => edit(setPageOrder(project, source, ids))} />}
+                    apply={(ids, rotations, crops) => edit(setPageOrder(project, source, ids, rotations, crops))} />}
                   <button disabled={!index} aria-label={"Move " + item.label + " up"}
                     onClick={() => edit(moveChapter(project,index,-1))}><ArrowUp size={17}/></button>
                   <button disabled={index === rows.length-1} aria-label={"Move " + item.label + " down"}
@@ -183,13 +188,18 @@ export function Studio({series, busy, onPdf, onSave}: {
         </div>
         <PrintSettings chapters={chapters} print={project.print}
           onChange={print => edit({...project,print})}/>
+        <label className="vs-addresses">
+          <input type="checkbox" checked={includeAddresses} onChange={e=>setIncludeAddresses(e.target.checked)} />
+          Include web addresses in Save files metadata. Paths may identify private sources.
+        </label>
         <p role="status">{note || (!writable ? "Storage unavailable" : draft ? "Unsaved changes" : "Exports use the latest available pages.")}</p>
         <footer>
           <Button tone="quiet" disabled={!writable || !project.title.trim() || !rows.length} onClick={save}>Save volume</Button>
           {project.id && <button className="vs-delete" disabled={!writable} aria-label="Delete volume" onClick={forget}><Trash2 size={18}/></button>}
           <span/>
-          <Button tone="quiet" disabled={!ready} onClick={()=>exportVolume(onSave)}>Save files</Button>
-          <Button disabled={!ready} onClick={()=>exportVolume(onPdf)}>Export PDF</Button>
+          <VolumeReview chapters={chapters} print={project.print}/>
+          <Button tone="quiet" disabled={!ready} onClick={()=>exportVolume("files")}>Save files</Button>
+          <Button disabled={!ready} onClick={()=>exportVolume("pdf")}>Export PDF</Button>
         </footer>
       </Dialog.Content>
     </Dialog.Portal>

@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { Chapter, Series } from "./library.ts";
+import { rotatePage, type Rotation } from "./page-rotation.ts";
 import { addChapters, moveChapter, movePage, newVolume, readVolumes, resolveVolume, setPageOrder } from "./studio.ts";
 
 const chapter = (key: string, count: number) => ({
@@ -85,5 +86,57 @@ test("legacy volumes follow additions and malformed page orders fail backup pref
     const raw = JSON.stringify([{ ...draft, id: "v", items: [{ ...draft.items[0], pageOrder }] }]);
     assert.throws(() => readVolumes(raw), /Invalid Studio/);
     assert.throws(() => validateBackupPreferences({ "vitrine-studio-v1": raw }), /vitrine-studio-v1/);
+  }
+});
+
+test("rotations bind to page IDs, survive reordering, and reset after four turns", () => {
+  const source = placed(["a", "b", "c"]);
+  Object.assign(source.pieces[0], { width: 720, height: 960 });
+  const turns = rotatePage(new Map(), "a", -90);
+  const updated = setPageOrder(draft, source, ["c", "a", "b"], turns);
+  const [saved] = readVolumes(JSON.stringify([{ ...updated, id: "saved" }]));
+  const resolved = resolveVolume(saved, withPages(source)).chapters[0];
+  assert.equal(resolved.rotations?.get("a"), 270);
+  assert.equal(resolved.pieces[1].width, 960);
+  assert.equal(resolved.pieces[1].height, 720);
+  assert.equal(source.pieces[0].width, 720);
+  let reset = turns;
+  for (let i = 0; i < 3; i++) reset = rotatePage(reset, "a", -90);
+  assert.equal(turns.get("a"), 270);
+  assert.equal(reset.size, 0);
+  assert.deepEqual(setPageOrder(updated, source, ["a", "b", "c"], reset), draft);
+});
+
+test("Studio rejects orphaned, malformed and repeated rotation instructions", () => {
+  const bad: unknown[] = [null, {}, [], [null], [["a",0]], [["x",90]], [["a","90"]], [["a",45]], [["a",180],["a",270]]];
+  for (const rotations of bad) {
+    const item = { ...custom.items[0], rotations };
+    assert.throws(() => readVolumes(JSON.stringify([{ ...custom, items:[item], id:"v" }])));
+  }
+  assert.throws(() => setPageOrder(draft, original, ["a","b","c"], new Map<string, Rotation>([["unknown",90]])));
+});
+
+test("crop margins refer to original pixels before rotation and cannot drift on replacement", () => {
+  const source = placed(["a","b","c"]);
+  Object.assign(source.pieces[0], {width:900,height:1600});
+  const crop = {width:900,height:1600,left:7,right:38,top:5,bottom:75};
+  const current = setPageOrder(draft, source, ["a","b","c"], new Map([["a",90]]), new Map([["a",crop]]));
+  const [saved] = readVolumes(JSON.stringify([{...current,id:"v"}]));
+  const page = resolveVolume(saved,withPages(source)).chapters[0].pieces[0];
+  assert.deepEqual([page.width,page.height], [1520,855]);
+  assert.deepEqual([source.pieces[0].width,source.pieces[0].height], [900,1600]);
+  assert.deepEqual(setPageOrder(saved, source, ["a","b","c"]).items, draft.items);
+  source.pieces[0].width = 850;
+  const result = resolveVolume(saved, withPages(source));
+  assert.equal(result.conflicts, 1);
+  assert.deepEqual(result.chapters, []);
+});
+
+test("invalid crop boxes fail validation before a backup can be restored", () => {
+  const crop = {width:900,height:1600,left:7,right:38,top:5,bottom:75};
+  for (const invalid of [null, {}, {...crop,left:-1}, {...crop,top:0.5}, {...crop,bottom:1595},
+    {...crop,right:893}, {...crop,height:"1600"}, {...crop,extra:"field"}]) {
+    const item = { ...custom.items[0], crops:[["a",invalid]] };
+    assert.throws(() => readVolumes(JSON.stringify([{ ...custom, items:[item], id:"v" }])));
   }
 });

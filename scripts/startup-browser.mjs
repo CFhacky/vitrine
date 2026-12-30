@@ -1,13 +1,60 @@
 // Run from the repository root after npm ci: node scripts/startup-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, statfs, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
+
+// Snapshot of processes reported by this isolated Chromium instance. Shared
+// resident pages are counted by each process, so include Linux PSS separately.
+// Never infer process memory from the JS heap or report a partial sample.
+async function processMemory(context) {
+  let cdp;
+  try {
+    cdp = await context.browser().newBrowserCDPSession();
+    const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
+    const ids = [...new Set(processInfo.map(({ id }) => id))];
+    assert.ok(ids.length > 0 && ids.every((id) => Number.isSafeInteger(id) && id > 0));
+    const sum = (values) => Math.round(values.reduce((n, value) => n + value, 0) / 1024);
+    if (process.platform === "linux") {
+      const memory = await Promise.all(
+        ids.map((id) => readFile("/proc/" + id + "/smaps_rollup", "utf8")),
+      );
+      const total = (pattern) => sum(memory.map((text) => Number(text.match(pattern)[1])));
+      return {
+        processes: ids.length,
+        rssMiB: total(/^Rss:\s+(\d+)/m),
+        pssMiB: total(/^Pss:\s+(\d+)/m),
+      };
+    }
+    if (process.platform === "win32") {
+      const { stdout } = await promisify(execFile)(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "(Get-Process -Id " + ids.join(",") + " -ErrorAction Stop).WorkingSet64",
+        ],
+        { timeout: 10000 },
+      );
+      const sizes = stdout.trim().split(/\s+/).map(Number);
+      assert.ok(sizes.length === ids.length && sizes.every(Number.isFinite));
+      return { processes: ids.length, workingSetMiB: sum(sizes.map((value) => value / 1024)) };
+    }
+    return { unavailable: process.platform };
+  } catch (error) {
+    return { unavailable: error.message };
+  } finally {
+    await cdp?.detach();
+  }
+}
 
 // Timings start at navigation after each browser restart. OS caches may remain warm.
 // Local production CabinetApp fixture only. No server rendering or network traffic.
@@ -36,6 +83,65 @@ try {
     export const gatherPage = async () => { throw new Error("Offline library test"); };
   `,
   );
+  // Benchmark-only read path. Build a separate index from the synthetic
+  // source, then fetch full records on first visible use. This intentionally
+  // excludes migration, validation, writes and keeping the index up to date.
+  await writeFile(
+    join(dir, "indexed.ts"),
+    `
+    import { useSyncExternalStore } from "react";
+    import * as real from "../src/lib/cabinet-store";
+    import { sequencePieces } from "../src/lib/order";
+    export * from "../src/lib/cabinet-store";
+    const indexed = location.hash === "#metadata";
+    const subscribers = new Set();
+    let snapshot = real.getCabinetSnapshot();
+    function refresh() {
+      snapshot = {...snapshot};
+      for (const publish of subscribers) publish();
+    }
+    function subscribe(fn) {
+      subscribers.add(fn);
+      return () => subscribers.delete(fn);
+    }
+    export const useCabinet = indexed
+      ? () => useSyncExternalStore(subscribe, () => snapshot)
+      : real.useCabinet;
+    const read = req => new Promise((resolve,reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    let db;
+    async function loadIndex() {
+      const [cabinet,index] = await Promise.all([
+        read(indexedDB.open("vitrine")), read(indexedDB.open("bench-index"))
+      ]);
+      db = cabinet;
+      const [shelves,metadata] = await Promise.all([
+        read(db.transaction("shelves").objectStore("shelves").getAll()),
+        read(index.transaction("metadata").objectStore("metadata").getAll()),
+      ]);
+      index.close();
+      snapshot = {ready:true,error:null,shelves,pieces:sequencePieces(metadata).pieces};
+      refresh();
+    }
+    export const bootCabinet = indexed ? loadIndex : real.bootCabinet;
+    const cache = new Map();
+    let frame;
+    function requestPage(id) {
+      if (!cache.has(id)) {
+        cache.set(id, null);
+        const tx = db.transaction("pieces");
+        read(tx.objectStore("pieces").get(id)).then(row => {
+          cache.set(id, URL.createObjectURL(row.blob));
+          if (!frame) frame = requestAnimationFrame(() => { frame = null; refresh(); });
+        });
+      }
+      return cache.get(id);
+    }
+    export const pieceObjectUrl = indexed ? requestPage : real.pieceObjectUrl;
+    `,
+  );
   await build({
     root,
     build: {
@@ -47,6 +153,7 @@ try {
     plugins: [tailwind(), react()],
     resolve: {
       alias: {
+        "@/lib/cabinet-store": join(dir, "indexed.ts"),
         "@/lib/gather.functions": join(dir, "source.ts"),
         "@": join(root, "src"),
       },
@@ -85,12 +192,23 @@ try {
   }
   const pages = Number(process.argv[2] ?? process.env.VITRINE_PAGES ?? 1000);
   const fixture = process.argv[3] ?? "compact";
-  if (![50, 1000, 5000].includes(pages) || !["compact", "scan"].includes(fixture))
-    throw Error("Usage: node scripts/startup-browser.mjs [50|1000|5000] [compact|scan]");
+  const mode = process.argv[4] ?? "full";
+  if (
+    ![50, 1000, 5000].includes(pages) ||
+    !["compact", "scan", "mixed"].includes(fixture) ||
+    !["full", "metadata", "compare"].includes(mode)
+  )
+    throw Error(
+      "Usage: node scripts/startup-browser.mjs [50|1000|5000] [compact|scan|mixed] [full|metadata|compare]",
+    );
+  const { bavail, bsize } = await statfs(dir);
+  const required = pages * (fixture === "compact" ? 256 * 1024 : 1024 * 1024) + 1024 ** 3;
+  if (bavail * bsize < required) throw Error("Insufficient free space for this fixture.");
   const count = pages / 50;
   const runs = count === 100 ? 5 : 3;
-  console.log("Fixture", pages, fixture);
-  const readings = [];
+  console.log("Fixture", pages, fixture, mode);
+  const modes = mode === "compare" ? ["full", "metadata"] : [mode];
+  const readings = new Map(modes.map((name) => [name, []]));
   browser = await openBrowser();
 
   let p = await freshCabinet();
@@ -103,9 +221,15 @@ try {
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         });
+        const index = await new Promise((resolve, reject) => {
+          const req = indexedDB.open("bench-index", 1);
+          req.onupgradeneeded = () => req.result.createObjectStore("metadata", { keyPath: "id" });
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
         try {
           const canvas = document.createElement("canvas");
-          const large = fixture === "scan";
+          const large = fixture !== "compact";
           canvas.width = large ? 1600 : 240;
           canvas.height = large ? 2400 : 360;
           const ctx = canvas.getContext("2d");
@@ -117,7 +241,7 @@ try {
             state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
             im.data[i] = i % 4 === 3 ? 255 : state >>> 24;
           }
-          if (large) {
+          if (fixture === "scan") {
             // Synthetic illustrated page, repeated noisy panels and white gutters.
             ctx.fillStyle = "#fff";
             ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -132,12 +256,43 @@ try {
           // Limit temporary blob handles. Each page is a separate stored Blob.
           const samples = [];
           for (let i = 0; large && i < 50; i++) {
+            // Portrait, spread, vertical strip, square and low-res scan.
+            // Only these 50 synthetic templates are repeated across books.
+            if (fixture === "mixed") {
+              const [w, h] = [
+                [1600, 2400],
+                [2400, 1600],
+                [900, 4000],
+                [1400, 1400],
+                [720, 1080],
+              ][i % 5];
+              canvas.width = w;
+              canvas.height = h;
+              ctx.fillStyle = i % 2 ? "#222" : "#faf5e9";
+              ctx.fillRect(0, 0, w, h);
+              const columns = w > 1600 ? 3 : w >= 1200 ? 2 : 1;
+              const panel = w / columns;
+              for (let y = 120; y < h - 360; y += 540) {
+                for (let x = 0; x < w; x += panel) {
+                  ctx.fillStyle = ["#854842", "#506f83", "#aca678", "#bc919c"][
+                    ((y - 120) / 540 + i + x / panel) % 4
+                  ];
+                  ctx.fillRect(x + 20, y, panel - 40, 500);
+                  ctx.putImageData(im, x + 40, y + 50);
+                }
+              }
+            }
             ctx.fillStyle = "#fff";
-            ctx.fillRect(0, 0, 1600, 100);
+            ctx.fillRect(0, 0, canvas.width, 100);
             ctx.fillStyle = "#111";
             ctx.font = "48px serif";
             ctx.fillText("Scan " + (i + 1), 50, 65);
-            samples.push(await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.78)));
+            const quality = fixture === "mixed" ? 0.6 + (i % 7) * 0.05 : 0.78;
+            samples.push({
+              blob: await new Promise((r) => canvas.toBlob(r, "image/jpeg", quality)),
+              width: canvas.width,
+              height: canvas.height,
+            });
           }
           for (let s = 1; s <= names.length; s++) {
             for (let n = 1; n <= 5; n++)
@@ -148,8 +303,9 @@ try {
                 ctx.fillStyle = "white";
                 ctx.font = "16px serif";
                 ctx.fillText(id, 20, 55);
-                const blob = large
-                  ? new Blob([samples[(n - 1) * 10 + j - 1]], { type: "image/jpeg" })
+                const sample = samples[(n - 1) * 10 + j - 1];
+                const blob = sample
+                  ? new Blob([sample.blob], { type: "image/jpeg" })
                   : await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.9));
                 rows.push({
                   id,
@@ -161,8 +317,8 @@ try {
                   sourcePage: "https://example.org/comic/book" + s + "-chapter-" + n + "/",
                   imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".jpg",
                   host: "example.org",
-                  width: canvas.width,
-                  height: canvas.height,
+                  width: sample?.width ?? canvas.width,
+                  height: sample?.height ?? canvas.height,
                   mime: "image/jpeg",
                   bytes: blob.size,
                   blob,
@@ -177,103 +333,162 @@ try {
               t.oncomplete = resolve;
               t.onabort = () => reject(t.error);
             });
+            const indexing = index.transaction("metadata", "readwrite");
+            for (const { blob: _blob, ...metadata } of rows)
+              indexing.objectStore("metadata").put(metadata);
+            await new Promise((resolve, reject) => {
+              indexing.oncomplete = resolve;
+              indexing.onabort = () => reject(indexing.error);
+            });
             total += rows.reduce((a, b) => a + b.bytes, 0);
             rows.length = 0;
           }
           return total;
         } finally {
           db.close();
+          index.close();
         }
       },
       { count, fixture },
     ),
   );
 
+  // Alternate launch order and clear the benchmark's own resume state. Every
+  // run must measure the same opening image and the next distinct image.
   for (let i = 0; i < runs; i++) {
-    await browser.close();
-    browser = await openBrowser();
-    p = await freshCabinet(false);
-    await p.addInitScript(() => {
-      // Each read records store, row count, start time and elapsed milliseconds.
-      const m = (window.m = { reads: [], urls: 0, long: [] });
-      const native = IDBObjectStore.prototype.getAll;
-      IDBObjectStore.prototype.getAll = function (...args) {
-        const start = performance.now(),
-          q = native.apply(this, args);
-        q.addEventListener("success", () => {
-          const n = q.result.length;
-          m.reads.push([this.name, n, Math.round(start), Math.round(performance.now() - start)]);
-        });
-        return q;
-      };
-      const create = URL.createObjectURL;
-      URL.createObjectURL = function (...args) {
-        m.urls++;
-        return create.apply(this, args);
-      };
-      new PerformanceObserver((list) =>
-        m.long.push(...list.getEntries().map((e) => Math.round(e.duration))),
-      ).observe({ type: "longtask", buffered: true });
-      new MutationObserver(() => {
-        if (!m.volumes && document.querySelector(".vt-volume")) {
-          m.volumes = Math.round(performance.now());
-          requestAnimationFrame(() =>
-            requestAnimationFrame(() => (m.frame = Math.round(performance.now()))),
+    for (const name of i % 2 ? modes.slice().reverse() : modes) {
+      await browser.close();
+      browser = await openBrowser();
+      p = await freshCabinet(false);
+      await p.addInitScript(() => {
+        localStorage.removeItem("vitrine-progress");
+        // Each read records store, row count, start time and elapsed milliseconds.
+        const m = (window.m = { reads: [], urls: 0, pageGets: 0, long: [] });
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (...args) {
+          if (this.name === "pieces") m.pageGets++;
+          return get.apply(this, args);
+        };
+        const native = IDBObjectStore.prototype.getAll;
+        IDBObjectStore.prototype.getAll = function (...args) {
+          const start = performance.now(),
+            q = native.apply(this, args);
+          q.addEventListener("success", () => {
+            const n = q.result.length;
+            m.reads.push([this.name, n, Math.round(start), Math.round(performance.now() - start)]);
+          });
+          return q;
+        };
+        const create = URL.createObjectURL;
+        URL.createObjectURL = function (...args) {
+          m.urls++;
+          return create.apply(this, args);
+        };
+        new PerformanceObserver((list) =>
+          m.long.push(...list.getEntries().map((e) => Math.round(e.duration))),
+        ).observe({ type: "longtask", buffered: true });
+        new MutationObserver(() => {
+          if (!m.volumes && document.querySelector(".vt-volume")) {
+            m.volumes = Math.round(performance.now());
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => (m.frame = Math.round(performance.now()))),
+            );
+          }
+        }).observe(document, { childList: true, subtree: true });
+      });
+      await p.goto(origin + "/#" + name);
+      await p.waitForFunction(() => window.m?.frame);
+      const result = await p.evaluate(async () => {
+        const painted = () =>
+          new Promise((r) =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => r(Math.round(performance.now()))),
+            ),
           );
-        }
-      }).observe(document, { childList: true, subtree: true });
-    });
-    await p.goto(origin);
-    await p.waitForFunction(() => window.m?.frame);
-    const result = await p.evaluate(async () => {
-      const painted = () =>
-        new Promise((r) =>
-          requestAnimationFrame(() =>
-            requestAnimationFrame(() => r(Math.round(performance.now()))),
-          ),
+        const rendered = document.querySelectorAll(".vt-volume").length;
+        const waitForImage = async (selector, previous) => {
+          const deadline = performance.now() + 15000;
+          for (;;) {
+            const image = document.querySelector(selector);
+            if (image?.src && image.src !== previous) {
+              await image.decode();
+              return image;
+            }
+            if (performance.now() > deadline) throw Error("Missing image " + selector);
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+        };
+        await waitForImage(".vt-volume:first-child .vt-cover img");
+        const gallery = await painted();
+        const start = performance.now();
+        document.querySelector(".vt-cta").click();
+        const first = await waitForImage(".vr-pages img");
+        const readable = await painted();
+        const turn = performance.now();
+        document.querySelector('button[aria-label="Next page"]').click();
+        const second = await waitForImage(".vr-pages img", first.src);
+        const turned = await painted();
+        const visible = [first.alt, second.alt];
+        return {
+          ...window.m,
+          rendered,
+          gallery,
+          readable,
+          visible,
+          nextPage: Math.round(turned - turn),
+          readerDelay: Math.round(readable - start),
+          longestTask: Math.max(0, ...window.m.long),
+        };
+      });
+      const session = await browser.newCDPSession(p);
+      const { usedSize } = await session.send("Runtime.getHeapUsage");
+      result.usedJsHeapMiB = Math.round(usedSize / 1048576);
+      await session.detach();
+      result.memory = await processMemory(browser);
+      const read = result.reads.find((row) => row[0] === (name === "full" ? "pieces" : "metadata"));
+      assert.equal(read?.[1], count * 50);
+      if (name === "metadata") {
+        assert.ok(result.pageGets > 0 && result.pageGets < pages);
+        assert.equal(
+          result.reads.some((row) => row[0] === "pieces"),
+          false,
         );
-      const rendered = document.querySelectorAll(".vt-volume").length;
-      await document.querySelector(".vt-cover img").decode();
-      const gallery = await painted();
-      const start = performance.now();
-      document.querySelector(".vt-cta").click();
-      while (!document.querySelector(".vr-pages img")) {
-        if (performance.now() - start > 15000) throw Error("Reader did not open");
-        await new Promise((r) => requestAnimationFrame(r));
       }
-      await document.querySelector(".vr-pages img").decode();
-      const readable = await painted();
-      return {
-        ...window.m,
-        rendered,
-        gallery,
-        readable,
-        readerDelay: Math.round(readable - start),
-        longestTask: Math.max(0, ...window.m.long),
-      };
-    });
-    const session = await browser.newCDPSession(p);
-    const { usedSize } = await session.send("Runtime.getHeapUsage");
-    result.usedJsHeapMiB = Math.round(usedSize / 1048576);
-    await session.detach();
-    const pages = result.reads.find((row) => row[0] === "pieces");
-    assert.equal(pages?.[1], count * 50);
-    assert.equal(result.rendered, count);
-    readings.push({ ...result, readPages: pages[3] });
-    console.log("Restart", i + 1, JSON.stringify(result));
+      assert.equal(result.rendered, count);
+      assert.deepEqual(result.visible, ["Chapter 1 image 1", "Chapter 1 image 2"]);
+      readings.get(name).push({ ...result, readPages: read[3] });
+      console.log("Restart", i + 1, name, JSON.stringify(result));
+    }
   }
   assert.deepEqual(errors, []);
-  const median = (field) => readings.map((row) => row[field]).sort((a, b) => a - b)[Math.floor(runs / 2)];
-  console.log("Medians (ms except heap)", {
-    gallery: median("gallery"),
-    readable: median("readable"),
-    readerDelay: median("readerDelay"),
-    longestTask: median("longestTask"),
-    usedJsHeapMiB: median("usedJsHeapMiB"),
-    libraryDOM: median("volumes"),
-    secondFrame: median("frame"),
-    readPages: median("readPages"),
-  });
+  for (const [name, data] of readings) {
+    const median = (field) => {
+      const values = data.map((row) => row[field] ?? row.memory[field]);
+      return values.every(Number.isFinite)
+        ? values.sort((a, b) => a - b)[Math.floor(runs / 2)]
+        : null;
+    };
+    const fields = [
+      "gallery",
+      "readable",
+      "readerDelay",
+      "nextPage",
+      "longestTask",
+      "usedJsHeapMiB",
+      "rssMiB",
+      "pssMiB",
+      "workingSetMiB",
+      "volumes",
+      "frame",
+      "readPages",
+    ];
+    console.log(
+      "Medians",
+      name,
+      "(ms except memory)",
+      Object.fromEntries(fields.map((field) => [field, median(field)])),
+    );
+  }
 } finally {
   try {
     await browser?.close();

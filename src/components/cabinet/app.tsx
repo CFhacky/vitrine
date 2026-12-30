@@ -1,8 +1,11 @@
+import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore } from "@/lib/restore-recovery";
 import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
 import { type WaitingImport } from "@/lib/waiting-imports";
 import { pageDigest } from "@/lib/page-digest";
+import type { StudioChapter } from "@/lib/studio";
+import { editedStill } from "@/lib/page-rotation";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
 import { ReadView } from "./reader";
@@ -57,7 +60,7 @@ import {
 } from "@/lib/cabinet-store";
 import { chapterPdf, type PdfOptions } from "@/lib/chapter-pdf";
 import { CRAWL_DEPTH, descend, pushDescent, type Frame } from "@/lib/crawl";
-import { buildSeriesManifest, type ManifestChapter, type ManifestPage } from "@/lib/export-manifest";
+import { buildSeriesManifest, publicationAddress, type ManifestChapter, type ManifestPage } from "@/lib/export-manifest";
 import { zipStored, type NamedFile } from "@/lib/export-set";
 import { fileTitle, formatBytes } from "@/lib/format";
 import type { GatheredImage, GatherResult } from "@/lib/gather-types";
@@ -381,7 +384,11 @@ function ReadyCabinet() {
   const [expandedChapter, setExpandedChapter] = useState<string | null>(null);
   const [pickedPages, setPickedPages] = useState<Set<string>>(new Set());
   const [openPieceId, setOpenPieceId] = useState<string | null>(null);
-  const [readingChapterKey, setReadingChapterKey] = useState<string | null>(null);
+  const [reading, setReading] = useState<{key:string; list?:string[]} | null>(null);
+  const readingChapterKey = reading?.key;
+  function setReadingChapterKey(key: string | null, list?: string[]) {
+    setReading(key === null ? null : {key,list});
+  }
   const [edgeReviewShelfId, setEdgeReviewShelfId] = useState<string | null>(null);
   const [cursorPieceId, setCursorPieceId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -1309,10 +1316,10 @@ function ReadyCabinet() {
     if (skipped > 0) toast.error(`${skipped} file${skipped === 1 ? "" : "s"} skipped.`);
   }
 
-  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: Chapter[]): Promise<NamedFile[]> {
+  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false): Promise<NamedFile[]> {
     // A stored chapter can span multiple source URLs. Keep Studio's exact
     // boundaries and page order, including custom placements.
-    const placements = new Map<string, Chapter>();
+    const placements = new Map<string, StudioChapter>();
     for (const chapter of assembly ?? [])
       for (const page of chapter.pieces) placements.set(page.id, chapter);
     const groups = new Map<string, Piece[]>();
@@ -1337,15 +1344,22 @@ function ReadyCabinet() {
       const source = chapter?.sourcePage ?? key.split("\n").slice(1).join("\n");
       const series = shelfNames.get(ordered[0]?.shelfId ?? "") || fallbackSeries;
       const number = chapter ? chapter.number : chapterNumber(source, ordered[0]?.title ?? "");
-      const folder = (assembly ? String(++sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, chapter?.label ?? chapterLabel(source, ordered[0]?.title) ?? chapterLabelFromUrl(source));
+      const release = chapterLabel("", chapter?.label) ?? chapterLabel(source, ordered[0]?.title) ?? "Section " + (sequence + 1);
+      sequence++;
+      const folder = (assembly ? String(sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, release);
       const manifestPages: ManifestPage[] = [];
 
       for (let index = 0; index < ordered.length; index += 1) {
         const piece = ordered[index];
         if (!piece) continue;
-        const blob = pieceBlob(piece.id);
-        if (!blob) throw new Error("Stored image missing. Repair this chapter before exporting.");
-        const relPath = archivePath(series, folder, pageFile(index, piece.mime));
+        const original = pieceBlob(piece.id);
+        if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
+        const rotation = chapter?.rotations?.get(piece.id);
+        const crop = chapter?.crops?.get(piece.id);
+        const derived = rotation || crop ? await editedStill(original, rotation, crop) : undefined;
+        const blob = derived?.blob ?? original;
+        const mime = derived?.blob.type ?? piece.mime;
+        const relPath = archivePath(series, folder, pageFile(index, mime));
         files.push({ name: relPath, blob });
         let sha256 = "";
         try {
@@ -1356,13 +1370,14 @@ function ReadyCabinet() {
         manifestPages.push({
           index: index + 1,
           file: relPath,
-          title: piece.title,
-          width: piece.width,
-          height: piece.height,
-          mime: piece.mime,
-          bytes: piece.bytes,
+          title: "Page " + (index + 1),
+          width: derived?.width ?? piece.width,
+          height: derived?.height ?? piece.height,
+          mime,
+          bytes: blob.size,
+          ...(derived && { derivative: { clockwiseDegrees: rotation ?? 0, crop, originalSha256: await pageDigest(original) } }),
           sha256,
-          sourceUrl: piece.imageUrl,
+          sourceUrl: publicationAddress(piece.imageUrl, includeAddresses),
         });
       }
 
@@ -1373,9 +1388,9 @@ function ReadyCabinet() {
         number,
         title: folder,
         pageCount: ordered.length,
-        web: source,
-        pageWidth: cover.width,
-        pageHeight: cover.height,
+        web: publicationAddress(source, includeAddresses),
+        pageWidth: manifestPages[0].width,
+        pageHeight: manifestPages[0].height,
       });
       files.push({
         name: archivePath(series, folder, "ComicInfo.xml"),
@@ -1386,7 +1401,7 @@ function ReadyCabinet() {
       listForSeries.push({
         number,
         folder: safeSegment(folder),
-        sourcePage: source,
+        sourcePage: publicationAddress(source, includeAddresses),
         pageCount: manifestPages.length,
         pages: manifestPages,
       });
@@ -1415,11 +1430,11 @@ function ReadyCabinet() {
       " selected chapters have unresolved imports. Export available pages anyway?");
   }
 
-  async function openSave(list: Piece[], label: string, assembly?: Chapter[]) {
+  async function openSave(list: Piece[], label: string, assembly?: StudioChapter[], includeAddresses = false) {
     if (!allowPartialExport(list)) return;
     let files: NamedFile[];
     try {
-      files = await archiveFilesForPieces(list, "Vitrine", assembly);
+      files = await archiveFilesForPieces(list, "Vitrine", assembly, includeAddresses);
       if (new Set(files.map(f=>f.name.toLowerCase())).size !== files.length)
         throw new Error("Duplicate output paths. Save these chapters individually.");
     } catch(error) {
@@ -1452,7 +1467,7 @@ function ReadyCabinet() {
     window.addEventListener("message", onMessage);
   }
 
-  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: Chapter[]; title: string; print?: PdfOptions["print"] }) {
+  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: StudioChapter[]; title: string; print?: PdfOptions["print"] }) {
     const chosen = volume ? volume.chapters.map(ch => ({...ch,seriesName:volume.title})) : allChapters
       .filter((item) => chosenKeys.has(item.key))
       .sort((a, b) => {
@@ -1471,12 +1486,17 @@ function ReadyCabinet() {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "vitrine";
+    const rotations = new Map(volume?.chapters.flatMap(ch => [...(ch.rotations ?? [])]));
+    const crops = new Map(volume?.chapters.flatMap(ch => [...(ch.crops ?? [])]));
     const loadPages = async (chapters: typeof chosen) => {
       const pages: { bytes: Uint8Array; mime: string; chapter?: string }[] = [];
       for (const item of chapters) {
         for (const piece of item.pieces) {
-          const blob = pieceBlob(piece.id);
-          if (!blob) throw new Error("Stored image missing. Repair this chapter before exporting.");
+          const original = pieceBlob(piece.id);
+          if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
+          const angle = rotations.get(piece.id);
+          const crop = crops.get(piece.id);
+          const blob = angle || crop ? (await editedStill(original, angle, crop)).blob : original;
           pages.push({
             chapter: piece === item.pieces[0] ? item.label : undefined,
             bytes: new Uint8Array(await blob.arrayBuffer()),
@@ -1773,15 +1793,23 @@ function ReadyCabinet() {
     });
   }
 
-  function openChapterReader(chapter: Chapter, fromSearch = true) {
+  function openChapterReader(chapter: Chapter, fromSearch = true, list?: string[]) {
     const firstUnread = (fromSearch && query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === visibleId(progress.page[chapter.key])) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
     if (!firstUnread) return;
-    setReadingChapterKey(chapter.key);
+    setReadingChapterKey(chapter.key, list);
     setCursorPieceId(firstUnread.id);
   }
 
   function stepReaderChapter(delta: number) {
     if (!readingChapter) return;
+    if (reading?.list) {
+      const from = reading.list.indexOf(readingChapter.key);
+      const target = reading.list[from + delta];
+      if (!target) return void toast.message(delta > 0 ? "End of Read later" : "Start of Read later");
+      const chapter = readingOrder.find((ch) => ch.key === target);
+      if (!chapter) return void toast.message("Chapter unavailable. Reopen Read later to check the list.");
+      return openChapterReader(chapter, false, reading.list);
+    }
     const siblings = readingOrder.filter(c => c.shelfId === readingChapter.shelfId);
     const index = siblings.findIndex((item) => item.key === readingChapter.key);
     const next = siblings[index + delta];
@@ -2200,6 +2228,7 @@ function ReadyCabinet() {
         ) : null}
         {readingChapter && readingPieces.length > 0 ? (
           <ReadView
+            listPosition={reading?.list ? (reading.list.indexOf(reading.key) + 1) + " of " + reading.list.length : undefined}
             bookmarkIds={progress.bookmarks}
             onNoteJump={(id) => {
               const ch = readingOrder.find(c => c.pieces.some(p => p.id === id));
@@ -2269,9 +2298,11 @@ function ReadyCabinet() {
                   <option value="unread">Unread pages</option>
                 </select>
               )}
+              {fullLibrary.length > 0 && <ReadLater series={fullLibrary} selected={selectedChapters}
+                visibleId={visibleId} onRead={(chapter, list) => openChapterReader(chapter, false, list)} />}
               {fullLibrary.length > 0 && <Studio series={fullLibrary} busy={makingPdf || importing || folderBusy}
                 onPdf={(chapters,title,print) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title,print})}
-                onSave={(chapters,title) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,chapters)}
+                onSave={(chapters,title,includeAddresses) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,chapters,includeAddresses)}
               />}
               <div className="vt-modes">
                 <button type="button" aria-label="Gallery view" title="Gallery view" aria-pressed={showGallery} onClick={() => changeView(true)}><LayoutGrid size={19}/></button>
@@ -2369,7 +2400,9 @@ function ReadyCabinet() {
                 onInspect={(id) => setOpenPieceId(id)}
               />
             ) : (
-              showGallery ? <CoverGallery series={seriesList} progress={{ ...progress, history: visibleHistory }} order={shelfOrder} covers={covers}
+              showGallery ? <CoverGallery series={seriesList} history={visibleHistory} bookmarks={progress.bookmarks.map(visibleId)}
+                order={shelfOrder} covers={covers}
+                onRead={(key,id) => { setReadingChapterKey(key); setCursorPieceId(id); }}
                 onOpen={(id) => changeView(true, id)}/> :
               (detail ? [detail] : seriesList).map((series) => {
                 const allSeriesSelected = series.chapters.every((item) => selectedChapters.has(item.key));

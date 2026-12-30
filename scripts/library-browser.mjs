@@ -161,6 +161,7 @@ try {
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
             ctx.fillRect(0, 0, canvas.width, 360);
             ctx.fillStyle = "white";
+            ctx.fillRect(0, 0, 8, 8);
             ctx.font = "16px serif";
             ctx.fillText(id, 20, 55);
             const blob = await new Promise((r) => canvas.toBlob(r));
@@ -172,8 +173,8 @@ try {
               notes: "",
               tags: [],
               sourcePage:
-                "https://example.org/comic/book" + s + "-chapter-" + n + "/",
-              imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".png",
+                "https://example.org/comic/book" + s + "-chapter-" + n + "/?fixture-ticket=book-private",
+              imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".png?fixture-ticket=page-private#fragment",
               host: "example.org",
               width: canvas.width,
               height: 360,
@@ -269,6 +270,118 @@ try {
   await button(p, "Page 1, original 3").waitFor();
   await button(p, "Cancel").click();
   await button(p, "Save files").click();
+  // The picker is stubbed, but the successful destination is a genuine
+  // origin-private file in the disposable Chromium profile. A cancelled
+  // picker and a failed stream must not mark this volume as exported.
+  {
+    const previous = await p.evaluate(async () => {
+      const directory = await navigator.storage.getDirectory();
+      const handle = await directory.getFileHandle("volume.zip", { create: true });
+      const state = window.testZip = { picks: 0, writes: 0, aborted: false, closed: false };
+      window.showSaveFilePicker = async () => {
+        if (++state.picks === 1) throw new DOMException("Cancelled", "AbortError");
+        if (state.picks === 2) return {
+          async createWritable() {
+            const stream = new WritableStream({
+              write() {
+                if (++state.writes === 2) throw Error("Fixture disk full");
+              },
+              close() { state.closed = true; },
+            });
+            // An errored WritableStream no longer invokes its sink's abort
+            // handler. Observe the writer's abort attempt on the stream.
+            const abort = stream.abort.bind(stream);
+            stream.abort = (reason) => {
+              state.aborted = true;
+              return abort(reason);
+            };
+            return stream;
+          },
+        };
+        if (state.picks === 3) return {
+          async createWritable() {
+            const prior = await handle.createWritable();
+            await prior.write("existing");
+            await prior.close();
+            const destination = await handle.createWritable();
+            return new WritableStream({
+              async write(bytes) {
+                await destination.write(bytes);
+                if (!window.unblockWrite) await new Promise(resolve => { window.unblockWrite = resolve; });
+              },
+              abort: () => destination.abort(),
+              close: () => destination.close(),
+            });
+          },
+        };
+        return handle;
+      };
+      return localStorage.getItem("vitrine-progress");
+    });
+    const stream = button(p, "Stream ZIP64");
+    await stream.click();
+    await p.getByText("ZIP64 save cancelled.", { exact: true }).waitFor();
+    assert.deepEqual((await snapshot(p)).progress, beforeStudio.progress);
+    await stream.click();
+    await p.getByText(/Fixture disk full/).waitFor();
+    assert.deepEqual(await p.evaluate(() => window.testZip), {
+      picks: 2, writes: 2, aborted: true, closed: false,
+    });
+    assert.deepEqual((await snapshot(p)).progress, beforeStudio.progress);
+    await stream.click();
+    await p.waitForFunction(() => !!window.unblockWrite);
+    await button(p, "Cancel ZIP64").click();
+    await p.evaluate(() => window.unblockWrite());
+    await p.getByText("ZIP64 save cancelled.", { exact: true }).waitFor();
+    assert.equal(await p.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const file = await (await root.getFileHandle("volume.zip")).getFile();
+      return file.text();
+    }), "existing");
+    assert.deepEqual((await snapshot(p)).progress, beforeStudio.progress);
+    await stream.click();
+    await p.getByText(/Wrote ZIP64/).waitFor();
+    const bytes = Buffer.from(await p.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const file = await (await root.getFileHandle("volume.zip")).getFile();
+      return Array.from(new Uint8Array(await file.arrayBuffer()));
+    }));
+    // Check both the ZIP64 locator and the directory it addresses, then
+    // extract with an independent reader. Validate every payload's CRC.
+    const end = bytes.lastIndexOf(Buffer.from([0x50,0x4b,5,6]));
+    assert.ok(end >= 20);
+    assert.equal(bytes.readUInt32LE(end - 20), 0x07064b50);
+    const offset = Number(bytes.readBigUInt64LE(end - 12));
+    assert.equal(bytes.readUInt32LE(offset), 0x06064b50);
+    const { default: reader } = await import("jszip");
+    const { createHash: hash } = await import("node:crypto");
+    const archive = await reader.loadAsync(bytes, { checkCRC32: true });
+    assert.equal(archive.file(/ComicInfo\.xml$/).length, 2);
+    const index = JSON.parse(await archive.file(/manifest\.json$/)[0].async("string"));
+    assert.deepEqual(index.chapters.map(ch => ch.number), [2,1]);
+    const ids = [...orderedIds, ...[1,2,3,4,5,6].map(n => "1-1-" + n)];
+    const records = index.chapters.flatMap(ch => ch.pages);
+    assert.equal(records.length, ids.length);
+    for (const [i, row] of records.entries()) {
+      const original = beforeStudio.pages.find(page => page.id === ids[i]);
+      const digest = Buffer.from(original.digest).toString("hex");
+      assert.equal(row.sha256, digest);
+      assert.equal(hash("sha256").update(await archive.file(row.file).async("nodebuffer")).digest("hex"), digest);
+    }
+    const current = await snapshot(p);
+    assert.deepEqual(current.progress.exported.slice().sort(), ids.slice().sort());
+    assert.deepEqual(current.pages, beforeStudio.pages);
+    console.log("PASS ZIP64 picker and mid-write cancellation, failed write abort, OPFS readback, CRC and 12 ordered SHA-256 digests.");
+    // Keep the original cancelled-save regression independent of this
+    // completed export. Reload to drop picker stubs and cached progress.
+    await p.evaluate((saved) => {
+      if (saved === null) localStorage.removeItem("vitrine-progress");
+      else localStorage.setItem("vitrine-progress", saved);
+    }, previous);
+    await p.reload();
+    await button(p, "Studio").click();
+    await button(p, "Save files").click();
+  }
   await button(p, "Pack CBZ").click();
   const [cbz] = await Promise.all([
     p.waitForEvent("download"),
@@ -281,6 +394,11 @@ try {
   const {default: JSZip} = await import("jszip");
   const zip = await JSZip.loadAsync(await readFile(book));
   const manifest = JSON.parse(await zip.file(/manifest\.json$/)[0].async("string"));
+  const metadataText = async archive => (await Promise.all(
+    archive.file(/(manifest\.json|ComicInfo\.xml)$/).map(entry => entry.async("string"))
+  )).join("\n");
+  assert.equal((await metadataText(zip)).includes("fixture-ticket"), false, "Private addresses reached archive metadata");
+  assert.equal((await metadataText(zip)).includes("example.org"), false, "Source addresses included by default");
   assert.deepEqual(manifest.chapters.map(c => c.number),[2,1]);
   assert.ok(manifest.chapters[0].folder.startsWith("0001-"));
   const expected = orderedIds.map(id =>
@@ -301,6 +419,71 @@ try {
   assert.match(await imported.locator(".vt-chapter").first().innerText(),/Chapter 2/);
   await imported.close();
   console.log("PASS custom Studio order, CBZ export, local reimport and 12 original image digests.");
+  await button(p, "Studio").click();
+  await button(p, "Arrange pages in Chapter 1").click();
+  await button(p, "Page 6, original 6").click();
+  await button(p, "Rotate left").click();
+  await button(p, "Page 6, original 6, rotated 270 degrees").waitFor();
+  await button(p, "Undo").click();
+  await button(p, "Rotate right").click();
+  await button(p, "Page 6, original 6, rotated 90 degrees").waitFor();
+  await p.setViewportSize({width:320,height:720});
+  await button(p, "Crop").click();
+  await p.getByLabel("Right trim (px)").fill("246");
+  assert.ok(await button(p, "Use crop").isDisabled());
+  await p.getByLabel("Right trim (px)").fill("6");
+  await p.getByLabel("Bottom trim (px)").fill("20");
+  await p.getByText("240 × 340 pixels before rotation.").waitFor();
+  assert.ok(await p.locator(".vs-crop").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button(p, "Use crop").click();
+  await button(p, "Page 6, original 6, rotated 90 degrees, cropped").waitFor();
+  await button(p, "Crop").click();
+  await button(p, "Reset crop").click();
+  await button(p, "Use crop").click();
+  await button(p, "Page 6, original 6, rotated 90 degrees").waitFor();
+  await button(p, "Undo").click();
+  await button(p, "Page 6, original 6, rotated 90 degrees, cropped").waitFor();
+  await p.setViewportSize({width:1280,height:844});
+  await button(p, "Apply order").click();
+  await button(p, "Save volume").click();
+  await p.getByLabel(/Include web addresses/).check();
+  await button(p, "Save files").click();
+  await button(p, "Pack CBZ").click();
+  const [rotated] = await Promise.all([
+    p.waitForEvent("download"),
+    p.getByRole("link", {name:"Save CBZ"}).click(),
+  ]);
+  await button(p, "Close save dialog").click();
+  const rotationZip = await JSZip.loadAsync(await readFile(await rotated.path()));
+  const rotationManifest = JSON.parse(await rotationZip.file(/manifest\.json$/)[0].async("string"));
+  const addresses = await metadataText(rotationZip);
+  assert.match(addresses,/example\.org/);
+  assert.doesNotMatch(addresses,/fixture-ticket|book-private|page-private|#fragment/);
+  await button(p, "Studio").click();
+  assert.ok(!(await p.getByLabel(/Include web addresses/).isChecked()));
+  await button(p, "Close Studio").click();
+  console.log("PASS source addresses omitted by default and one-export opt-in strips query and fragment.");
+  const derivative = rotationManifest.chapters[1].pages[5];
+  assert.deepEqual(derivative.derivative, {
+    crop:{width:246,height:360,left:0,top:0,bottom:20,right:6},
+    clockwiseDegrees: 90, originalSha256: manifest.chapters[1].pages[5].sha256,
+  });
+  const output = await rotationZip.file(derivative.file).async("nodebuffer");
+  assert.equal(derivative.sha256, createHash("sha256").update(output).digest("hex"));
+  assert.deepEqual([derivative.width, derivative.height, derivative.bytes], [340,240,output.length]);
+  const corners = await p.evaluate(async bytes => {
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], {type:"image/png"}));
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap,0,0);
+    bitmap.close();
+    return [0,339].map(x=>Array.from(ctx.getImageData(x,0,1,1).data));
+  }, Array.from(output));
+  assert.deepEqual(corners, [[181,48,29,255],[255,255,255,255]]);
+  assert.deepEqual((await snapshot(p)).pages, beforeStudio.pages);
+  console.log("PASS reversible crop and rotation, original and derivative SHA-256, rotated CBZ pixel corners and intact library.");
   await p.getByLabel("Appearance").selectOption("midnight");
   await p.reload();
   await p.locator(".vt-volume").first().click();
@@ -365,6 +548,25 @@ try {
     ]);
     return PDFDocument.load(await readFile(await pdf.path()));
   }
+  await button(restored, "Check pages").click();
+  await restored.getByLabel("Flag print resolution below").selectOption("200");
+  await button(restored, "Run review").click();
+  await restored.getByText(/12 checked · 12 flagged · 12 without checksum verification/).waitFor();
+  const [downloadedReview] = await Promise.all([
+    restored.waitForEvent("download"),
+    button(restored, "Download report").click(),
+  ]);
+  const reportText = await readFile(await downloadedReview.path(), "utf8");
+  assert.doesNotMatch(reportText, /example.org|Volume Zero|Ash & Iron|[a-f0-9]{64}/i);
+  const report = JSON.parse(reportText);
+  assert.equal(report.minimumPpi, 200);
+  assert.equal(report.rows[0].width, 243);
+  assert.equal(report.rows[11].rotation, 90);
+  assert.equal(report.rows[11].width, 340);
+  assert.ok(report.rows.every(row => row.issues.length === 1 && row.ppi < 200));
+  await button(restored, "Close review").click();
+  assert.deepEqual((await snapshot(restored)).pages, state.pages);
+  console.log("PASS volume page review, 12 resolution warnings, rotated dimensions and local report without source data.");
   assert.equal(await restored.getByLabel("PDF paper").inputValue(), "Letter");
   assert.equal(await restored.getByLabel("Orientation").inputValue(), "landscape");
   assert.equal(await restored.getByLabel("Minimum margin").inputValue(), "15");
@@ -378,7 +580,8 @@ try {
   await button(restored, "Save volume").click();
   const doc = await readStudioPdf();
   assert.deepEqual(doc.getPages().map(page => page.getWidth()),
-    [243,241,242,244,245,246,241,242,243,244,245,246]);
+    [243,241,242,244,245,246,241,242,243,244,245,340]);
+  assert.equal(doc.getPage(11).getHeight(), 240);
   console.log("PASS mobile contact sheet, undo, cancel, saved placements, CBZ byte order, fresh restore and PDF page order.");
   // Change just one placement in a test copy. Never silently omit the
   // new page or publish the custom sequence against the wrong inventory.

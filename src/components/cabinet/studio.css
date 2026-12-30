@@ -53,7 +53,7 @@
 .vs-grid button[aria-pressed=true] strong { background:var(--color-brass); color:var(--color-on-accent); }
 .vs-grid strong { min-width:1.6rem; padding-inline:.15rem; }
 .vs-grid small { font-size:.78rem; }
-.vs-grid :is(img,span) { grid-column:1/-1; width:100%; aspect-ratio:3/4; object-fit:contain; }
+.vs-grid :is(img,span,.vs-cropped) { grid-column:1/-1; width:100%; aspect-ratio:3/4; object-fit:contain; }
 .vs-tools, .vs-tools label { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
 .vs-tools label { margin-left:auto; }
 .vs-tools input { width:5.5rem; }
@@ -71,3 +71,15 @@
   .vs-print label:first-child { grid-column:1/-1; }
   .vs-print label:last-child:not(:first-child) { grid-column:auto; }
 }
+
+.vs-crop { z-index:90; }
+.vs-crop-preview { flex:1; min-height:180px; background:var(--color-raised); position:relative; }
+.vs-crop-preview > svg { position:absolute; inset:0; height:100%; width:100%; }
+.vs-edges { grid-template-columns:repeat(4,minmax(0,1fr)); }
+@media(max-width:600px) {
+  .vs-edges { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .vs-edges label:last-child { grid-column:auto; }
+}
+
+.vs-addresses { display:flex; align-items:center; gap:.6rem; font-size:.875rem; }
+.vs-window .vs-addresses input { width:20px; height:20px; flex:none; }
