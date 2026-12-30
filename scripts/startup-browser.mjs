@@ -91,7 +91,8 @@ try {
     await page.waitForSelector('button[aria-label="Cabinet backup"]:enabled');
     return page;
   }
-  const count = 20;
+  const count = process.env.VITRINE_PAGES === "5000" ? 100 : 20;
+  const runs = count === 100 ? 5 : 3;
   const readings = [];
   browser = await openBrowser();
 
@@ -173,7 +174,7 @@ try {
     }, count),
   );
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < runs; i++) {
     await browser.close();
     browser = await openBrowser();
     p = await freshCabinet(false);
@@ -229,7 +230,7 @@ try {
   }
   assert.deepEqual(errors, []);
   const median = (field) =>
-    readings.map((row) => row[field]).sort((a, b) => a - b)[1];
+    readings.map((row) => row[field]).sort((a, b) => a - b)[Math.floor(runs / 2)];
   console.log("Median (ms)", {
     libraryDOM: median("volumes"),
     secondFrame: median("frame"),

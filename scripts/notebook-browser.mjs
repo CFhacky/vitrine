@@ -92,7 +92,7 @@ try {
   const button = (page, name) =>
     page.getByRole("button", { name, exact: true });
   const p = await freshCabinet();
-  await p.evaluate(async () => {
+  const seed = (page, pairs = false) => page.evaluate(async (pairs) => {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
@@ -103,14 +103,15 @@ try {
       canvas.width = 240;
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
-      const names = ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const names = pairs ? ['Twin panels'] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
-        for (let n = 1; n <= 8; n++)
-          for (let j = 1; j <= 6; j++) {
+        for (let n = 1; n <= (pairs ? 1 : 8); n++)
+          for (let j = 1; j <= (pairs ? 4 : 6); j++) {
+            if (pairs) { canvas.width = 480; canvas.height = j % 2 ? 480 : 240; }
             const id = [s, n, j].join("-");
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
-            ctx.fillRect(0, 0, 240, 360);
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
             ctx.fillStyle = "white";
             ctx.font = "16px serif";
             ctx.fillText(id, 20, 55);
@@ -126,8 +127,8 @@ try {
                 "https://example.org/comic/book" + s + "-chapter-" + n + "/",
               imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".png",
               host: "example.org",
-              width: 240,
-              height: 360,
+              width: canvas.width,
+              height: canvas.height,
               mime: "image/png",
               bytes: blob.size,
               blob,
@@ -150,7 +151,8 @@ try {
     } finally {
       db.close();
     }
-  });
+  }, pairs);
+  await seed(p);
   await p.reload();
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
@@ -244,6 +246,105 @@ try {
   assert.equal(await p.getByLabel("Page note").inputValue(), "Weathervane");
   assert.deepEqual(errors, []);
   console.log("PASS save, bookmark, export, reload, search, jump.");
+  // Exercise the real stitching and both un-stitching paths with four PNGs.
+  const joined = await freshCabinet();
+  await seed(joined, true);
+  await joined.reload();
+  const click = name => button(joined,name).click();
+  const openNotes = () => click("Notebook");
+  const leave = () => click("Close notebook");
+  const text = joined.getByLabel("Page note");
+  const save = async body => {
+    await text.fill(body);
+    await click("Save note");
+    await joined.getByText("Note saved.",{exact:true}).waitFor();
+    await leave();
+  };
+  const inspect = () => joined.evaluate(() => ({
+    notes: Object.fromEntries(JSON.parse(localStorage.getItem("vitrine-notebook-v1")).map(n=>[n.id,n.text])),
+    bookmarks: JSON.parse(localStorage.getItem("vitrine-progress")).bookmarks.sort(),
+  }));
+  const openSeries = async () => {
+    await joined.locator(".vt-volume").first().click();
+    await joined.getByRole("button",{name:/Chapter 1 \d+ pages/}).click();
+  };
+  const readFirst = async () => {
+    await click("Read");
+    await joined.locator(".vr").waitFor();
+    await joined.keyboard.press("Home");
+  };
+  const stitch = async () => {
+    await click("Library");
+    await click("Stitch 2 split pages");
+    await button(joined,"Restore split originals").waitFor();
+    await readFirst();
+  };
+  const checkPages = async bodies => {
+    for (const [index,body] of bodies.entries()) {
+      if(index) await click("Next page");
+      await openNotes();
+      assert.equal(await text.inputValue(),body);
+      await leave();
+    }
+  };
+  await openSeries();
+  await readFirst();
+  await openNotes();
+  await save("Above the waterfall");
+  await click("Next page");
+  await openNotes();
+  await save("Below the waterfall");
+  const before = await inspect();
+  assert.deepEqual(before, {notes:{"1-1-1":"Above the waterfall","1-1-2":"Below the waterfall"},bookmarks:["1-1-1","1-1-2"]});
+  await stitch();
+  assert.equal(await button(joined,"Bookmark").getAttribute("aria-pressed"),"true");
+  await openNotes();
+  assert.equal(await text.inputValue(),"Above the waterfall");
+  await click("Bottom");
+  assert.equal(await text.inputValue(),"Below the waterfall");
+  assert.equal(await joined.locator(".vn-entry:enabled").count(),2);
+  const [markdown] = await Promise.all([
+    joined.waitForEvent("download"), click("Export all as Markdown"),
+  ]);
+  const exported = await (await import("node:fs/promises")).readFile(await markdown.path(),"utf8");
+  for(const [id,body] of Object.entries(before.notes))
+    assert.ok(exported.includes("Vitrine page ID "+id) && exported.includes(body));
+  await leave();
+  await click("Next page");
+  await openNotes();
+  await joined.locator(".vn-entry").filter({hasText:"Below the waterfall"}).click();
+  await joined.getByText("1 of 2",{exact:true}).waitFor();
+  await click("Library");
+  await click("Undo");
+  await button(joined, "Stitch 2 split pages").waitFor();
+  assert.deepEqual(await inspect(),before);
+  await readFirst();
+  await checkPages(["Above the waterfall","Below the waterfall"]);
+  console.log("PASS two original annotations, export, navigation and Undo on a stitched page.");
+
+  await stitch();
+  await openNotes();
+  await click("Bottom");
+  await save("Edited bottom");
+  await click("Next page");
+  await openNotes();
+  await click("Bottom");
+  await text.fill("Draft");
+  joined.once("dialog", d => d.dismiss());
+  await click("Top");
+  assert.equal(await text.inputValue(),"Draft");
+  await save("New bottom");
+  const after = {notes:{"1-1-1":"Above the waterfall","1-1-2":"Edited bottom","1-1-4":"New bottom"},bookmarks:["1-1-1","1-1-2","1-1-4"]};
+  assert.deepEqual(await inspect(),after);
+  await joined.reload();
+  await openSeries();
+  await click("Restore split originals");
+  await button(joined,"Stitch 2 split pages").waitFor();
+  await readFirst();
+  await checkPages(["Above the waterfall","Edited bottom","","New bottom"]);
+  assert.deepEqual(await inspect(),after);
+  assert.deepEqual(errors,[]);
+  console.log("PASS joined edits, draft protection and new annotations on the correct original after reload and split.");
 } finally {
   try {
     await browser?.close();

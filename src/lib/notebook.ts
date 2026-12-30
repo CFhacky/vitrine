@@ -84,3 +84,22 @@ export function notebookMarkdown(notes: ReadingNote[]) {
   }
   return lines.join("\n");
 }
+
+// A stitched page has a temporary ID. Only its original leaves survive a split.
+// Include old whole-page IDs in lookup results so their existing notes still
+// appear in search and export. New notes always use a leaf.
+type SourcePage = { id: string; originals?: readonly SourcePage[] };
+export function noteSources(piece: SourcePage) {
+  const leaves: string[] = [];
+  const joins: string[] = [];
+  function visit(page: SourcePage) {
+    if (!page.originals?.length) {
+      leaves.push(page.id);
+      return;
+    }
+    joins.push(page.id);
+    page.originals.forEach(visit);
+  }
+  visit(piece);
+  return { leaves, joins };
+}

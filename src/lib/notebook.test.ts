@@ -2,6 +2,7 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 import {
   notebookMarkdown,
+  noteSources,
   readNotes,
   saveNote,
   parseTags,
@@ -52,4 +53,14 @@ test("Markdown cites the page ID and keeps multiline text together", () => {
   assert.ok(md.includes("Vitrine page ID abc"));
   assert.ok(md.includes("> Line one\n> Line two"));
   assert.ok(!md.includes("<title>"));
+});
+
+test("stitched notes use durable original IDs in reading order", () => {
+  const top = { id: "top" };
+  const bottom = { id: "bottom" };
+  const joined = { id:"join", originals:[top, bottom] };
+  assert.deepEqual(noteSources(top), { leaves:["top"], joins:[] });
+  assert.deepEqual(noteSources(joined), { leaves:["top","bottom"], joins:["join"] });
+  assert.deepEqual(noteSources({ id:"outer", originals:[joined,{ id:"footer" }] }),
+    { leaves:["top","bottom","footer"], joins:["outer","join"] });
 });

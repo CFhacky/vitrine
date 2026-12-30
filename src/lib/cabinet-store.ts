@@ -167,16 +167,15 @@ export async function readRawCabinet() {
 async function load() {
   const {shelves,pages} = await readRawCabinet();
   const pieces: Piece[] = [];
+  const shelfIds = new Set(shelves.map(shelf => shelf.id));
   blobs.clear();
   for (const row of pages) {
     const { blob, ...piece } = row;
     blobs.set(piece.id,blob);
-    pieces.push({
-      ...piece,
-      shelfId: knownShelf(piece.shelfId, shelves),
-      tags: piece.tags ?? [],
-      order: piece.order ?? 0,
-    });
+    if (!shelfIds.has(piece.shelfId)) piece.shelfId = UNSORTED_ID;
+    piece.tags ??= [];
+    piece.order ??= 0;
+    pieces.push(piece);
   }
   // The display ordering and fallback shelf are not repairs. Never rewrite a
   // potentially damaged source record merely because the library was opened.

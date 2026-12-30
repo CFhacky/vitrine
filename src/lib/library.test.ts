@@ -134,3 +134,23 @@ test("numbered prologues precede the first regular release",()=>{
   const urls = ["prologue-1","prologue-2","chapter-1","chapter-2"].map(x=>"https://example.org/ash/"+x+"/");
   assert.deepEqual(chaptersInRange(chapterQueue(urls[0],urls.slice().reverse()),parseRelease("Prologue 1"),"2"),urls);
 });
+
+test("reusing parsed sources preserves each page's host and title correction", () => {
+  const row = {
+    shelfId: "s", title: "Chapter 12 image 1", sourcePage: "", host: "a.test",
+    savedAt: 1, order: 0, mime: "image/jpeg", width: 1, height: 1,
+  };
+  const sourcePage = "https://a.test/series/name-chapter-12.10/";
+  const pages = [
+    { ...row, id: "a" },
+    { ...row, id: "b", host: "b.test" },
+    { ...row, id: "c", sourcePage },
+    { ...row, id: "d", sourcePage, title: "Chapter 13 image 1" },
+  ];
+  const [series] = buildLibrary(pages, [{ id: "s", name: "Series" }], new Set(), "unsorted");
+  assert.equal(series?.chapters.length, 4);
+  for (const page of pages) {
+    const chapter = series?.chapters.find(item => item.pieces.some(p => p.id === page.id));
+    assert.equal(chapter?.track, storedChapterId(page));
+  }
+});

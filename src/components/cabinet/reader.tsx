@@ -1,3 +1,4 @@
+import { noteSources } from "@/lib/notebook";
 import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2, Minus, Plus } from "lucide-react";
@@ -29,7 +30,7 @@ function sheets(pieces: Piece[], spread: boolean, cover: boolean) {
 }
 
 export function ReadView({
-  seriesName, chapterLabel, pieces, cursorId, rtl, fit, bookmarked, onCursor, onOpen, onBack,
+  seriesName, chapterLabel, pieces, cursorId, rtl, fit, onCursor, onOpen, onBack,
   onPrevChapter, onNextChapter, onBookmark, onSeen, bookmarkIds = [], onNoteJump,
 }: {
   seriesName?: string;
@@ -38,7 +39,6 @@ export function ReadView({
   cursorId: string | null;
   rtl: boolean;
   fit: Fit;
-  bookmarked: boolean;
   onCursor: (id: string) => void;
   onOpen: (id: string) => void;
   onBack: () => void;
@@ -46,7 +46,7 @@ export function ReadView({
   onNextChapter: () => void;
   onFit: (fit: Fit) => void;
   onDirection: () => void;
-  onBookmark: () => void;
+  onBookmark: (ids: string[], active: boolean) => void;
   onSeen?: (id: string) => void;
   bookmarkIds?: string[];
   onNoteJump?: (id: string) => void;
@@ -62,6 +62,12 @@ export function ReadView({
   const scrollCursor = useRef<string | null>(null);
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
   const current = pieces[index];
+  const sources = current ? noteSources(current) : { leaves: [], joins: [] };
+  const anchors = [...sources.leaves, ...sources.joins];
+  const bookmarked = anchors.some(id => bookmarkIds.includes(id));
+  function toggleBookmark() {
+    onBookmark(bookmarked ? anchors : sources.leaves, !bookmarked);
+  }
   const scrolling = prefs.mode === "scroll";
   const groups = sheets(pieces, prefs.mode === "spread", prefs.cover);
   const groupIndex = groups.findIndex(group => group.includes(index));
@@ -167,7 +173,7 @@ export function ReadView({
       else if (k === "w" || k === "a" || k === "pageup" || k === "arrowup") advance(-1);
       else if (k === "home") jump(0);
       else if (k === "end") jump(pieces.length - 1);
-      else if (k === "b") onBookmark();
+      else if (k === "b") toggleBookmark();
       else if (k === "i" && current) onOpen(current.id);
       else if (k === "h" || k === " ") toggle();
       else if (k === "escape" && (settings || hidden)) { setSettings(false); setHidden(false); }
@@ -198,11 +204,11 @@ export function ReadView({
         <button onClick={onBack} aria-label="Library" title="Library"><ArrowLeft /></button>
         <h2>{seriesName && <small>{seriesName}</small>}{chapterLabel}</h2>
         {zoomButtons}
-        <button onClick={onBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
+        <button onClick={toggleBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
         </button>
         <Notebook current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
-          bookmarked={bookmarked} bookmarkIds={bookmarkIds} onBookmark={onBookmark}
+          parts={sources.leaves} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
           onJump={id=>{const target=pieces.findIndex(p=>p.id===id);if (target>=0) jump(target); else onNoteJump?.(id);}}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
         <button onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>

@@ -159,8 +159,20 @@ export function chapterId(url: string, title = ""): string | null {
 /** Titles repair incorrectly stamped page URLs, except where the title drops
  * a more precise release suffix from the URL (e.g. Chapter 12 for 12.5). */
 export function storedChapterId(piece: { sourcePage: string; title: string; host: string }): string | null {
-  const stem = piece.sourcePage ? seriesStem(piece.sourcePage) : null;
-  const urlToken = tokenIn(pathOf(piece.sourcePage));
+  return resolveChapter(piece, parseSource(piece.sourcePage));
+}
+
+function parseSource(sourcePage: string) {
+  return {
+    stem: sourcePage ? seriesStem(sourcePage) : null,
+    urlToken: tokenIn(pathOf(sourcePage)),
+  };
+}
+
+function resolveChapter(
+  piece: { title: string; host: string },
+  { stem, urlToken }: ReturnType<typeof parseSource>,
+): string | null {
   const titleToken = tokenIn(piece.title);
   const token = urlToken && (!titleToken || tokenNumber(urlToken) === null ||
     (tokenNumber(urlToken) === tokenNumber(titleToken) && urlToken.length >= titleToken.length) ||
@@ -344,8 +356,16 @@ export function buildLibrary(
     const rows = byShelf.get(shelf.id);
     if (!rows || rows.length === 0) continue;
     const groups = new Map<string, LibraryPiece[]>();
+    // Many pages share a URL. Only reuse its parsed parts: the title may
+    // correct a mislabelled chapter and the fallback host is page-specific.
+    const sources = new Map<string, ReturnType<typeof parseSource>>();
     for (const piece of rows) {
-      const track = storedChapterId(piece) || piece.sourcePage || piece.id;
+      let source = sources.get(piece.sourcePage);
+      if (!source) {
+        source = parseSource(piece.sourcePage);
+        sources.set(piece.sourcePage, source);
+      }
+      const track = resolveChapter(piece, source) || piece.sourcePage || piece.id;
       const group = groups.get(track);
       if (group) group.push(piece);
       else groups.set(track, [piece]);

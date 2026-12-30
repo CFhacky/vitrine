@@ -52,6 +52,10 @@ The import suite covers explicit page errors, truncated streams, reload, targete
 
 For a separate startup benchmark, run **node scripts/startup-browser.mjs**. It uses a temporary Chrome profile seeded with 1,000 generated JPEGs, restarts the browser three times and reports median times from navigation. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
+Set VITRINE_PAGES=5000 to run the larger benchmark with 100 titles and five browser restarts.
+
+On joined pages, choose the original part when adding or editing notes. Each note follows that original when you undo a stitch or restore split pages. The toolbar bookmark acts on the whole join. A note saved by older versions against a temporary joined ID can still be searched and exported after splitting, but its jump target may be unavailable.
+
 ## Limits
 
 Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.

@@ -9,6 +9,7 @@ import {
 import { buildLibrary } from "@/lib/library";
 import {
   notebookMarkdown,
+  noteSources,
   parseTags,
   readNotes,
   saveNote,
@@ -19,8 +20,8 @@ import {
 type Props = {
   current: Citation;
   bookmarkIds: string[];
-  bookmarked: boolean;
-  onBookmark: () => void;
+  parts: string[];
+  onBookmark: (id: string) => void;
   onJump: (id: string) => void;
 };
 
@@ -37,7 +38,7 @@ function download(rows: ReadingNote[]) {
 function Editor({
   current,
   bookmarkIds,
-  bookmarked,
+  parts,
   onBookmark,
   onJump,
   close,
@@ -51,15 +52,30 @@ function Editor({
     }
   });
   const [notes, setNotes] = useState(initial ?? []);
-  const saved = notes.find((note) => note.id === current.id);
+  const [part, setPart] = useState(() =>
+    parts.find(id => notes.some(note => note.id === id)) ?? parts[0],
+  );
+  const saved = notes.find((note) => note.id === part);
+  function selectPart(id: string) {
+    if (part === id) return;
+    if (dirty.current && !window.confirm("Discard unsaved note changes?")) return;
+    const note = notes.find(row => row.id === id);
+    dirty.current = false;
+    setPart(id);
+    setBody(note?.text ?? "");
+    setTags(note?.tags.join(", ") ?? "");
+    setStatus("");
+  }
   const [body, setBody] = useState(saved?.text ?? "");
   const [tags, setTags] = useState(saved?.tags.join(", ") ?? "");
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
-  const citations = useMemo(() => {
+  const { citations, targets } = useMemo(() => {
     const { pieces, shelves } = getCabinetSnapshot();
     const ids = new Set([...bookmarkIds, ...notes.map((row) => row.id)]);
     const pages = new Map<string, Citation>();
+    const targets = new Map<string, string>();
+    const byId = new Map(pieces.map(piece => [piece.id, piece]));
     for (const series of buildLibrary(
       pieces,
       shelves,
@@ -68,16 +84,23 @@ function Editor({
     )) {
       for (const chapter of series.chapters)
         chapter.pieces.forEach((p, index) => {
-          if (ids.has(p.id))
-            pages.set(p.id, {
-              id: p.id,
+          const { leaves, joins } = noteSources(byId.get(p.id) ?? p);
+          for (const id of [...leaves, ...joins]) {
+            if (!ids.has(id)) continue;
+            const position = leaves.indexOf(id);
+            const suffix = position < 0 ? " · Whole stitch" :
+              leaves.length > 1 ? " · Part " + (position + 1) + "/" + leaves.length : "";
+            pages.set(id, {
+              id,
               series: series.name,
-              chapter: chapter.label,
+              chapter: chapter.label + suffix,
               page: index + 1,
             });
+            targets.set(id, p.id);
+          }
         });
     }
-    return pages;
+    return { citations: pages, targets };
   }, [bookmarkIds, notes]);
   const annotated = new Set(notes.map((row) => row.id));
   const rows: ReadingNote[] = notes.map((note) => ({
@@ -103,12 +126,13 @@ function Editor({
       ? null
       : {
           ...current,
+          id: part,
           text: body.trim(),
           tags: parseTags(tags),
           changed: new Date().toISOString(),
         };
     try {
-      setNotes(saveNote(localStorage, current.id, next));
+      setNotes(saveNote(localStorage, part, next));
     } catch {
       setStatus(
         "Could not save. Copy the text before closing and check browser storage.",
@@ -118,7 +142,7 @@ function Editor({
     dirty.current = false;
     setBody(next?.text ?? "");
     setTags(next?.tags.join(", ") ?? "");
-    if (next && !bookmarked) onBookmark();
+    if (next && !bookmarkIds.includes(part)) onBookmark(part);
     setStatus(remove ? "Note removed." : "Note saved.");
   }
 
@@ -127,6 +151,20 @@ function Editor({
       <Dialog.Description>
         {current.series} · {current.chapter} · Page {current.page}
       </Dialog.Description>
+      {parts.length > 1 && (
+        <div>
+          <div className="vn-row" role="group" aria-label="Original page">
+            {parts.map((id, i) =>
+              <button key={id} aria-pressed={id === part} onClick={() => selectPart(id)}
+                className={id === part ? "vn-primary" : undefined}>
+                {parts.length === 2 ? (i === 0 ? "Top" : "Bottom") : "Part " + (i+1)}
+                {notes.some(note => note.id === id) && <span aria-hidden="true"> •</span>}
+              </button>
+            )}
+          </div>
+          <p>Each note stays with its original page if you split this image.</p>
+        </div>
+      )}
       {initial === null && (
         <p role="alert">
           Notebook unavailable. Check browser storage or restore a trusted
@@ -192,14 +230,15 @@ function Editor({
           className="vn-entry"
           disabled={!citations.has(row.id)}
           onClick={() => {
-            if (close()) onJump(row.id);
+            const target = targets.get(row.id);
+            if (target && close()) onJump(target);
           }}
         >
           {citations.has(row.id) && (
             <img
               alt=""
               loading="lazy"
-              src={pieceObjectUrl(row.id) ?? undefined}
+              src={pieceObjectUrl(targets.get(row.id) ?? row.id) ?? undefined}
             />
           )}
           <span>

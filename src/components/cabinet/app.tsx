@@ -2197,7 +2197,6 @@ export function CabinetApp() {
             cursorId={cursorPieceId}
             rtl={progress.rtl}
             fit={progress.fit}
-            bookmarked={cursorPieceId ? progress.bookmarks.includes(cursorPieceId) : false}
             onCursor={setCursorPieceId}
             onOpen={setOpenPieceId}
             onBack={() => setReadingChapterKey(null)}
@@ -2205,12 +2204,14 @@ export function CabinetApp() {
             onNextChapter={() => stepReaderChapter(1)}
             onFit={(fit) => remember({ ...progress, fit })}
             onDirection={() => remember({ ...progress, rtl: !progress.rtl })}
-            onBookmark={() => {
-              if (!cursorPieceId) return;
-              const next = progress.bookmarks.includes(cursorPieceId)
-                ? progress.bookmarks.filter((id) => id !== cursorPieceId)
-                : [...progress.bookmarks, cursorPieceId];
-              remember({ ...progress, bookmarks: next });
+            onBookmark={(ids, active) => {
+              const current = progressRef.current;
+              const bookmarks = new Set(current.bookmarks);
+              for (const id of ids) {
+                if (active) bookmarks.add(id);
+                else bookmarks.delete(id);
+              }
+              remember({ ...current, bookmarks: [...bookmarks] });
             }}
           />
         ) : cabinet.pieces.length === 0 && !importing ? (
