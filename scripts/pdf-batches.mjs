@@ -143,7 +143,7 @@ async function exerciseStreaming(page, click) {
         state.reads++;
         // Stall the second PDF of the successful retry until transient
         // activation expires naturally. The picker must not reopen.
-        if (state.picks === 4 && state.reads === 7) {
+        if (state.picks === 5 && state.reads === 7) {
           while (navigator.userActivation.isActive) {
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
@@ -170,6 +170,12 @@ async function exerciseStreaming(page, click) {
             });
           },
         };
+      if (state.picks === 4)
+        return {
+          async createWritable() {
+            throw new DOMException("Destination lost", "AbortError");
+          },
+        };
       return dest;
     };
     return localStorage.getItem("vitrine-export-history-v1");
@@ -177,7 +183,7 @@ async function exerciseStreaming(page, click) {
   const downloads = [];
   const record = (item) => downloads.push(item.suggestedFilename());
   page.on("download", record);
-  for (let n = 1; n <= 4; n++) {
+  for (let n = 1; n <= 5; n++) {
     await click("Stream PDF ZIP64");
     await page.waitForFunction((expected) => window.streamCheck.picks === expected, n);
     if (n === 3) {
@@ -185,14 +191,18 @@ async function exerciseStreaming(page, click) {
       await click("Cancel PDF export");
       await page.evaluate(() => window.unblockPart());
     }
-    if (n < 4) {
+    if (n === 4)
+      await page.waitForFunction(() =>
+        window.exportMessages().some((message) => /ZIP64 write interrupted/.test(message)),
+      );
+    if (n < 5) {
       await page.getByRole("button", { name: "Stream PDF ZIP64" }).waitFor();
       assert.equal(await page.evaluate(() => window.readPrior()), "prior archive");
       assert.equal(
         await page.evaluate(() => localStorage.getItem("vitrine-export-history-v1")),
         baseline,
       );
-      assert.equal(await page.evaluate(() => window.streamCheck.reads), [0, 6, 1][n - 1]);
+      assert.equal(await page.evaluate(() => window.streamCheck.reads), [0, 6, 1, 0][n - 1]);
     }
   }
   await page.waitForFunction(() => window.streamCheck.expired, undefined, { timeout: 20000 });
@@ -206,7 +216,7 @@ async function exerciseStreaming(page, click) {
   );
   assert.deepEqual([latest.format, latest.outcome, latest.count], ["ZIP64", "written", 24]);
   const result = await page.evaluate(() => window.streamCheck);
-  assert.deepEqual(result.atPicker, Array(4).fill(["vitrine-collection-pdfs.zip", true]));
+  assert.deepEqual(result.atPicker, Array(5).fill(["vitrine-collection-pdfs.zip", true]));
   assert.equal(result.reads, 144);
   assert.deepEqual(downloads, []);
   page.off("download", record);

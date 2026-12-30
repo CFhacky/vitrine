@@ -270,3 +270,10 @@ Run 560eb813-790c-8330-bace-bdf8161371bf, r560, initial [4cb5be1](https://github
 - **r560/qa560** 16:25:30–16:33:41 [split export](scripts/pdf-batches.mjs) passed picker cancellation, failure, stop during rendering, expired activation, previous file preservation and 24-file retry. 16:35:51–16:36:11 reviewed repeat failures. Direct ZIP64 prepares one part at a time. First 1,500-image write verified 150 PDFs, 262,093,210 bytes and all JPEG hashes, sampled PSS peak 1,027 MiB. Repeat on the same target stalled or crashed. A clean second write remains an acceptance gate.
 
 Reproduce with VITRINE_BROWSER=chromium VITRINE_SPLIT_BENCH=150 node scripts/library-browser.mjs --stream-pdfs --python-reader --mupdf --pdf-batches. Compare a different target and an independent ten-chapter run. Keep originals and the prior archive. No physical disk, installer or 1.0 acceptance claim.
+
+#### Split export diagnostics
+
+Run 560eb813-790c-8330-bace-bdf8161371bf continued from [7c22227](https://github.com/CFhacky/vitrine/commit/7c22227f95bd0b9079b931566d7068f5d8663dee). UTC observations.
+
+- **r560/qa560** 16:36:28–16:38:16. The [split fixture](scripts/split-study.mjs) now supports --trace-splits, --fresh-destinations and --ten-first. Two eleven-chapter schedules verified 660 JPEGs. An injected quota error surfaced in 190 ms. Tracing wraps writes and changes timings.
+- **r560/root** through 16:38:48. The 150-chapter repeat returned to the layout form, causing the previous fixture to wait 240 seconds for dismissal. [PDF tests](scripts/pdf-batches.mjs) now differentiate a destination abort from user cancellation. Chromium library-browser with --mupdf --pdf-batches passed the write-error notice, no alternate download, user Stop, both gesture expiry cases, three split modes and 144-page backup restoration. Rerun with tracing to locate the repeat failure.

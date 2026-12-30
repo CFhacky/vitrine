@@ -1711,10 +1711,16 @@ function ReadyCabinet() {
             setPdfProgress({done:0,total,cancel});
           }
           const handle = await picker.showSaveFilePicker({ suggestedName: zipName });
-          await streamZip64(files, () => handle.createWritable(), signal, (written, count) => {
-            // Closing the writable commits the file and cannot be interrupted.
-            if (written === count) setPdfProgress({done:total,total});
-          });
+          try {
+            await streamZip64(files, () => handle.createWritable(), signal, (written, count) => {
+              // Closing the writable commits the file and cannot be interrupted.
+              if (written === count) setPdfProgress({done:total,total});
+            });
+          } catch (error) {
+            if (!signal.aborted && error instanceof DOMException && error.name === "AbortError")
+              throw Error("ZIP64 write interrupted. Check the destination before retrying.");
+            throw error;
+          }
           recordExport({ title: zipName, format: "ZIP64", count: files.length, outcome: "written" });
           toast.success(`Saved ${files.length} PDF${files.length === 1 ? "" : "s"} to a ZIP64 archive.`);
         } else {

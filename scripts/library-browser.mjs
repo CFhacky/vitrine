@@ -30,6 +30,8 @@ try {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
+    import {toast} from "sonner";
+    window.exportMessages = () => toast.getHistory().map(item=>item.title);
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
   );
