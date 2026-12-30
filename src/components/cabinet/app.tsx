@@ -1,8 +1,11 @@
+import { ReadView } from "./reader";
+import { BackupPanel } from "./backup-panel";
+import { holdPage, readImportArchive, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
 import { fileSave } from "browser-fs-access";
 import {
   Ban,
-  BookOpen,
+  ArrowLeft, Keyboard, LibraryBig, List, Plus,
   ChevronDown,
   ChevronRight,
   FileDown,
@@ -19,6 +22,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
+import { AppearancePicker, CoverGallery, ReadingSpotlight, type ShelfOrder } from "@/components/cabinet/collection";
 import { Button } from "@/components/cabinet/button";
 import { EdgeReviewView } from "@/components/cabinet/edge-review";
 import { Inspector } from "@/components/cabinet/inspector";
@@ -45,7 +49,6 @@ import { chapterPdf, type PdfOptions } from "@/lib/chapter-pdf";
 import { CRAWL_DEPTH, descend, pushDescent, type Frame } from "@/lib/crawl";
 import { buildSeriesManifest, type ManifestChapter, type ManifestPage } from "@/lib/export-manifest";
 import { zipStored, type NamedFile } from "@/lib/export-set";
-import { LONG_EDGE, fitPicture } from "@/lib/fit-picture";
 import { fileTitle, formatBytes } from "@/lib/format";
 import type { GatheredImage, GatherResult } from "@/lib/gather-types";
 import { gatherPage } from "@/lib/gather.functions";
@@ -71,6 +74,9 @@ import {
   chapterId,
   chapterNumber,
   chapterQueue,
+  chapterLabel,
+  chaptersInRange,
+  newReleases,
   comicInfo,
   isCreditInsert,
   pageFile,
@@ -92,7 +98,6 @@ const CHAPTER_CONCURRENCY = 3;
 const PREFETCH_AHEAD = 4;
 const FLUSH_CHUNK_SIZE = 10;
 const MAX_CHAPTERS_PER_RUN = 500;
-const MAX_QUARANTINED = 120;
 const DISMISSED_KEY = "vitrine-dismissed";
 const BLOCKED_HASHES_KEY = "vitrine-blocked-hashes";
 const URL_KEY = "vitrine-url";
@@ -106,7 +111,7 @@ const LOCAL_TYPES = new Set([
   "image/bmp",
 ]);
 
-type FailedChapter = { url: string; label: string; reason: string };
+type FailedChapter = ChapterJob;
 type ActiveChapter = { key: string; label: string; number: number | null; received: number; total: number };
 type QuarantinedPage = {
   id: string;
@@ -116,23 +121,20 @@ type QuarantinedPage = {
   input: PieceInput;
 };
 
-function readBlockedHashes(): string[] {
+type BlockRules = Record<string, string[]>;
+function readBlockedHashes(): BlockRules {
   try {
-    const raw = localStorage.getItem(BLOCKED_HASHES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && v.length === 16) : [];
-  } catch {
-    return [];
-  }
+    const raw = JSON.parse(localStorage.getItem(BLOCKED_HASHES_KEY) ?? "{}");
+    // Keep legacy rules available, but do not silently apply them across every series.
+    if (Array.isArray(raw)) return { legacy: raw };
+    return Object.fromEntries(Object.entries(raw).filter(([,v]) => Array.isArray(v) &&
+      v.every(hash => typeof hash === "string" && hash.length === 16))) as BlockRules;
+  } catch { return {}; }
 }
 
-function writeBlockedHashes(hashes: string[]) {
-  try {
-    localStorage.setItem(BLOCKED_HASHES_KEY, JSON.stringify([...new Set(hashes)].slice(-200)));
-  } catch {
-    // Ignore storage errors.
-  }
+function writeBlockedHashes(rules: BlockRules) {
+  try { localStorage.setItem(BLOCKED_HASHES_KEY, JSON.stringify(rules)); }
+  catch { toast.error("Rule applies this session only. Browser storage unavailable."); }
 }
 
 function isNonTrivialDHash(hash: string): boolean {
@@ -154,8 +156,9 @@ function creditReason(width: number, height: number, light: number, strip: numbe
 function parseOptionalChapter(value: string): number | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
-  const num = Number.parseInt(trimmed, 10);
-  return Number.isFinite(num) && num > 0 ? num : null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) throw new Error("Enter a non-negative chapter number.");
+  return num;
 }
 
 function readStorageUrl(): string {
@@ -266,21 +269,14 @@ function resolveImportQueue(
   toChapter: number | null = null,
 ): string[] {
   const menu = chapterQueue(first.pageUrl, first.follow);
-  if (menu.length > 0) {
-    const startNumber = fromChapter ?? chapterNumber(first.pageUrl);
-    const filtered = menu.filter((pageUrl) => {
-      const number = chapterNumber(pageUrl);
-      if (number === null) return startNumber === null && toChapter === null;
-      if (startNumber !== null && number < startNumber) return false;
-      if (toChapter !== null && number > toChapter) return false;
-      return true;
-    });
-    return (filtered.length > 0 ? filtered : fromChapter !== null || toChapter !== null ? [] : [first.pageUrl]).slice(
-      0,
-      MAX_CHAPTERS_PER_RUN,
-    );
+  const candidates = menu.length ? menu : buildCrawlFallback(first);
+  if (fromChapter !== null || toChapter !== null) {
+    return chaptersInRange(candidates, fromChapter ?? chapterNumber(first.pageUrl), toChapter)
+      .slice(0, MAX_CHAPTERS_PER_RUN);
   }
-  return buildCrawlFallback(first);
+  // Begin at the actual release, including a selected extra or lettered part.
+  const index = candidates.findIndex((url) => canonicalPage(url) === canonicalPage(first.pageUrl));
+  return candidates.slice(Math.max(0, index), Math.max(0, index) + MAX_CHAPTERS_PER_RUN);
 }
 
 function pieceMatchesQuery(piece: Piece, needle: string, shelfName: string): boolean {
@@ -298,6 +294,27 @@ export function CabinetApp() {
   const [toChapter, setToChapter] = useState("");
   const [query, setQuery] = useState("");
   const [progress, setProgress] = useState<Progress>(readProgress);
+  const [showImports, setShowImports] = useState(false);
+  const [gallery, setGallery] = useState(true);
+  const [activeShelf, setActiveShelf] = useState<string | null>(null);
+  const [shelfOrder, setShelfOrder] = useState<ShelfOrder>("recent");
+  const [covers, setCovers] = useState<Record<string, string>>({});
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("vitrine-covers") || "{}");
+      if (saved && typeof saved === "object") setCovers(saved);
+    } catch { /* Invalid saved preferences can be replaced. */ }
+  }, []);
+  function chooseCover(shelfId: string, id?: string) {
+    const next = { ...covers };
+    if (id) next[shelfId] = id;
+    else delete next[shelfId];
+    setCovers(next);
+    try {
+      localStorage.setItem("vitrine-covers", JSON.stringify(next));
+      toast.success(id ? "Series cover updated." : "Default cover restored.");
+    } catch { toast.message("Cover updated for this session only."); }
+  }
   const [keysOpen, setKeysOpen] = useState(false);
 
   // Import state
@@ -328,14 +345,14 @@ export function CabinetApp() {
   // Quarantine & perceptual blocklist state
   const [quarantined, setQuarantined] = useState<Record<string, QuarantinedPage[]>>({});
   const [quarantineOpen, setQuarantineOpen] = useState<Set<string>>(new Set());
-  const [blockedHashes, setBlockedHashes] = useState<string[]>(readBlockedHashes);
-  const blockedHashesRef = useRef<string[]>(blockedHashes);
+  const [blockedHashes, setBlockedHashes] = useState<BlockRules>(readBlockedHashes);
+  const blockedHashesRef = useRef<BlockRules>(blockedHashes);
   blockedHashesRef.current = blockedHashes;
 
   // Export & undo state
   const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
   const [makingPdf, setMakingPdf] = useState(false);
-  const [handoff, setHandoff] = useState<{ label: string; files: NamedFile[] } | null>(null);
+  const [handoff, setHandoff] = useState<{ label: string; files: NamedFile[]; ids: string[] } | null>(null);
   const [framed, setFramed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [undoCount, setUndoCount] = useState(0);
@@ -387,7 +404,10 @@ export function CabinetApp() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const command = matchKey(event);
+      if (document.querySelector(".vr") && command &&
+        !["close","help","nextChapter","prevChapter"].includes(command.id)) return;
       if (!command) return;
       if (isEditableTarget(event.target) && !runsWhileTyping(command.id)) return;
       if (isControlTarget(event.target) && (command.id === "open" || command.id === "mark")) return;
@@ -416,10 +436,19 @@ export function CabinetApp() {
     );
   }, [cabinet.pieces, query, shelfNames]);
 
-  const seriesList = useMemo(
-    () => buildLibrary(filteredPieces, cabinet.shelves, seen, UNSORTED_ID),
-    [filteredPieces, cabinet.shelves, seen],
+  const fullLibrary = useMemo(
+    () => buildLibrary(cabinet.pieces, cabinet.shelves, seen, UNSORTED_ID),
+    [cabinet.pieces, cabinet.shelves, seen],
   );
+  const seriesList = useMemo(() => {
+    if (!query.trim()) return fullLibrary;
+    const matches = new Set(filteredPieces.map(p => p.id));
+    return fullLibrary.map(series => ({
+      ...series,
+      chapters: series.chapters.filter(ch => ch.pieces.some(p => matches.has(p.id))),
+    })).filter(series => series.chapters.length);
+  }, [query, filteredPieces, fullLibrary]);
+  const readingOrder = useMemo(() => fullLibrary.flatMap(s => s.chapters), [fullLibrary]);
 
   const unsortedPieces = useMemo(
     () =>
@@ -438,8 +467,8 @@ export function CabinetApp() {
   }, [seriesList]);
 
   const readingChapter = useMemo(
-    () => (readingChapterKey ? allChapters.find((item) => item.key === readingChapterKey) ?? null : null),
-    [allChapters, readingChapterKey],
+    () => (readingChapterKey ? readingOrder.find((item) => item.key === readingChapterKey) ?? null : null),
+    [readingOrder, readingChapterKey],
   );
 
   const readingPieces = useMemo(() => {
@@ -474,6 +503,7 @@ export function CabinetApp() {
       history: [cursorPieceId, ...current.history.filter((id) => id !== cursorPieceId)].slice(0, 60),
       page: { ...current.page, [readingChapter.key]: cursorPieceId },
     };
+    progressRef.current = next;
     writeProgress(next);
     setProgress(next);
     const index = readingPieces.findIndex((piece) => piece.id === cursorPieceId);
@@ -486,6 +516,7 @@ export function CabinetApp() {
   }, [cursorPieceId, readingChapter, readingPieces]);
 
   function remember(next: Progress) {
+    progressRef.current = next;
     writeProgress(next);
     setProgress(next);
   }
@@ -502,55 +533,66 @@ export function CabinetApp() {
     }
   }
 
-  function addQuarantined(rowKey: string, reason: string, input: PieceInput) {
-    const previewUrl = URL.createObjectURL(input.blob);
-    const entry: QuarantinedPage = {
-      id: crypto.randomUUID(),
-      rowKey,
-      reason,
-      previewUrl,
-      input,
-    };
-    setQuarantined((current) => {
-      const existing = current[rowKey] ?? [];
-      const next: Record<string, QuarantinedPage[]> = { ...current, [rowKey]: [...existing, entry] };
-      let total = Object.values(next).reduce((sum, list) => sum + list.length, 0);
-      if (total > MAX_QUARANTINED) {
-        for (const key of Object.keys(next)) {
-          const list = next[key];
-          while (total > MAX_QUARANTINED && list && list.length > 0) {
-            const dropped = list.shift();
-            if (dropped) URL.revokeObjectURL(dropped.previewUrl);
-            total -= 1;
-          }
-          if (list && list.length === 0) delete next[key];
-        }
+  const heldUrls = useRef(new Set<string>());
+
+  useEffect(() => {
+    let mounted = true;
+    const urls = heldUrls.current;
+    void readImportArchive().then(({ jobs, quarantine }) => {
+      if (!mounted) return;
+      setFailedChapters(jobs.filter(job => job.state !== "complete"));
+      const entries: Record<string, QuarantinedPage[]> = {};
+      for (const page of quarantine) {
+        const previewUrl = URL.createObjectURL(page.input.blob);
+        urls.add(previewUrl);
+        (entries[page.rowKey] ??= []).push({ ...page, previewUrl });
       }
-      return next;
-    });
+      setQuarantined(entries);
+    }).catch(() => toast.error("Could not load import history. Check browser storage."));
+    return () => {
+      mounted = false;
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.clear();
+    };
+  }, []);
+
+  async function addQuarantined(rowKey: string, reason: string, input: PieceInput) {
+    const id = JSON.stringify([rowKey, input.imageUrl]);
+    await holdPage({ id, rowKey, reason, input });
+    const previewUrl = URL.createObjectURL(input.blob);
+    heldUrls.current.add(previewUrl);
+    const entry: QuarantinedPage = { id, rowKey, reason, input, previewUrl };
+    setQuarantined(current => ({
+      ...current, [rowKey]: [...(current[rowKey] ?? []).filter(page => page.id !== id), entry],
+    }));
   }
 
-  function clearAllQuarantined() {
-    setQuarantined((current) => {
-      for (const list of Object.values(current)) {
-        for (const item of list) URL.revokeObjectURL(item.previewUrl);
-      }
-      return {};
-    });
+  async function clearAllQuarantined() {
+    await replaceImportArchive({ jobs: [], quarantine: [] });
+    for (const url of heldUrls.current) URL.revokeObjectURL(url);
+    heldUrls.current.clear();
+    setQuarantined({});
     setQuarantineOpen(new Set());
   }
 
   async function restoreQuarantined(item: QuarantinedPage) {
-    const [saved] = await addPiecesBatch([item.input]);
-    URL.revokeObjectURL(item.previewUrl);
-    setQuarantined((current) => {
-      const list = (current[item.rowKey] ?? []).filter((entry) => entry.id !== item.id);
-      const next = { ...current };
-      if (list.length > 0) next[item.rowKey] = list;
-      else delete next[item.rowKey];
-      return next;
-    });
-    if (saved) toast.success(`Restored ${saved.title}.`);
+    try {
+      const [saved] = await addPiecesBatch([item.input]);
+      if (!saved && !getCabinetSnapshot().pieces.some(p => p.shelfId === item.input.shelfId &&
+        p.imageUrl === item.input.imageUrl && p.sourcePage === item.input.sourcePage)) {
+        throw new Error("Could not confirm restoration. Original retained.");
+      }
+      // Commit the original to the cabinet before removing its quarantine copy.
+      await releasePage(item.id);
+      URL.revokeObjectURL(item.previewUrl);
+      heldUrls.current.delete(item.previewUrl);
+      setQuarantined(current => ({
+        ...current, [item.rowKey]: (current[item.rowKey] ?? []).filter(entry => entry.id !== item.id),
+      }));
+      toast.success(`Restored ${item.input.title}.`);
+    } catch (err) {
+      toast.error(errorMessage(err, "Could not restore page."));
+    }
   }
 
   async function processChapterPage(
@@ -558,33 +600,40 @@ export function CabinetApp() {
     shelfId: string,
     seriesName: string,
     existingImageUrls: Set<string>,
+    job: ChapterJob,
     edgeHashes: Map<string, { pieceId: string | null; chapterKey: string }>,
     edgeDHashes: Map<string, { pieceId: string | null; chapterKey: string }>,
     recurringCreditHashes: Set<string>,
     recurringCreditDHashes: Set<string>,
     signal: AbortSignal,
-  ): Promise<{ saved: number; creditsDropped: number; failedImages: number }> {
+  ): Promise<{ saved: number; creditsDropped: number }> {
     const chapNum = chapterNumber(page.pageUrl, page.title);
     const chapKey = chapterId(page.pageUrl, page.title) || page.pageUrl;
     const rowKey = `${shelfId}\n${chapKey}`;
-    const label = chapNum !== null ? `Chapter ${chapNum}` : chapterLabelFromUrl(page.pageUrl);
-    const candidates = page.images.filter(
-      (image) =>
-        isChapterImage(image) &&
-        !dismissedRef.current.has(image.url) &&
-        !existingImageUrls.has(image.url),
-    );
-    if (candidates.length === 0) return { saved: 0, creditsDropped: 0, failedImages: 0 };
+    const label = chapterLabel(page.pageUrl, page.title) ?? chapterLabelFromUrl(page.pageUrl);
+    // Keep positions from the original inventory when retrying only missing pages.
+    const inventory = [...new Map(page.images.filter(isChapterImage).map(image => [image.url, image])).values()];
+    const positions = new Map(inventory.map((image, index) => [image.url, index]));
+    const candidates = inventory.filter(image =>
+      !dismissedRef.current.has(image.url) && !existingImageUrls.has(image.url));
+    job.label = label;
+    const expected = inventory.map(image => image.url);
+    // A truncated rediscovery must not erase an outstanding gap.
+    if (job.expected.some(url => !existingImageUrls.has(url) && !positions.has(url))) {
+      throw new Error("Source inventory changed. Recheck missing pages before importing this revision.");
+    }
+    job.expected = expected;
+    job.missing = expected.filter(url => !existingImageUrls.has(url));
+    await saveJobs([job]);
+    if (!candidates.length) return { saved: 0, creditsDropped: 0 };
 
     const total = candidates.length;
     let received = 0;
     let totalSaved = 0;
     let creditsDropped = 0;
-    let failedImages = 0;
     let pendingBatch: PieceInput[] = [];
     let flushChain: Promise<void> = Promise.resolve();
-    const newEdgeUrls = new Map<string, { sha: string; dhash: string }>();
-    const duplicatePieceIds: string[] = [];
+    let writeError: unknown;
     const edgeTasks: Promise<void>[] = [];
 
     const setRowProgress = (done: number) => {
@@ -606,41 +655,11 @@ export function CabinetApp() {
     const flushBatch = (items: PieceInput[]) => {
       if (items.length === 0) return;
       flushChain = flushChain.then(async () => {
-        const filtered = items.filter((item) => {
-          const info = newEdgeUrls.get(item.imageUrl);
-          if (!info) return true;
-          if (info.sha && recurringCreditHashes.has(info.sha)) return false;
-          if (info.dhash && matchesAnyDHash(info.dhash, recurringCreditDHashes)) return false;
-          return true;
-        });
-        if (filtered.length === 0) return;
-        const saved = await addPiecesBatch(filtered);
-        const lateDupIds: string[] = [];
-        for (const piece of saved) {
-          if (piece.imageUrl) existingImageUrls.add(piece.imageUrl);
-          const info = newEdgeUrls.get(piece.imageUrl);
-          if (!info) continue;
-          if (
-            (info.sha && recurringCreditHashes.has(info.sha)) ||
-            (info.dhash && matchesAnyDHash(info.dhash, recurringCreditDHashes))
-          ) {
-            lateDupIds.push(piece.id);
-            continue;
-          }
-          if (info.sha) {
-            const entry = edgeHashes.get(info.sha);
-            if (entry && entry.chapterKey === chapKey) entry.pieceId = piece.id;
-          }
-          if (info.dhash) {
-            const dEntry = edgeDHashes.get(info.dhash);
-            if (dEntry && dEntry.chapterKey === chapKey) dEntry.pieceId = piece.id;
-          }
-        }
-        if (lateDupIds.length > 0) {
-          await removePieces(lateDupIds);
-        }
-        totalSaved += saved.length - lateDupIds.length;
-      });
+        if (writeError) return;
+        const saved = await addPiecesBatch(items);
+        for (const piece of saved) existingImageUrls.add(piece.imageUrl);
+        totalSaved += saved.length;
+      }).catch(error => { writeError = error; });
     };
 
     const handleFrame = async (index: number, image: GatheredImage, bytes: Uint8Array, mime: string) => {
@@ -649,8 +668,8 @@ export function CabinetApp() {
 
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
-      let blob = new Blob([copy], { type: mime });
-      let finalMime = mime;
+      const blob = new Blob([copy], { type: mime });
+      const finalMime = mime;
       const rawDims = imageDimensions(bytes);
       let width = rawDims?.width ?? 0;
       let height = rawDims?.height ?? 0;
@@ -677,7 +696,11 @@ export function CabinetApp() {
         };
       };
 
-      const isEdge = index === 0 || index >= total - 4;
+      const quarantine = async (reason: string, input: PieceInput) => {
+        await addQuarantined(rowKey, reason, input);
+        existingImageUrls.add(input.imageUrl);
+      };
+      const isEdge = index === 0 || index >= inventory.length - 4;
       if (isEdge) {
         let light = 0;
         let strip = 0;
@@ -695,7 +718,7 @@ export function CabinetApp() {
         if (stopImport.current || signal.aborted) return;
         if (width > 0 && height > 0 && isCreditInsert(width, height, image.alt, light, strip, brand)) {
           creditsDropped += 1;
-          addQuarantined(rowKey, creditReason(width, height, light, strip, brand), buildPieceInput());
+          await quarantine(creditReason(width, height, light, strip, brand), buildPieceInput());
           return;
         }
         const sha = await sha256Hex(bytes);
@@ -703,16 +726,15 @@ export function CabinetApp() {
         if (sha) {
           if (recurringCreditHashes.has(sha)) {
             creditsDropped += 1;
-            addQuarantined(rowKey, "recurring credit", buildPieceInput());
+            await quarantine("recurring credit", buildPieceInput());
             return;
           }
           const prior = edgeHashes.get(sha);
           if (prior && prior.chapterKey !== chapKey) {
             recurringCreditHashes.add(sha);
-            if (prior.pieceId) duplicatePieceIds.push(prior.pieceId);
             edgeHashes.delete(sha);
             creditsDropped += 1;
-            addQuarantined(rowKey, "recurring credit", buildPieceInput());
+            await quarantine("recurring credit", buildPieceInput());
             return;
           }
           if (!prior) edgeHashes.set(sha, { pieceId: null, chapterKey: chapKey });
@@ -727,14 +749,14 @@ export function CabinetApp() {
         }
         if (stopImport.current || signal.aborted) return;
         if (dhash) {
-          if (matchesAnyDHash(dhash, blockedHashesRef.current)) {
+          if (matchesAnyDHash(dhash, blockedHashesRef.current[shelfId] ?? [])) {
             creditsDropped += 1;
-            addQuarantined(rowKey, "blocked hash", buildPieceInput());
+            await quarantine("blocked hash", buildPieceInput());
             return;
           }
           if (matchesAnyDHash(dhash, recurringCreditDHashes)) {
             creditsDropped += 1;
-            addQuarantined(rowKey, "similar credit", buildPieceInput());
+            await quarantine("similar credit", buildPieceInput());
             return;
           }
           const priorD = [...edgeDHashes.entries()].find(
@@ -742,32 +764,19 @@ export function CabinetApp() {
               info.chapterKey !== chapKey && matchesAnyDHash(dhash, [existingHash]),
           );
           if (priorD) {
-            const [matchedHash, priorInfo] = priorD;
+            const [matchedHash] = priorD;
             recurringCreditDHashes.add(matchedHash);
             recurringCreditDHashes.add(dhash);
-            if (priorInfo.pieceId) duplicatePieceIds.push(priorInfo.pieceId);
             edgeDHashes.delete(matchedHash);
             creditsDropped += 1;
-            addQuarantined(rowKey, "similar credit", buildPieceInput());
+            await quarantine("similar credit", buildPieceInput());
             return;
           }
           if (!edgeDHashes.has(dhash)) edgeDHashes.set(dhash, { pieceId: null, chapterKey: chapKey });
         }
-        if (sha || dhash) newEdgeUrls.set(image.url, { sha, dhash });
       }
 
-      if (Math.max(width, height) > LONG_EDGE) {
-        try {
-          const fitted = await fitPicture(blob, finalMime);
-          blob = fitted.blob;
-          finalMime = fitted.mime;
-          width = fitted.width;
-          height = fitted.height;
-        } catch {
-          // Keep original if canvas scaling fails.
-        }
-      }
-
+      // Preserve the acquired bytes. Generate resized derivatives only at export.
       if (stopImport.current || signal.aborted) return;
       pendingBatch.push(buildPieceInput());
 
@@ -779,8 +788,8 @@ export function CabinetApp() {
     };
 
     const enqueueFrame = (index: number, image: GatheredImage, bytes: Uint8Array, mime: string) => {
-      const task = handleFrame(index, image, bytes, mime).catch(() => {
-        failedImages += 1;
+      const task = handleFrame(positions.get(image.url) ?? index, image, bytes, mime).catch((error) => {
+        if (error instanceof DOMException && error.name === "QuotaExceededError") writeError = error;
       });
       edgeTasks.push(task);
     };
@@ -801,14 +810,15 @@ export function CabinetApp() {
         });
         if (response.ok && response.body) {
           streamed = true;
+          const receivedIndices = new Set<number>();
           for await (const frame of readImageFrames(response.body)) {
             if (stopImport.current || signal.aborted) break;
+            const image = candidates[frame.header.index];
+            if (!image || image.url !== frame.header.url || receivedIndices.has(frame.header.index)) continue;
+            receivedIndices.add(frame.header.index);
             received += 1;
             setRowProgress(received);
-            const image = candidates[frame.header.index];
-            if (!image) continue;
             if (frame.header.error || frame.bytes.length === 0) {
-              failedImages += 1;
               continue;
             }
             const mime = sniffImageMime(frame.bytes) ?? (frame.header.mime || "image/jpeg");
@@ -816,12 +826,7 @@ export function CabinetApp() {
           }
         }
       } catch {
-        if (signal.aborted || stopImport.current) {
-          return { saved: totalSaved, creditsDropped, failedImages };
-        }
-        if (streamed) {
-          // Stream failed midway; continue with whatever arrived.
-        }
+        // Reconcile against the full inventory after draining all accepted frames.
       }
 
       if (!streamed && !stopImport.current && !signal.aborted) {
@@ -840,7 +845,6 @@ export function CabinetApp() {
             } catch {
               received += 1;
               setRowProgress(received);
-              failedImages += 1;
             }
           }
         };
@@ -848,11 +852,6 @@ export function CabinetApp() {
       }
 
       await Promise.all(edgeTasks);
-      if (stopImport.current || signal.aborted) {
-        await flushChain;
-        return { saved: totalSaved, creditsDropped, failedImages };
-      }
-
       if (pendingBatch.length > 0) {
         const tail = pendingBatch;
         pendingBatch = [];
@@ -860,11 +859,9 @@ export function CabinetApp() {
       }
       await flushChain;
 
-      if (duplicatePieceIds.length > 0) {
-        await removePieces(duplicatePieceIds);
-      }
+      if (writeError) throw writeError;
 
-      return { saved: totalSaved, creditsDropped, failedImages };
+      return { saved: totalSaved, creditsDropped };
     } finally {
       clearRowProgress();
     }
@@ -874,7 +871,8 @@ export function CabinetApp() {
     const next = target.trim();
     if (!next && (!explicitQueue || explicitQueue.length === 0)) {
       toast.message("Paste a public chapter or gallery address first.");
-      document.getElementById("page-url")?.focus();
+      setShowImports(true);
+      requestAnimationFrame(() => document.getElementById("page-url")?.focus());
       return;
     }
 
@@ -930,16 +928,38 @@ export function CabinetApp() {
       const seedPage = firstPage ?? (await gatherPage({ data: { url: queue[0] ?? next } }));
       if (stopImport.current || abortController.signal.aborted) return;
 
-      const shelf = await ensureShelf(seriesTitle(seedPage.title || seedPage.host || "Series"));
+      const archive = await readImportArchive();
+      const previous = new Map(archive.jobs.map(job => [canonicalPage(job.url), job]));
+      const knownShelf = explicitQueue ? previous.get(canonicalPage(queue[0] ?? next))?.shelfId : undefined;
+      const shelf = getCabinetSnapshot().shelves.find(s => s.id === knownShelf)
+        ?? await ensureShelf(seriesTitle(seedPage.title || seedPage.host || "Series"));
       const livePieces = getCabinetSnapshot().pieces;
-      const existingChapterIds = new Set<string>();
-      const existingImageUrls = new Set<string>();
-      for (const piece of livePieces) {
+      const placements = new Map<string, Set<string>>();
+      const atSource = (url: string) => {
+        const key = canonicalPage(url);
+        if (!placements.has(key)) placements.set(key, new Set());
+        return placements.get(key)!;
+      };
+      for (const piece of [...livePieces, ...archive.quarantine.map(page => page.input)]) {
         if (piece.shelfId !== shelf.id) continue;
-        if (piece.imageUrl) existingImageUrls.add(piece.imageUrl);
-        const key = storedChapterId(piece);
-        if (key) existingChapterIds.add(key);
+        if (piece.imageUrl) atSource(piece.sourcePage).add(piece.imageUrl);
+        for (const original of piece.originals ?? []) atSource(original.sourcePage).add(original.imageUrl);
       }
+      queue = [...new Map(queue.map(url => [canonicalPage(url), url])).values()];
+      const plans = new Map<string, ChapterJob>();
+      for (const address of queue) {
+        const key = canonicalPage(address);
+        const prior = previous.get(key);
+        if (prior && prior.shelfId === shelf.id && isCovered(prior, atSource(key))) continue;
+        // Never infer completion from one saved page or an older unverified library.
+        plans.set(key, {
+          url: prior?.url ?? address, shelfId: shelf.id, label: prior?.label ?? chapterLabel(address) ?? chapterLabelFromUrl(address),
+          expected: prior?.expected ?? [], missing: prior?.missing ?? [],
+          state: "pending", reason: "Interrupted or awaiting import",
+        });
+      }
+      await saveJobs([...plans.values()]);
+      if (abortController.signal.aborted) return;
 
       const prefetched = new Map<string, Promise<GatherResult>>();
       const seedKey = canonicalPage(seedPage.pageUrl);
@@ -951,22 +971,18 @@ export function CabinetApp() {
           if (!targetUrl) continue;
           const key = canonicalPage(targetUrl);
           if (prefetched.has(key)) continue;
-          const chapKey = chapterId(targetUrl);
-          if (chapKey && existingChapterIds.has(chapKey)) continue;
-          prefetched.set(
-            key,
-            gatherPage({ data: { url: targetUrl } }).catch((err) => {
-              prefetched.delete(key);
-              throw err;
-            }),
-          );
+          if (!plans.has(key)) continue;
+          const task = gatherPage({ data: { url: targetUrl } });
+          // Catch before the worker awaits a rejected prefetch.
+          void task.catch(() => prefetched.delete(key));
+          prefetched.set(key, task);
         }
       };
 
       const updateSummaryLine = () => {
         setImportStatus(`Importing (${chaptersProcessed}/${queue.length})`);
         setImportDetail(
-          `${chaptersSaved} chapters · ${totalSaved} pages saved${totalDropped > 0 ? ` · ${totalDropped} credits dropped` : ""}${skippedExisting > 0 ? ` · ${skippedExisting} already saved` : ""}`,
+          `${chaptersSaved} chapters · ${totalSaved} pages saved${totalDropped > 0 ? ` · ${totalDropped} held for review` : ""}${skippedExisting > 0 ? ` · ${skippedExisting} already saved` : ""}`,
         );
       };
 
@@ -1025,11 +1041,9 @@ export function CabinetApp() {
           const pageUrl = queue[index];
           if (!pageUrl) continue;
 
-          const chapNum = chapterNumber(pageUrl);
-          const label = chapNum !== null ? `Chapter ${chapNum}` : chapterLabelFromUrl(pageUrl);
-          const chapKey = chapterId(pageUrl);
-
-          if (index > 0 && chapKey && existingChapterIds.has(chapKey)) {
+          const label = chapterLabel(pageUrl) ?? chapterLabelFromUrl(pageUrl);
+          const job = plans.get(canonicalPage(pageUrl));
+          if (!job) {
             skippedExisting += 1;
             chaptersProcessed += 1;
             updateSummaryLine();
@@ -1064,52 +1078,50 @@ export function CabinetApp() {
           if (stopImport.current || abortController.signal.aborted) break;
           if (!page) {
             chaptersProcessed += 1;
-            failures.push({ url: pageUrl, label, reason: errorMessage(lastError, "Could not read chapter.") });
+            job.label = label;
+            job.reason = errorMessage(lastError, "Could not read chapter.");
+            job.state = "unverified";
+            await saveJobs([job]);
+            failures.push(job);
             updateSummaryLine();
             continue;
           }
 
-          const result = await processChapterPage(
-            page,
-            shelf.id,
-            shelf.name,
-            existingImageUrls,
-            edgeHashes,
-            edgeDHashes,
-            recurringCreditHashes,
-            recurringCreditDHashes,
-            abortController.signal,
-          );
+          const accounted = atSource(page.pageUrl);
+          let outcome: ChapterJob;
+          try {
+            const result = await processChapterPage(
+              page, shelf.id, shelf.name, accounted, job, edgeHashes, edgeDHashes,
+              recurringCreditHashes, recurringCreditDHashes, abortController.signal,
+            );
+            totalSaved += result.saved;
+            totalDropped += result.creditsDropped;
+            if (result.saved > 0) chaptersSaved += 1;
+            outcome = reconcileChapter(job, accounted);
+          } catch (error) {
+            outcome = { ...job, state: "incomplete", reason: errorMessage(error, "Could not save chapter.") };
+          }
+          await saveJobs([outcome]);
+          if (outcome.state !== "complete") failures.push(outcome);
           chaptersProcessed += 1;
-          totalSaved += result.saved;
-          totalDropped += result.creditsDropped;
-          if (result.saved > 0) {
-            chaptersSaved += 1;
-            if (chapKey) existingChapterIds.add(chapKey);
-          } else if (chapKey && existingChapterIds.has(chapKey)) {
-            skippedExisting += 1;
-          }
-          if (result.failedImages > 0 && result.saved === 0 && !stopImport.current) {
-            failures.push({ url: pageUrl, label, reason: `${result.failedImages} images failed to download.` });
-          }
           updateSummaryLine();
         }
       };
 
       const workers = Math.min(CHAPTER_CONCURRENCY, queue.length);
-      await Promise.all(Array.from({ length: workers }, () => chapterWorker()));
-
-      setFailedChapters(failures);
+      const results = await Promise.allSettled(Array.from({ length: workers }, () => chapterWorker()));
+      for (const result of results) if (result.status === "rejected") throw result.reason;
       const summaryParts = [
         `Saved ${totalSaved} pages across ${chaptersSaved} chapter${chaptersSaved === 1 ? "" : "s"}`,
       ];
       if (skippedExisting > 0) summaryParts.push(`${skippedExisting} already saved`);
-      if (totalDropped > 0) summaryParts.push(`${totalDropped} credits dropped`);
+      if (totalDropped > 0) summaryParts.push(`${totalDropped} held for review`);
       if (failures.length > 0) summaryParts.push(`${failures.length} failed`);
       const summary = `${summaryParts.join(" · ")}.`;
-      setImportStatus(stopImport.current ? "Import stopped" : "Import finished");
+      setImportStatus(stopImport.current ? "Import stopped" : failures.length ? "Import incomplete" : "Import finished");
       setImportDetail(summary);
-      toast.success(summary);
+      if (failures.length || stopImport.current) toast.warning(summary);
+      else toast.success(summary);
     } catch (error) {
       if (!stopImport.current) {
         const msg = errorMessage(error, "Could not import that address.");
@@ -1118,6 +1130,12 @@ export function CabinetApp() {
         toast.error(msg);
       }
     } finally {
+      try {
+        const { jobs } = await readImportArchive();
+        setFailedChapters(jobs.filter(job => job.state !== "complete"));
+      } catch {
+        toast.error("Could not verify the import history.");
+      }
       importAbortRef.current = null;
       busy.current = false;
       activeUrl.current = "";
@@ -1135,7 +1153,7 @@ export function CabinetApp() {
 
   async function importFiles(files: File[]) {
     const accepted = files.filter((file) => LOCAL_TYPES.has(file.type) && file.size <= 12 * 1024 * 1024);
-    const skipped = files.length - accepted.length;
+    let skipped = files.length - accepted.length;
     if (accepted.length === 0) {
       toast.error(
         skipped
@@ -1147,7 +1165,9 @@ export function CabinetApp() {
     const inputs: PieceInput[] = [];
     for (const [index, file] of accepted.entries()) {
       try {
-        const fitted = await fitPicture(file, file.type);
+        const bitmap = await createImageBitmap(file);
+        const fitted = { width: bitmap.width, height: bitmap.height, mime: file.type, blob: file };
+        bitmap.close();
         inputs.push({
           shelfId: UNSORTED_ID,
           title: fileTitle(file.name) || `Page ${String(index + 1).padStart(3, "0")}`,
@@ -1164,7 +1184,7 @@ export function CabinetApp() {
           order: index,
         });
       } catch {
-        // Skip unreadable image.
+        skipped += 1;
       }
     }
     const saved = await addPiecesBatch(inputs);
@@ -1195,14 +1215,14 @@ export function CabinetApp() {
       const source = key.split("\n").slice(1).join("\n");
       const series = shelfNames.get(ordered[0]?.shelfId ?? "") || fallbackSeries;
       const number = chapterNumber(source, ordered[0]?.title ?? "");
-      const folder = chapterFolder(number, chapterLabelFromUrl(source));
+      const folder = chapterFolder(number, chapterLabel(source, ordered[0]?.title) ?? chapterLabelFromUrl(source));
       const manifestPages: ManifestPage[] = [];
 
       for (let index = 0; index < ordered.length; index += 1) {
         const piece = ordered[index];
         if (!piece) continue;
         const blob = pieceBlob(piece.id);
-        if (!blob) continue;
+        if (!blob) throw new Error("Stored image missing. Repair this chapter before exporting.");
         const relPath = archivePath(series, folder, pageFile(index, piece.mime));
         files.push({ name: relPath, blob });
         let sha256 = "";
@@ -1263,15 +1283,20 @@ export function CabinetApp() {
   }
 
   async function openSave(list: Piece[], label: string) {
-    const files = await archiveFilesForPieces(list, "Vitrine");
+    let files: NamedFile[];
+    try {
+      files = await archiveFilesForPieces(list, "Vitrine");
+      if (new Set(files.map(f=>f.name.toLowerCase())).size !== files.length)
+        throw new Error("Duplicate output paths. Save these chapters individually.");
+    } catch(error) {
+      toast.error(errorMessage(error,"Could not prepare export."));
+      return;
+    }
     if (files.length === 0) {
       toast.error("Those pictures are not in this browser anymore.");
       return;
     }
-    const exported = new Set(progress.exported);
-    for (const piece of list) exported.add(piece.id);
-    remember({ ...progress, exported: [...exported] });
-    setHandoff({ label, files });
+    setHandoff({ label, files, ids: list.map(p => p.id) });
 
     if (window.parent === window) return;
     const popup = window.open(appPath("/save"), "vitrine-save", "popup,width=440,height=720");
@@ -1318,7 +1343,7 @@ export function CabinetApp() {
       for (const item of chapters) {
         for (const piece of item.pieces) {
           const blob = pieceBlob(piece.id);
-          if (!blob) continue;
+          if (!blob) throw new Error("Stored image missing. Repair this chapter before exporting.");
           pages.push({
             bytes: new Uint8Array(await blob.arrayBuffer()),
             mime: blob.type || piece.mime || "image/jpeg",
@@ -1393,17 +1418,14 @@ export function CabinetApp() {
     try {
       const page = await gatherPage({ data: { url: latest.sourcePage } });
       const menu = chapterQueue(page.pageUrl, page.follow);
+      if (!menu.length) {
+        toast.message("Could not verify updates. No other releases were identified on this page.");
+        return;
+      }
       if (mode === "new") {
-        const savedNumbers = new Set(
-          series.chapters.flatMap((ch) => (ch.number !== null ? [ch.number] : [])),
-        );
-        const maxSaved = savedNumbers.size > 0 ? Math.max(...savedNumbers) : 0;
-        const newer = menu.filter((entry) => {
-          const num = chapterNumber(entry);
-          return num !== null && num > maxSaved && !savedNumbers.has(num);
-        });
+        const newer = newReleases(menu, series.chapters);
         if (newer.length === 0) {
-          toast.message("Up to date — no newer chapters found.");
+          toast.message("No newer releases found among the chapters listed on this page.");
           return;
         }
         void runImport(newer[0] ?? "", newer);
@@ -1455,13 +1477,13 @@ export function CabinetApp() {
           width: stitched.width,
           height: stitched.height,
           mime: stitched.mime,
+          originals: [{ ...top, blob: topBlob }, { ...bottom, blob: bottomBlob }],
           blob: stitched.blob,
           order: top.order,
         });
       }
       if (inputs.length === 0) return;
-      await removePieces(removeIds);
-      const created = await addPiecesBatch(inputs);
+      const created = await addPiecesBatch(inputs, removeIds);
       undoStack.current.push({ rows: undoRows, removeIds: created.map((piece) => piece.id) });
       setUndoCount(undoStack.current.length);
       setPickedPages(new Set());
@@ -1490,12 +1512,8 @@ export function CabinetApp() {
       toast.message("Could not compute a visual hash for those pages.");
       return;
     }
-    const mergedBlocked = [...new Set([...blockedHashesRef.current, ...newHashes])];
-    setBlockedHashes(mergedBlocked);
-    writeBlockedHashes(mergedBlocked);
-
     // Find all visually matching edge pages across every chapter in this series.
-    const series = seriesList.find((s) => s.shelfId === shelfId);
+    const series = fullLibrary.find((s) => s.shelfId === shelfId);
     const matchIds = new Set<string>(ids);
     if (series) {
       for (const ch of series.chapters) {
@@ -1505,7 +1523,7 @@ export function CabinetApp() {
         const edgeIdx = new Set<number>();
         if (chPieces.length > 0) edgeIdx.add(0);
         if (chPieces.length > 1) edgeIdx.add(chPieces.length - 1);
-        if (chPieces.length > 2) edgeIdx.add(chPieces.length - 2);
+        for (let k = 2; k <= Math.min(4, chPieces.length); k++) edgeIdx.add(chPieces.length - k);
         for (const idx of edgeIdx) {
           const piece = chPieces[idx];
           if (!piece || matchIds.has(piece.id)) continue;
@@ -1522,7 +1540,24 @@ export function CabinetApp() {
         }
       }
     }
-    await deletePiecesByIds([...matchIds], `${matchIds.size} matching page${matchIds.size === 1 ? "" : "s"}`);
+    if (!window.confirm("Hold " + matchIds.size + " matching pages for review in this series? You can restore them later.")) return;
+    try {
+      for (const id of matchIds) {
+        const piece = pieceById.get(id);
+        const blob = pieceBlob(id);
+        const ch = series?.chapters.find(c => c.pieces.some(p => p.id === id));
+        if (!piece || !blob || !ch) throw Error("Missing original. Kept existing pages.");
+        await addQuarantined(ch.key, "Series rule", {...piece,blob});
+      }
+      await removePieces([...matchIds]);
+      const rules = blockedHashesRef.current;
+      const merged = {...rules, [shelfId]: [...new Set([...(rules[shelfId] ?? []),...newHashes])]};
+      setBlockedHashes(merged);
+      writeBlockedHashes(merged);
+      setPickedPages(new Set());
+      toast.success("Matching pages held for review.");
+    } catch (e) { toast.error(errorMessage(e,"Could not hold pages.")); }
+
   }
 
   async function deletePiecesByIds(ids: string[], label: string, rememberDismissed = true) {
@@ -1559,11 +1594,8 @@ export function CabinetApp() {
       toast.message("Nothing to undo.");
       return;
     }
-    if (entry.removeIds && entry.removeIds.length > 0) {
-      await removePieces(entry.removeIds);
-    }
+    await restorePieces(entry.rows, entry.removeIds);
     unmarkDismissed(entry.rows.map((row) => row.piece.imageUrl));
-    await restorePieces(entry.rows);
     toast.success(`Restored ${entry.rows.length} page${entry.rows.length === 1 ? "" : "s"}.`);
   }
 
@@ -1600,7 +1632,7 @@ export function CabinetApp() {
   }
 
   function openChapterReader(chapter: Chapter) {
-    const firstUnread = chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
+    const firstUnread = (query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === progress.page[chapter.key]) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
     if (!firstUnread) return;
     setReadingChapterKey(chapter.key);
     setCursorPieceId(firstUnread.id);
@@ -1608,10 +1640,11 @@ export function CabinetApp() {
 
   function stepReaderChapter(delta: number) {
     if (!readingChapter) return;
-    const index = allChapters.findIndex((item) => item.key === readingChapter.key);
-    const next = allChapters[index + delta];
+    const siblings = readingOrder.filter(c => c.shelfId === readingChapter.shelfId);
+    const index = siblings.findIndex((item) => item.key === readingChapter.key);
+    const next = siblings[index + delta];
     if (!next) {
-      setReadingChapterKey(null);
+      toast.message(delta > 0 ? "End of this series" : "First chapter of this series");
       return;
     }
     openChapterReader(next);
@@ -1639,7 +1672,7 @@ export function CabinetApp() {
       if (handoff) return setHandoff(null);
       if (readingChapterKey) return setReadingChapterKey(null);
       if (pickedPages.size > 0) return setPickedPages(new Set());
-      if (query) return setQuery("");
+      if (query) { setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); return setQuery(""); }
       return;
     }
     if (command.id === "help") return setKeysOpen((open) => !open);
@@ -1717,6 +1750,26 @@ export function CabinetApp() {
   const inspectorList = readingChapter ? readingPieces : expandedPieces;
   const inspectorIdx = openPiece ? inspectorList.findIndex((piece) => piece.id === openPiece.id) : -1;
 
+  const showImportPanel = showImports || importing || cabinet.pieces.length === 0;
+  const browsing = !query.trim() && !edgeReviewShelfId;
+  const detail = browsing ? seriesList.find((item) => item.shelfId === activeShelf) : undefined;
+  const exportPieces = detail ? selectedPiecesForExport.filter((piece) => piece.shelfId === detail.shelfId) : selectedPiecesForExport;
+  const showGallery = browsing && gallery && !detail;
+  const spotlight = continuePiece && allChapters.find((entry) =>
+    entry.pieces.some((piece) => piece.id === continuePiece.id)
+  );
+  const featuredSeries = seriesList.find((item) => item.shelfId === spotlight?.shelfId);
+  function changeView(grid: boolean, shelf: string | null = null) {
+    setGallery(grid);
+    setActiveShelf(shelf);
+    setEdgeReviewShelfId(null);
+    setExpandedChapter(null);
+    setPickedPages(new Set());
+    setQuery("");
+    setSelectedChapters(new Set());
+    if (shelf) requestAnimationFrame(() => document.getElementById("vt-library")?.scrollIntoView());
+  }
+
   function onSubmitImport(event: FormEvent) {
     event.preventDefault();
     void runImport(url);
@@ -1757,36 +1810,42 @@ export function CabinetApp() {
         }
       }}
     >
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line bg-surface px-4 md:px-6">
-        <div className="flex items-baseline gap-3">
-          <h1 className="font-display text-xl font-semibold tracking-tight">Vitrine</h1>
-          {cabinet.pieces.length > 0 ? (
-            <p className="text-sm text-muted tabular-nums">
-              {allChapters.length} chapter{allChapters.length === 1 ? "" : "s"} · {cabinet.pieces.length} pages
-              {totalBytes > 0 ? ` · ${formatBytes(totalBytes)}` : ""}
+      <header className="vt-masthead" hidden={!!readingChapter}>
+        <div className="vt-mast-inner">
+          <h1>
+            <button type="button" className="vt-name" aria-label="Vitrine library" onClick={() => changeView(true)}>
+              Vitrine <LibraryBig aria-hidden="true" />
+            </button>
+          </h1>
+          {cabinet.pieces.length > 0 && (
+            <p className="hidden text-sm text-muted tabular-nums lg:block">
+              {cabinet.pieces.length} pages · {formatBytes(totalBytes)}
             </p>
-          ) : null}
-        </div>
-        <div className="flex items-center gap-3">
-          {undoCount > 0 ? (
-            <Button tone="quiet" onClick={() => void undoDelete()}>
-              <RotateCcw className="size-4" />
-              Undo
-            </Button>
-          ) : null}
-          <button
-            type="button"
-            className="text-sm text-muted hover:text-fg"
-            onClick={() => setKeysOpen(true)}
-          >
-            Keys
-          </button>
+          )}
+          <div className="vt-tools">
+            {undoCount > 0 && (
+              <button type="button" aria-label="Undo" title="Undo" onClick={() => void undoDelete()}>
+                <RotateCcw size={18} />
+              </button>
+            )}
+            <BackupPanel disabled={importing || stitching} />
+            <button type="button" aria-label="Keys" title="Keyboard shortcuts" onClick={() => setKeysOpen(true)}>
+              <Keyboard size={19}/>
+            </button>
+            <AppearancePicker />
+            {cabinet.pieces.length > 0 && !importing && (
+              <button type="button" className="vt-add" aria-expanded={showImports} aria-controls="vt-import"
+                onClick={() => { setShowImports(!showImports); setConfirmClearAll(false); }}>
+                {showImports ? <X size={16}/> : <Plus size={16}/>} {showImports ? "Close" : "Add titles"}
+              </button>
+            )}
+          </div>
         </div>
       </header>
-
-      <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-5 md:px-6">
+      <main className={readingChapter ? "flex w-full flex-1 flex-col" : "vt-main"}>
         {!readingChapter ? (
-          <section className="flex flex-col gap-3 rounded-lg border border-line bg-surface p-4">
+          <section id="vt-import" hidden={!showImportPanel} className="flex flex-col gap-3 border border-line bg-surface p-4">
+            {cabinet.pieces.length === 0 && <h2 className="vt-heading">Start your collection</h2>}
             <form onSubmit={onSubmitImport} className="flex flex-col gap-3 sm:flex-row sm:items-center">
               <label className="sr-only" htmlFor="page-url">
                 Chapter or gallery address
@@ -1797,7 +1856,7 @@ export function CabinetApp() {
                 onChange={(event) => setUrl(event.target.value)}
                 placeholder="Paste chapter address (e.g. https://site.com/comic/series-chapter-10/)"
                 inputMode="url"
-                className="h-11 min-w-0 flex-1 rounded-md border border-line bg-raised px-3 text-base text-fg placeholder:text-muted"
+                className="h-11 min-w-0 sm:flex-1 rounded-md border border-line bg-raised px-3 text-base text-fg placeholder:text-muted"
               />
               <div className="flex items-center gap-1.5">
                 <label className="sr-only" htmlFor="from-chapter">
@@ -1806,8 +1865,9 @@ export function CabinetApp() {
                 <input
                   id="from-chapter"
                   type="number"
-                  min={1}
-                  inputMode="numeric"
+                  min={0}
+                  step="any"
+                  inputMode="decimal"
                   value={fromChapter}
                   onChange={(event) => setFromChapter(event.target.value)}
                   placeholder="From"
@@ -1820,8 +1880,9 @@ export function CabinetApp() {
                 <input
                   id="to-chapter"
                   type="number"
-                  min={1}
-                  inputMode="numeric"
+                  min={0}
+                  step="any"
+                  inputMode="decimal"
                   value={toChapter}
                   onChange={(event) => setToChapter(event.target.value)}
                   placeholder="To"
@@ -1852,7 +1913,7 @@ export function CabinetApp() {
                   <ImagePlus className="size-4" />
                   Files
                 </Button>
-                {cabinet.pieces.length > 0 ? (
+                {!importing && (cabinet.pieces.length > 0 || failedChapters.length > 0 || Object.values(quarantined).some(rows => rows.length)) ? (
                   confirmClearAll ? (
                     <>
                       <Button
@@ -1865,7 +1926,6 @@ export function CabinetApp() {
                           setQueueCount(0);
                           setConfirmClearAll(false);
                           dismissedRef.current.clear();
-                          clearAllQuarantined();
                           undoStack.current = [];
                           setUndoCount(0);
                           setSelectedChapters(new Set());
@@ -1875,7 +1935,7 @@ export function CabinetApp() {
                           setFailedChapters([]);
                           setImportStatus("");
                           setImportDetail("");
-                          void clearAllPieces().then(() => toast.success("Cleared cabinet."));
+                          void clearAllPieces().then(clearAllQuarantined).then(() => toast.success("Cleared cabinet.")).catch(error => toast.error(errorMessage(error, "Could not finish clearing the cabinet.")));
                         }}
                       >
                         Confirm clear
@@ -1913,19 +1973,6 @@ export function CabinetApp() {
                     : "Imports from this chapter through the end of the series, skipping credits and saved chapters."}
                   {queueCount > 0 ? ` (${queueCount} queued)` : ""}
                 </p>
-                {failedChapters.length > 0 && !importing ? (
-                  <Button
-                    tone="quiet"
-                    onClick={() =>
-                      void runImport(
-                        failedChapters[0]?.url ?? "",
-                        failedChapters.map((item) => item.url),
-                      )
-                    }
-                  >
-                    Retry {failedChapters.length} failed
-                  </Button>
-                ) : null}
               </div>
               {Object.keys(activeChapters).length > 0 ? (
                 <p className="text-xs text-brass tabular-nums">
@@ -1940,9 +1987,56 @@ export function CabinetApp() {
           </section>
         ) : null}
 
+        {!readingChapter && !importing && failedChapters.length > 0 ? (
+          <section aria-label="Incomplete imports" className="rounded-md border border-line bg-raised p-4">
+            <h2 className="font-semibold">Incomplete imports ({failedChapters.length})</h2>
+            {[...new Set(failedChapters.map(job => job.shelfId))].map(id => {
+              const queue = failedChapters.filter(job => job.shelfId === id).map(job => job.url);
+              return queue.length > 1 ? (
+                <Button key={id} tone="quiet" onClick={() => void runImport(queue[0], queue)}>
+                  Resume {shelfNames.get(id)} ({queue.length})
+                </Button>
+              ) : null;
+            })}
+            <ul className="max-h-64 overflow-auto text-sm">
+              {failedChapters.map(job => (
+                <li key={job.url} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                  <span className="min-w-0 flex-1 break-words" title={job.url}>
+                    {shelfNames.get(job.shelfId)} / {job.label} · {job.reason}
+                  </span>
+                  <Button tone="quiet" onClick={() => void runImport(job.url, [job.url])}>Retry</Button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+        {!readingChapter && !importing && Object.values(quarantined).some(rows => rows.length) ? (
+          <details className="rounded-md border border-line p-3">
+            <summary className="cursor-pointer">Held for review ({Object.values(quarantined).flat().length})</summary>
+            <div className="mt-2 grid max-h-96 grid-cols-2 gap-2 overflow-auto sm:grid-cols-4 md:grid-cols-6">
+              {Object.values(quarantined).flat().map(entry => (
+                <div key={entry.id} className="flex flex-col gap-1 text-xs">
+                  <img loading="lazy" src={entry.previewUrl} alt={entry.input.title} className="aspect-[3/4] w-full object-contain" />
+                  <span>{shelfNames.get(entry.input.shelfId)} · {entry.input.title}</span>
+                  <span>{entry.reason}</span>
+                  <Button tone="quiet" onClick={() => void restoreQuarantined(entry)}>Restore</Button>
+                </div>
+              ))}
+            </div>
+          </details>
+        ) : null}
         {readingChapter && readingPieces.length > 0 ? (
           <ReadView
-            chapterLabel={readingChapter.number !== null ? `Chapter ${readingChapter.number}` : readingChapter.label}
+            key={readingChapter.shelfId}
+            seriesName={shelfNames.get(readingChapter.shelfId)}
+            chapterLabel={readingChapter.label}
+            onSeen={(id) => {
+              const current = progressRef.current;
+              if (current.seen.includes(id)) return;
+              const next = { ...current, seen: [...current.seen, id] };
+              progressRef.current = next;
+              remember(next);
+            }}
             pieces={readingPieces}
             cursorId={cursorPieceId}
             rtl={progress.rtl}
@@ -1971,25 +2065,40 @@ export function CabinetApp() {
             </p>
           </section>
         ) : (
-          <section className="flex flex-col gap-5">
-            {allChapters.length > 0 ? (
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <section className="flex min-w-0 flex-col gap-5">
+            {showGallery && spotlight && continuePiece && (
+              <ReadingSpotlight chapter={spotlight} pageId={continuePiece.id}
+                isResume={progress.history.includes(continuePiece.id)}
+                coverId={pieceById.get(covers[spotlight.shelfId])?.shelfId === spotlight.shelfId
+                  ? covers[spotlight.shelfId] : featuredSeries?.coverId}
+                onRead={() => {
+                  setReadingChapterKey(spotlight.key);
+                  setCursorPieceId(continuePiece.id);
+                }}/>
+            )}
+            <div className="vt-bar" id="vt-library">
+              {detail ? (
+                <button type="button" className="flex items-center gap-2 py-2" onClick={() => changeView(true)}>
+                  <ArrowLeft size={18}/> All series
+                </button>
+              ) : <h2 className="vt-heading">{query.trim() ? "Search results" : "My library"}</h2>}
+              {showGallery && seriesList.length > 1 && (
+                <select className="vt-sort" aria-label="Sort library" value={shelfOrder} onChange={(event) => setShelfOrder(event.target.value as ShelfOrder)}>
+                  <option value="recent">Recently read</option>
+                  <option value="title">Title</option>
+                  <option value="added">Recently added</option>
+                  <option value="unread">Unread pages</option>
+                </select>
+              )}
+              <div className="vt-modes">
+                <button type="button" aria-label="Gallery view" title="Gallery view" aria-pressed={showGallery} onClick={() => changeView(true)}><LayoutGrid size={19}/></button>
+                <button type="button" aria-label="List view" title="List view" aria-pressed={!showGallery && !detail} onClick={() => changeView(false)}><List size={21}/></button>
+              </div>
+            </div>
+            <div className="vt-actions">
+                {!showGallery && !edgeReviewShelfId && allChapters.length > 0 && (
                 <div className="flex flex-wrap items-center gap-2">
-                  {continuePiece ? (
-                    <Button
-                      onClick={() => {
-                        const target = allChapters.find((item) =>
-                          item.pieces.some((piece) => piece.id === continuePiece.id),
-                        );
-                        if (!target) return;
-                        setReadingChapterKey(target.key);
-                        setCursorPieceId(continuePiece.id);
-                      }}
-                    >
-                      <BookOpen className="size-4" />
-                      Continue
-                    </Button>
-                  ) : null}
+                  {!detail && (
                   <Button
                     tone="quiet"
                     onClick={() => {
@@ -2002,6 +2111,7 @@ export function CabinetApp() {
                   >
                     {selectedChapters.size === allChapters.length ? "Clear selection" : "Select all"}
                   </Button>
+                  )}
                   <Button
                     tone="quiet"
                     disabled={makingPdf || selectedChapters.size === 0}
@@ -2016,20 +2126,21 @@ export function CabinetApp() {
                   </Button>
                   <Button
                     tone="quiet"
-                    disabled={selectedPiecesForExport.length === 0}
+                    disabled={exportPieces.length === 0}
                     onClick={() =>
                       void openSave(
-                        selectedPiecesForExport,
+                        exportPieces,
                         selectedChapters.size > 0
                           ? `${selectedChapters.size} chapters`
-                          : seriesList[0]?.name || "Vitrine",
+                          : detail?.name || (seriesList.length === 1 ? seriesList[0]?.name : "Vitrine") || "Vitrine",
                       )
                     }
                   >
                     <FolderOutput className="size-4" />
-                    {selectedChapters.size > 0 ? `Save (${selectedChapters.size})` : "Save all"}
+                    {selectedChapters.size > 0 ? `Save (${selectedChapters.size})` : detail ? "Save series" : "Save all"}
                   </Button>
                 </div>
+                )}
                 <div className="relative w-full sm:w-64">
                   <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted" />
                   <label className="sr-only" htmlFor="search">
@@ -2038,7 +2149,7 @@ export function CabinetApp() {
                   <input
                     id="search"
                     value={query}
-                    onChange={(event) => setQuery(event.target.value)}
+                    onChange={(event) => { setQuery(event.target.value); setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); setEdgeReviewShelfId(null); }}
                     placeholder="Filter series or chapter"
                     className="h-11 w-full rounded-md border border-line bg-surface pr-9 pl-9 text-sm text-fg placeholder:text-muted"
                   />
@@ -2046,7 +2157,7 @@ export function CabinetApp() {
                     <button
                       type="button"
                       aria-label="Clear search"
-                      onClick={() => setQuery("")}
+                      onClick={() => { setQuery(""); setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); }}
                       className="absolute top-1/2 right-2 flex size-7 -translate-y-1/2 items-center justify-center text-muted hover:text-fg"
                     >
                       <X className="size-4" />
@@ -2054,32 +2165,37 @@ export function CabinetApp() {
                   ) : null}
                 </div>
               </div>
-            ) : null}
+            {query.trim() && seriesList.length === 0 && unsortedPieces.length === 0 && (
+              <p role="status" className="py-6 text-muted">No titles or pages match this search.</p>
+            )}
 
             {edgeReviewShelfId && seriesList.some((s) => s.shelfId === edgeReviewShelfId) ? (
               <EdgeReviewView
                 series={seriesList.find((s) => s.shelfId === edgeReviewShelfId)!}
                 pieceById={pieceById}
-                blockedCount={blockedHashes.length}
+                blockedCount={blockedHashes[edgeReviewShelfId]?.length ?? 0}
                 onBack={() => setEdgeReviewShelfId(null)}
                 onDelete={(ids, label) => void deletePiecesByIds(ids, label)}
                 onBlockAcrossSeries={(ids, shelfId) => void blockAcrossSeries(ids, shelfId)}
                 onClearBlocked={() => {
-                  setBlockedHashes([]);
-                  writeBlockedHashes([]);
+                  const next = {...blockedHashes, [edgeReviewShelfId]: []};
+                  setBlockedHashes(next);
+                  writeBlockedHashes(next);
                   toast.success("Cleared blocked credit hashes.");
                 }}
                 onInspect={(id) => setOpenPieceId(id)}
               />
             ) : (
-              seriesList.map((series) => {
+              showGallery ? <CoverGallery series={seriesList} progress={progress} order={shelfOrder} covers={covers}
+                onOpen={(id) => changeView(true, id)}/> :
+              (detail ? [detail] : seriesList).map((series) => {
                 const allSeriesSelected = series.chapters.every((item) => selectedChapters.has(item.key));
                 const totalSeriesPages = series.chapters.reduce((sum, item) => sum + item.pieces.length, 0);
                 return (
-                  <div key={series.shelfId} className="rounded-lg border border-line bg-surface">
+                  <div key={series.shelfId} className="vt-series border-y border-line">
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
                       <div>
-                        <h2 className="font-display text-xl font-semibold">{series.name}</h2>
+                        <h2 className="vt-heading">{series.name}</h2>
                         <p className="text-sm text-muted tabular-nums">
                           {series.chapters.length} chapter{series.chapters.length === 1 ? "" : "s"} · {totalSeriesPages}{" "}
                           pages
@@ -2134,15 +2250,15 @@ export function CabinetApp() {
                     {series.chapters.map((item) => {
                       const checked = selectedChapters.has(item.key);
                       const isExpanded = expandedChapter === item.key;
-                      const label = item.number !== null ? `Chapter ${item.number}` : item.label;
+                      const label = item.label;
                       const activeEntry = activeChapters[item.key];
                       const chosenInChapter = isExpanded
                         ? expandedPieces.filter((piece) => pickedPages.has(piece.id))
                         : [];
 
                       return (
-                        <li key={item.key} className="px-4">
-                          <div className="flex items-center gap-2 py-2">
+                        <li key={item.key}>
+                          <div className="vt-chapter" data-open={isExpanded}>
                             <button
                               type="button"
                               aria-pressed={checked}
@@ -2183,7 +2299,7 @@ export function CabinetApp() {
                                     downloading {activeEntry.received}/{activeEntry.total} ·
                                   </span>
                                 ) : null}
-                                {item.pieces.length} pages{item.unread > 0 ? ` · ${item.unread} left` : ""}
+                                {item.pieces.length} {item.pieces.length === 1 ? "page" : "pages"}{item.unread > 0 ? ` · ${item.unread} left` : ""}
                               </span>
                             </button>
 
@@ -2222,6 +2338,10 @@ export function CabinetApp() {
                             <div className="flex flex-col gap-3 border-t border-line/70 py-3">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex flex-wrap items-center gap-2">
+                                  <Button tone="quiet" disabled={chosenInChapter.length !== 1} onClick={() => chooseCover(series.shelfId, chosenInChapter[0]?.id)}>
+                                    Set cover
+                                  </Button>
+                                  {covers[series.shelfId] && <Button tone="quiet" onClick={() => chooseCover(series.shelfId)}>Reset cover</Button>}
                                   <Button
                                     tone="danger"
                                     disabled={chosenInChapter.length === 0}
@@ -2255,9 +2375,24 @@ export function CabinetApp() {
                                     <Ban className="size-4" />
                                     Block across series
                                   </Button>
+                                  {expandedPieces.some(p => p.originals?.length) && (
+                                    <Button tone="quiet" disabled={stitching || importing} onClick={async () => {
+                                      const joined = expandedPieces.filter(p => p.originals?.length);
+                                      const originals = joined.flatMap(p => p.originals ?? []);
+                                      if (originals.some(p => pieceById.has(p.id))) {
+                                        toast.error("An original was already restored. Check this chapter.");
+                                        return;
+                                      }
+                                      await restorePieces(originals.map(({blob,...piece})=>({piece,blob})), joined.map(p => p.id));
+                                      undoStack.current = undoStack.current.filter(e => !e.removeIds?.some(id => joined.some(p => p.id === id)));
+                                      setUndoCount(undoStack.current.length);
+                                      setPickedPages(new Set());
+                                      toast.success("Original pages restored.");
+                                    }}>Restore split originals</Button>
+                                  )}
                                   {(() => {
                                     const splitPairs = detectSplitPairs(expandedPieces);
-                                    if (splitPairs.length < 3) return null;
+                                    if (!splitPairs.length) return null;
                                     return (
                                       <Button
                                         tone="quiet"
@@ -2385,7 +2520,7 @@ export function CabinetApp() {
 
             {unsortedPieces.length > 0 ? (
               <div className="rounded-lg border border-line bg-surface p-4">
-                <div className="mb-3 flex items-center justify-between">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <h2 className="font-display text-lg font-semibold">Dropped files ({unsortedPieces.length})</h2>
                   <Button
                     tone="quiet"
@@ -2439,7 +2574,10 @@ export function CabinetApp() {
                 </button>
               </Dialog.Close>
             </div>
-            {handoff ? <SaveDesk label={handoff.label} files={handoff.files} framed={framed} /> : null}
+            {handoff ? <SaveDesk label={handoff.label} files={handoff.files} framed={framed} onWritten={() => {
+                const current = progressRef.current;
+                remember({ ...current, exported: [...new Set([...current.exported, ...handoff.ids])] });
+              }} /> : null}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
@@ -2464,112 +2602,6 @@ export function CabinetApp() {
       />
 
       <KeysSheet open={keysOpen} onClose={() => setKeysOpen(false)} />
-    </div>
-  );
-}
-
-function ReadView({
-  chapterLabel,
-  pieces,
-  cursorId,
-  rtl,
-  fit,
-  bookmarked,
-  onCursor,
-  onOpen,
-  onBack,
-  onPrevChapter,
-  onNextChapter,
-  onFit,
-  onDirection,
-  onBookmark,
-}: {
-  chapterLabel: string;
-  pieces: Piece[];
-  cursorId: string | null;
-  rtl: boolean;
-  fit: "width" | "height" | "page";
-  bookmarked: boolean;
-  onCursor: (id: string) => void;
-  onOpen: (id: string) => void;
-  onBack: () => void;
-  onPrevChapter: () => void;
-  onNextChapter: () => void;
-  onFit: (fit: "width" | "height" | "page") => void;
-  onDirection: () => void;
-  onBookmark: () => void;
-}) {
-  const found = pieces.findIndex((piece) => piece.id === cursorId);
-  const index = found < 0 ? 0 : found;
-  const piece = pieces[index];
-  if (!piece) return null;
-  const src = pieceObjectUrl(piece.id);
-  const go = (delta: number) => {
-    const next = pieces[index + delta];
-    if (next) onCursor(next.id);
-    else if (delta > 0) onNextChapter();
-    else if (delta < 0) onPrevChapter();
-  };
-  const fitClass =
-    fit === "width"
-      ? "w-full"
-      : fit === "height"
-        ? "max-h-stage w-auto"
-        : "mx-auto max-h-stage w-full object-contain";
-
-  return (
-    <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button tone="quiet" onClick={onBack}>
-            Library
-          </Button>
-          <span className="text-sm font-medium">{chapterLabel}</span>
-          <Button tone="quiet" onClick={() => go(-1)}>
-            {index <= 0 ? "Prev chapter" : "Previous"}
-          </Button>
-          <p className="text-sm text-muted tabular-nums">
-            {index + 1} of {pieces.length}
-          </p>
-          <Button tone="quiet" onClick={() => go(1)}>
-            {index >= pieces.length - 1 ? "Next chapter" : "Next"}
-          </Button>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            tone="quiet"
-            onClick={() => onFit(fit === "page" ? "width" : fit === "width" ? "height" : "page")}
-          >
-            {fit === "width" ? "Fit width" : fit === "height" ? "Fit height" : "Fit page"}
-          </Button>
-          <Button tone="quiet" onClick={onDirection}>
-            {rtl ? "Right to left" : "Left to right"}
-          </Button>
-          <Button tone={bookmarked ? "primary" : "quiet"} onClick={onBookmark}>
-            {bookmarked ? "Bookmarked" : "Bookmark"}
-          </Button>
-          <Button tone="quiet" onClick={() => onOpen(piece.id)}>
-            Inspect
-          </Button>
-        </div>
-      </div>
-
-      <div className="relative flex min-h-80 items-center justify-center rounded-lg bg-ink p-2">
-        {src ? <img src={src} alt={piece.title} className={fitClass} /> : <div className="h-80 bg-raised" />}
-        <button
-          type="button"
-          aria-label="Previous page"
-          className={`absolute inset-y-0 w-1/4 ${rtl ? "right-0" : "left-0"}`}
-          onClick={() => go(-1)}
-        />
-        <button
-          type="button"
-          aria-label="Next page"
-          className={`absolute inset-y-0 w-1/4 ${rtl ? "left-0" : "right-0"}`}
-          onClick={() => go(1)}
-        />
-      </div>
-      <p className="truncate text-sm text-muted">{piece.title}</p>
     </div>
   );
 }

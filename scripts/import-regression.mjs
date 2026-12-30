@@ -1,0 +1,225 @@
+// Run from the repository root after npm ci: node scripts/import-regression.mjs
+// Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+import { strict as assert } from "node:assert";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import tailwind from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { build } from "vite";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const dir = await mkdtemp(join(root, ".import-test-"));
+const origin = "https://vitrine.test";
+let browser;
+try {
+  await writeFile(
+    join(dir, "index.html"),
+    '<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="/entry.tsx"></script>',
+  );
+  await writeFile(
+    join(dir, "entry.tsx"),
+    `
+    import "../src/styles.css";
+    import {createRoot} from "react-dom/client";
+    import {CabinetApp} from "../src/components/cabinet/app";
+    createRoot(document.getElementById("root")!).render(<CabinetApp/>);
+  `,
+  );
+  await writeFile(
+    join(dir, "source.ts"),
+    `
+    export const gatherPage = async ({data}) => ({
+      pageUrl:data.url,host:"example.org",siteName:"Test",credit:"",title:"Ash Chapter 1",
+      images:Array.from({length:6},(_,i)=>({url:"https://example.org/ash/"+i+".png",alt:"Chapter 1 image "+(i+1),kind:"page"})),follow:[]
+    });
+  `,
+  );
+  await build({
+    root: dir,
+    logLevel: "error",
+    configFile: false,
+    plugins: [tailwind(), react()],
+    resolve: {
+      alias: {
+        "@/lib/gather.functions": join(dir, "source.ts"),
+        "@": join(root, "src"),
+      },
+    },
+  });
+  browser = await chromium.launch({
+    channel: process.env.VITRINE_BROWSER || "chrome",
+    headless: true,
+  });
+  for (const fault of ["error", "truncated"]) {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.setDefaultTimeout(10000);
+    // Serve only this build and the synthetic chapter stream. No live network.
+    await page.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (
+        url.origin !== origin ||
+        !(
+          url.pathname === "/" ||
+          /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname)
+        )
+      )
+        return route.abort();
+      return route.fulfill({
+        path: join(
+          dir,
+          "dist",
+          url.pathname === "/" ? "index.html" : url.pathname,
+        ),
+      });
+    });
+    await page.goto(origin);
+    const image = async (width, height) =>
+      Buffer.from(
+        await page.evaluate(
+          ([w, h]) => {
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.fillStyle = "#414141";
+            ctx.fillRect(0, 0, w, h);
+            return canvas.toDataURL().split(",")[1];
+          },
+          [width, height],
+        ),
+        "base64",
+      );
+    const ordinary = await image(880, 1300);
+    const credit = await image(1000, 1346);
+    const requests = [];
+    await page.route("**/api/chapter-stream", (route) => {
+      const { urls } = route.request().postDataJSON();
+      requests.push(urls);
+      const frames = urls.map((url, index) => {
+        const bad = fault === "error" && index === 2 && requests.length === 1;
+        const body = bad
+          ? Buffer.alloc(0)
+          : url.endsWith("/0.png")
+            ? credit
+            : ordinary;
+        const header = Buffer.from(
+          JSON.stringify({
+            index,
+            url,
+            mime: "image/png",
+            byteLength: body.length,
+            error: bad ? "Page unavailable" : undefined,
+          }),
+        );
+        const size = Buffer.alloc(4);
+        size.writeUInt32BE(header.length);
+        return Buffer.concat([size, header, body]);
+      });
+      const data = Buffer.concat(frames);
+      return route.fulfill({
+        body:
+          fault === "truncated" && requests.length === 1
+            ? data.subarray(0, -15)
+            : data,
+      });
+    });
+    const waitForCounts = async (state, count, held) => {
+      for (let i = 0; i < 100; i++) {
+        if (
+          await page.evaluate(
+            async ([expected, pageCount, heldCount]) => {
+              function request(req) {
+                return new Promise((resolve, reject) => {
+                  req.onsuccess = () => resolve(req.result);
+                  req.onerror = () => reject(req.error);
+                });
+              }
+              const db = await request(indexedDB.open("vitrine-imports"));
+              const cabinet = await request(indexedDB.open("vitrine"));
+              try {
+                const jobs = await request(
+                  db.transaction("jobs").objectStore("jobs").getAll(),
+                );
+                const quarantine = await request(
+                  db
+                    .transaction("quarantine")
+                    .objectStore("quarantine")
+                    .count(),
+                );
+                const saved = await request(
+                  cabinet.transaction("pieces").objectStore("pieces").count(),
+                );
+                return (
+                  jobs.length === 1 &&
+                  jobs[0].state === expected &&
+                  saved === pageCount &&
+                  quarantine === heldCount
+                );
+              } finally {
+                db.close();
+                cabinet.close();
+              }
+            },
+            [state, count, held],
+          )
+        )
+          return;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+      throw new Error(
+        "Expected " +
+          state +
+          " with " +
+          count +
+          " saved / " +
+          held +
+          " held. Got " +
+          (await page.locator("body").innerText()),
+      );
+    };
+    await page
+      .locator("#page-url")
+      .fill("https://example.org/comic/ash-chapter-1/");
+    await page
+      .locator("form")
+      .getByRole("button", { name: "Import", exact: true })
+      .click();
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    await retry.waitFor();
+    await waitForCounts("incomplete", 4, 1);
+    await page.reload();
+    await retry.click();
+    await waitForCounts("complete", 5, 1);
+    assert.deepEqual(
+      requests.map((urls) => urls.length),
+      [6, 1],
+    );
+    assert.deepEqual(requests[1], [
+      "https://example.org/ash/" + (fault === "error" ? 2 : 5) + ".png",
+    ]);
+    await page.reload();
+    const review = page
+      .locator("details")
+      .filter({ hasText: "Held for review" });
+    await review.locator("summary").click();
+    await review.getByRole("button", { name: "Restore", exact: true }).click();
+    await waitForCounts("complete", 6, 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log(
+      "PASS",
+      fault,
+      "· persisted 4 saved / 1 held / 1 missing, fetched only the gap, restored all six.",
+    );
+  }
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}

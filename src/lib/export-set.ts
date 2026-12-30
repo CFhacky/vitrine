@@ -61,7 +61,11 @@ function join(parts: Uint8Array[]): Uint8Array {
 /** A stored (uncompressed) zip. Pictures are already compressed, so deflate would not help. */
 export async function zipStored(files: NamedFile[]): Promise<Blob> {
   const encoder = new TextEncoder();
-  const locals: Uint8Array[] = [];
+  // Classic ZIP sentinel values require ZIP64. Reject before reading any image.
+  const length = files.reduce((n,f) => n + 76 + 2 * encoder.encode(f.name).length + f.blob.size,22);
+  if (files.length >= 65535 || length >= 0xffffffff || files.some(f => encoder.encode(f.name).length > 65535))
+    throw new Error("Archive exceeds classic ZIP limits. Save a folder or export smaller batches.");
+  const locals: BlobPart[] = [];
   const centrals: Uint8Array[] = [];
   let offset = 0;
   for (const file of files) {
@@ -71,7 +75,7 @@ export async function zipStored(files: NamedFile[]): Promise<Blob> {
     const local = join([
       u32(0x04034b50),
       u16(20),
-      u16(0),
+      u16(0x800),
       u16(0),
       u16(0),
       u16(0),
@@ -81,13 +85,12 @@ export async function zipStored(files: NamedFile[]): Promise<Blob> {
       u16(name.length),
       u16(0),
       name,
-      data,
     ]);
     const central = join([
       u32(0x02014b50),
       u16(20),
       u16(20),
-      u16(0),
+      u16(0x800),
       u16(0),
       u16(0),
       u16(0),
@@ -103,8 +106,8 @@ export async function zipStored(files: NamedFile[]): Promise<Blob> {
       u32(offset),
       name,
     ]);
-    offset += local.length;
-    locals.push(local);
+    offset += local.length + data.length;
+    locals.push(new Uint8Array(local), file.blob);
     centrals.push(central);
   }
   const centralBytes = join(centrals);
@@ -118,8 +121,7 @@ export async function zipStored(files: NamedFile[]): Promise<Blob> {
     u32(offset),
     u16(0),
   ]);
-  const body = join([...locals, centralBytes, end]);
-  return new Blob([new Uint8Array(body)], { type: "application/zip" });
+  return new Blob([...locals, new Uint8Array(centralBytes), new Uint8Array(end)], { type: "application/zip" });
 }
 
 type Writable = { write(data: Blob): Promise<void>; close(): Promise<void> };
@@ -221,4 +223,5 @@ export async function deliverSet(
   onProgress?.(files.length, files.length);
   return "zip";
 }
+
 

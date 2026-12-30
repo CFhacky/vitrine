@@ -1,0 +1,224 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2 } from "lucide-react";
+import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
+import "./reader.css";
+
+type Fit = "width" | "height" | "page";
+type Options = { mode: "single" | "spread" | "scroll"; rtl: boolean; fit: Fit; cover: boolean };
+
+function loadOptions(key: string, rtl: boolean, fit: Fit): Options {
+  let saved: Partial<Options> = {};
+  try { saved = JSON.parse(localStorage.getItem(key) || "{}") ?? {}; } catch { /* Defaults still work offline. */ }
+  return {
+    mode: saved.mode === "spread" || saved.mode === "scroll" ? saved.mode : "single",
+    rtl: typeof saved.rtl === "boolean" ? saved.rtl : rtl,
+    fit: saved.fit === "height" || saved.fit === "width" || saved.fit === "page" ? saved.fit : fit,
+    cover: saved.cover !== false,
+  };
+}
+
+function sheets(pieces: Piece[], spread: boolean, cover: boolean) {
+  const groups: number[][] = [];
+  const portrait = (piece?: Piece) => !!piece && piece.width <= piece.height;
+  for (let i = 0; i < pieces.length; i++) {
+    const pair = spread && (i > 0 || !cover) && portrait(pieces[i]) && portrait(pieces[i + 1]);
+    groups.push(pair ? [i, ++i] : [i]);
+  }
+  return groups;
+}
+
+export function ReadView({
+  seriesName, chapterLabel, pieces, cursorId, rtl, fit, bookmarked, onCursor, onOpen, onBack,
+  onPrevChapter, onNextChapter, onBookmark, onSeen,
+}: {
+  seriesName?: string;
+  chapterLabel: string;
+  pieces: Piece[];
+  cursorId: string | null;
+  rtl: boolean;
+  fit: Fit;
+  bookmarked: boolean;
+  onCursor: (id: string) => void;
+  onOpen: (id: string) => void;
+  onBack: () => void;
+  onPrevChapter: () => void;
+  onNextChapter: () => void;
+  onFit: (fit: Fit) => void;
+  onDirection: () => void;
+  onBookmark: () => void;
+  onSeen?: (id: string) => void;
+}) {
+  const key = "vitrine-reader:" + pieces[0]?.shelfId;
+  const [prefs, setPrefs] = useState(() => loadOptions(key, rtl, fit));
+  const [hidden, setHidden] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const stage = useRef<HTMLDivElement>(null);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+  const scrollCursor = useRef<string | null>(null);
+  const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
+  const current = pieces[index];
+  const scrolling = prefs.mode === "scroll";
+  const groups = sheets(pieces, prefs.mode === "spread", prefs.cover);
+  const groupIndex = groups.findIndex(group => group.includes(index));
+  const group = groups[groupIndex] ?? [];
+  const chapter = pieces[0]?.id;
+
+  function change(update: Partial<Options>) {
+    const next = { ...prefs, ...update };
+    setPrefs(next);
+    try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Session-only preference. */ }
+  }
+
+  function jump(i: number) {
+    const page = pieces[i];
+    if (!page) return;
+    scrollCursor.current = null;
+    if (scrolling && i === index) stage.current?.querySelectorAll("img")[i]?.scrollIntoView({ block: "start" });
+    onCursor(page.id);
+  }
+  function advance(delta: number) {
+    const next = groups[groupIndex + delta];
+    if (next) jump(next[0]);
+    else if (delta > 0) onNextChapter();
+    else onPrevChapter();
+  }
+  function toggle() {
+    setSettings(false);
+    setHidden(value => !value);
+  }
+
+  useLayoutEffect(() => {
+    const node = stage.current;
+    if (!node) return;
+    if (scrolling) {
+      if (cursorId !== scrollCursor.current) {
+        const image = node.querySelectorAll("img")[index];
+        if (image) node.scrollTop += image.getBoundingClientRect().top - node.getBoundingClientRect().top;
+      }
+      scrollCursor.current = null;
+    } else {
+      node.scrollTop = 0;
+      node.scrollLeft = prefs.rtl ? node.scrollWidth : 0;
+    }
+  }, [cursorId, index, chapter, scrolling, prefs.rtl, prefs.fit, prefs.mode, prefs.cover]);
+
+  function trackScroll() {
+    const node = stage.current;
+    if (!node || !scrolling) return;
+    const y = node.getBoundingClientRect().top + node.clientHeight / 2;
+    const images = node.querySelectorAll("img");
+    const page = Array.from(images).findIndex(image => image.getBoundingClientRect().bottom > y);
+    const id = pieces[page]?.id;
+    if (id && id !== cursorId) {
+      scrollCursor.current = id;
+      onCursor(id);
+    }
+  }
+
+  useEffect(() => {
+    const keyboard = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && target.matches("input,select,textarea")) {
+        if (event.key === "Escape") { setSettings(false); stage.current?.focus(); }
+        event.stopPropagation();
+        return;
+      }
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      const k = event.key.toLowerCase();
+      if (target instanceof HTMLButtonElement && (k === " " || k === "enter")) return;
+      if (k === "arrowleft") advance(prefs.rtl ? 1 : -1);
+      else if (k === "arrowright") advance(prefs.rtl ? -1 : 1);
+      else if (k === "s" || k === "d" || k === "pagedown" || k === "arrowdown") advance(1);
+      else if (k === "w" || k === "a" || k === "pageup" || k === "arrowup") advance(-1);
+      else if (k === "home") jump(0);
+      else if (k === "end") jump(pieces.length - 1);
+      else if (k === "b") onBookmark();
+      else if (k === "i" && current) onOpen(current.id);
+      else if (k === "h" || k === " ") toggle();
+      else if (k === "escape" && (settings || hidden)) { setSettings(false); setHidden(false); }
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener("keydown", keyboard, true);
+    return () => window.removeEventListener("keydown", keyboard, true);
+  });
+
+  if (!current) return null;
+  const area = scrolling ? pieces.map((_, i) => i) : group;
+  const display = group.length === 2 ? (group[0]+1) + "–" + (group[1]+1) : String(index + 1);
+  return (
+    <section className="vr" aria-label="Reader" data-hidden={hidden}>
+      {!hidden && <header className="vr-tools">
+        <button onClick={onBack} aria-label="Library" title="Library"><ArrowLeft /></button>
+        <h2>{seriesName && <small>{seriesName}</small>}{chapterLabel}</h2>
+        <button onClick={onBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
+          <Bookmark fill={bookmarked ? "currentColor" : "none"} />
+        </button>
+        <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
+        <button onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>
+        <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
+      </header>}
+      {settings && <aside className="vr-options" aria-label="Reading settings">
+        <strong>This series</strong>
+        <label>Layout <select aria-label="Layout" value={prefs.mode} onChange={e => change({ mode: e.target.value as Options["mode"] })}>
+          <option value="single">Single page</option>
+          <option value="spread">Facing pages</option>
+          <option value="scroll">Continuous</option>
+        </select></label>
+        {!scrolling && <label>Fit <select aria-label="Fit" value={prefs.fit} onChange={e => change({ fit: e.target.value as Fit })}>
+          <option value="page">Whole page</option><option value="width">Width</option><option value="height">Height</option>
+        </select></label>}
+        {prefs.mode === "spread" && <label>Cover alone <input type="checkbox" checked={prefs.cover} onChange={e => change({ cover: e.target.checked })} /></label>}
+        <label>Direction <select aria-label="Direction" value={prefs.rtl ? "rtl" : "ltr"} onChange={e => change({ rtl: e.target.value === "rtl" })}>
+          <option value="rtl">Right to left</option><option value="ltr">Left to right</option>
+        </select></label>
+        <p>Tap the centre to hide or show controls. Swipe or use the arrow keys to turn pages. Use [ and ] for chapters.</p>
+        <button onClick={() => setSettings(false)}>Done</button>
+      </aside>}
+      <div ref={stage} className="vr-stage" tabIndex={0} aria-label="Reading area" onScroll={trackScroll}
+        onTouchStart={e => {
+          const t = e.touches[0];
+          touch.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null;
+        }}
+        onTouchEnd={e => {
+          const start = touch.current;
+          touch.current = null;
+          if (!start || scrolling || (window.visualViewport?.scale ?? 1) > 1 || e.currentTarget.scrollWidth > e.currentTarget.clientWidth) return;
+          const dx = e.changedTouches[0].clientX - start.x;
+          const dy = e.changedTouches[0].clientY - start.y;
+          if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+            if (e.cancelable) e.preventDefault();
+            advance((dx > 0) === prefs.rtl ? 1 : -1);
+          }
+        }}
+        onClick={event => {
+          if (settings) { setSettings(false); return; }
+          const x = event.clientX / window.innerWidth;
+          if (!scrolling && (x < .24 || x > .76)) advance((x < .24) === prefs.rtl ? 1 : -1);
+          else toggle();
+        }}>
+        <div className="vr-pages" data-fit={scrolling ? "scroll" : prefs.fit} data-rtl={prefs.rtl} data-pair={group.length === 2}>
+          {area.map(i => {
+            const piece = pieces[i];
+            return <img key={piece.id} src={pieceObjectUrl(piece.id) ?? undefined} alt={piece.title}
+              loading={scrolling && i !== index ? "lazy" : "eager"} draggable={false}
+              width={piece.width || 600} height={piece.height || 900}
+              onLoad={() => { if (i !== index && !scrolling) onSeen?.(piece.id); }} />;
+          })}
+        </div>
+      </div>
+      {!hidden && <footer className="vr-tools" data-rtl={prefs.rtl}>
+        <button aria-label="Previous page" title={groupIndex === 0 ? "Previous chapter" : "Previous page"} onClick={() => advance(-1)}>
+          {prefs.rtl ? <ChevronRight /> : <ChevronLeft />}
+        </button>
+        <input type="range" min={1} max={pieces.length} value={index + 1} dir={prefs.rtl ? "rtl" : "ltr"} aria-label="Page" onChange={e => jump(Number(e.target.value)-1)} />
+        <output aria-live="polite">{display} of {pieces.length}</output>
+        <button aria-label="Next page" title={groupIndex === groups.length-1 ? "Next chapter" : "Next page"} onClick={() => advance(1)}>
+          {prefs.rtl ? <ChevronLeft /> : <ChevronRight />}
+        </button>
+      </footer>}
+    </section>
+  );
+}

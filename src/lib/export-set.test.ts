@@ -26,3 +26,10 @@ test("cbz exports a valid stored archive with comicbook mime type", async () => 
   assert.equal(bytes[0], 0x50);
   assert.equal(bytes[1], 0x4b);
 });
+
+
+test("oversized archives stop before reading any image", async () => {
+  const file = { name: "test", blob: { size: 4294967295 } as Blob };
+  await assert.rejects(zipStored([file]), /ZIP limits/);
+  await assert.rejects(zipStored(Array(65535).fill({ name: "a", blob: new Blob() })), /ZIP limits/);
+});

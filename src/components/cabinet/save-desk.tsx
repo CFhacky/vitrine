@@ -14,10 +14,12 @@ export function SaveDesk({
   label,
   files,
   framed = false,
+  onWritten,
 }: {
   label: string;
   files: NamedFile[];
   framed?: boolean;
+  onWritten?: () => void;
 }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
@@ -55,6 +57,7 @@ export function SaveDesk({
     setBusy(true);
     try {
       await writeDirectory(directory, files, (done, total) => setNote(`Writing ${done} of ${total}`));
+      onWritten?.();
       setNote(`Wrote ${files.length} files into the folder, in scan order (with ComicInfo.xml + manifest.json).`);
     } catch (error) {
       setNote(error instanceof Error ? error.message : "Could not write that folder.");
@@ -114,6 +117,7 @@ export function SaveDesk({
         )}
         {archiveHref ? (
           <a
+            onClick={() => setNote("Download requested. Check your downloads for the saved file.")}
             href={archiveHref}
             download={archiveName}
             className="inline-flex h-11 items-center justify-center rounded-md border border-brass bg-brass px-4 text-sm font-medium text-on-accent hover:opacity-90"
@@ -135,3 +139,4 @@ export function SaveDesk({
     </div>
   );
 }
+

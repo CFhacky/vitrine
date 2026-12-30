@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
+import { chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
 
 test("a chapter title becomes the series, and the number stays a number", () => {
   assert.equal(seriesTitle("Record of Ragnarok Chapter 10"), "Record of Ragnarok");
@@ -78,4 +78,38 @@ test("a chapter menu is read in chapter order, once", () => {
     ],
   );
   assert.deepEqual(chapterQueue("https://ex/gallery", ["https://ex/gallery/plate"]), []);
+});
+
+
+const url = (token: string) => "https://example.org/comic/ash-chapter-" + token + "/";
+const special = "https://example.org/comic/ash-special-2026/";
+
+test("short menus preserve next releases, while a lone chapter has no confirmed menu", () => {
+  assert.deepEqual(chapterQueue(url("12"), [url("13")]), [url("12"), url("13")]);
+  assert.deepEqual(chapterQueue(url("12"), [url("12")]), []);
+  const sequence = ["0","11","12","12.5","13"].map(url);
+  const menu = chapterQueue(url("11"), [special, ...sequence.slice().reverse()]);
+  assert.deepEqual(menu,[...sequence, special]);
+  assert.deepEqual(chaptersInRange(menu, 0, 0), [url("0")]);
+  assert.deepEqual(chaptersInRange(menu, 12.5, 13), [url("12.5"),url("13")]);
+  assert.deepEqual(chapterGaps([0, 2, 2.5, 4]), [1,3]);
+});
+
+test("preserve release spelling through import, library, updates and archive filenames", () => {
+  const urls = [...["0", "12", "12A", "12B", "12.1", "12.10", "12.5", "13"].map(url), special];
+  const pieces = urls.map((sourcePage, i) => ({
+    id:String(i), sourcePage, title:i === 6 ? "Chapter 12 page 1" : "Page 1",
+    host:"example.org", shelfId:"s", order:0, savedAt:10-i, mime:"image/png", width:1, height:1,
+  }));
+  const chapters = buildLibrary(pieces,[{id:"s",name:"Ash"}],new Set(),"unsorted")[0]!.chapters;
+  assert.deepEqual(chapters.map(ch=>ch.label),["Chapter 0","Chapter 12","Chapter 12A","Chapter 12B","Chapter 12.1","Chapter 12.10","Chapter 12.5","Chapter 13","Special 2026"]);
+  assert.equal(new Set(chapters.map(ch=>chapterFolder(ch.number, ch.label))).size, urls.length);
+  assert.equal(chapterFolder(12.1, "Chapter 12.10"), "Chapter 012.10");
+  assert.equal(chapterLabel(url("12-extra")), "Chapter 12 Extra");
+  assert.equal(seriesTitle("Ash - Special 2026"), "Ash");
+  assert.equal(chapterId(url("12-a")), chapterId(url("12A")));
+  assert.equal(storedChapterId({ sourcePage: url("12.10"), title: "Chapter 12.1 page 1", host: "example.org" }), chapterId(url("12.10")));
+  assert.deepEqual(chapterQueue("https://ex/chapter-12", ["https://ex/chapter-13","https://other/chapter-14"]),["https://ex/chapter-12","https://ex/chapter-13"]);
+  assert.deepEqual(newReleases(urls,chapters), []);
+  assert.deepEqual(newReleases(urls,chapters.filter(ch=>ch.number !== 12.5)),[url("12.5")]);
 });

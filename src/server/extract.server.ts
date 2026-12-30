@@ -1,3 +1,4 @@
+import { chapterNumber, seriesStem } from "../lib/library.ts";
 import { parse, type HTMLElement } from "node-html-parser";
 import type { GatheredImage, GatherResult } from "../lib/gather-types.ts";
 import { siteHost } from "../lib/gather-types.ts";
@@ -209,26 +210,9 @@ function inSection(candidate: URL, page: URL): boolean {
   return candidate.pathname === page.pathname || candidate.pathname.startsWith(path);
 }
 
-function subjectKey(pathname: string): string {
-  let path = pathname.toLowerCase();
-  try {
-    path = decodeURIComponent(path);
-  } catch {
-    // Keep the raw path when it is not valid encoding.
-  }
-  return path
-    .replace(/\/+$/, "")
-    .replace(/(?:chapter|chap|ch|episode|ep)[-_\s]*\d+/g, "")
-    .replace(/[-_]{2,}/g, "-")
-    .replace(/\/-+/g, "/")
-    .replace(/[-_]+$/g, "")
-    .replace(/\/+$/, "");
-}
-
 function sameSubject(candidate: URL, page: URL): boolean {
-  const left = subjectKey(page.pathname);
-  const right = subjectKey(candidate.pathname);
-  return left.length >= 8 && left === right;
+  const stem = seriesStem(page.href);
+  return stem !== null && stem === seriesStem(candidate.href);
 }
 
 function nearSection(candidate: URL, page: URL): boolean {
@@ -436,8 +420,7 @@ function extractScriptImages(root: HTMLElement, base: URL): string[] {
 }
 
 function chapterSortKey(url: string): number {
-  const match = url.match(/(?:chapter|chap|ch|episode|ep)[-_\s]*(\d+)/i);
-  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+  return chapterNumber(url) ?? Number.MAX_SAFE_INTEGER;
 }
 
 function canonicalKey(url: string): string {

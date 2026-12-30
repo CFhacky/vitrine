@@ -8,9 +8,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/lib/import-qa.test.ts src/lib/library.test.ts src/lib/image-probe.test.ts src/lib/chapter-pdf.test.ts src/lib/stream-frames.test.ts src/lib/export-manifest.test.ts src/lib/stitch-pages.test.ts src/lib/crawl.test.ts src/lib/export-set.test.ts src/lib/order.test.ts src/lib/keys.test.ts src/lib/save-channel.test.ts src/lib/preview-path-prefix.test.ts src/server/extract.test.ts src/server/guard.test.ts",
+    "test": "node --experimental-strip-types --test src/lib/*.test.ts src/server/*.test.ts",
     "lint": "eslint .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "test:browser": "node scripts/import-regression.mjs && node scripts/library-browser.mjs",
+    "verify": "npm run typecheck && npm test && npm run build && npm run test:browser"
   },
   "dependencies": {
     "@radix-ui/react-dialog": "^1.1.15",

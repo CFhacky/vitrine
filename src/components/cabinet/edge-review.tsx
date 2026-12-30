@@ -42,9 +42,9 @@ export function EdgeReviewView({
       const idxs = new Set<number>();
       if (fullPieces.length > 0) idxs.add(0);
       if (fullPieces.length > 1) idxs.add(fullPieces.length - 1);
-      if (fullPieces.length > 2) idxs.add(fullPieces.length - 2);
+      for (let k = 2; k <= Math.min(4, fullPieces.length); k++) idxs.add(fullPieces.length - k);
       const sortedIdxs = [...idxs].sort((a, b) => a - b);
-      const chLabel = chapter.number !== null ? `Ch. ${chapter.number}` : chapter.label;
+      const chLabel = chapter.label;
       for (const idx of sortedIdxs) {
         const piece = fullPieces[idx];
         if (!piece) continue;
@@ -95,7 +95,7 @@ export function EdgeReviewView({
           <div>
             <h2 className="font-display text-xl font-semibold">Edge review · {series.name}</h2>
             <p className="text-sm text-muted tabular-nums">
-              Showing first &amp; last 2 pages of each chapter ({tiles.length} pages across {series.chapters.length}{" "}
+              Showing first &amp; last 4 pages of each chapter ({tiles.length} pages across {series.chapters.length}{" "}
               chapters)
             </p>
           </div>
@@ -183,3 +183,4 @@ export function EdgeReviewView({
     </section>
   );
 }
+
