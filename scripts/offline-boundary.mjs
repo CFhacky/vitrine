@@ -80,8 +80,20 @@ export async function checkBoundary(page, fixture, mountPreview) {
   // A boundary is not a new page. Keep the pending ordinal hidden until painted.
   assert.match(await status.innerText(), /Loading/);
   assert.equal(await page.getByRole("img").count(), 0);
+  const field = page.getByLabel("Page number", { exact: true });
+  await field.fill("1");
   await release();
   await wait("Chapter 3 · Page 2");
+  assert.equal(await field.inputValue(), "1", "Late paint discarded a new page number");
+  assert.ok(await field.evaluate((el) => document.activeElement === el));
+  await field.press("Enter");
+  await wait("Chapter 1 · Page 1");
+  await region.press("End");
+  await wait("Chapter 3 · Page 2");
+  assert.equal(await field.inputValue(), "4");
+  console.log(
+    "PASS late paint retained a typed destination. Enter and End then reached the requested pages.",
+  );
   await region.press("ArrowRight");
   await wait("End");
   assert.equal(await page.getByRole("img").count(), 1);
@@ -160,7 +172,7 @@ export async function checkBoundary(page, fixture, mountPreview) {
   assert.equal(await page.locator("canvas").count(), 0);
   assert.deepEqual(
     await page.evaluate(() => [window.previewClosed, window.signal.aborted, window.calls]),
-    [true, true, [1, 3, 1, 3, 4, 3, 3, 3, 4, 4]],
+    [true, true, [1, 3, 1, 3, 4, 1, 4, 3, 3, 3, 4, 4]],
   );
   assert.deepEqual(errors, []);
   assert.ok(!logs.join("").includes("private-"));

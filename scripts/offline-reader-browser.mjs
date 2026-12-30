@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { checkBoundary } from "./offline-boundary.mjs";
+import { checkPendingRetry } from "./offline-pending-retry.mjs";
 import { checkProgress } from "./offline-progress.mjs";
 import { withOfflineFixture } from "./offline-fixture.mjs";
 
@@ -154,6 +155,7 @@ console.log(
   "PASS offline reader chapter gap, direct reference, damaged copy and retry, bidirectional keyboard navigation, pixel checks, unmount and zero network requests.",
 );
 
+await withOfflineFixture((page, fixture) => checkPendingRetry(page, fixture, mountPreview));
 await withOfflineFixture((page, fixture) => checkBoundary(page, fixture, mountPreview));
 console.log(
   "PASS final page loading at boundary, close during retry, late error isolation and zero requests.",

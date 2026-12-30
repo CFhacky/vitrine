@@ -254,7 +254,9 @@ try {
   process.exitCode = signal.aborted ? 130 : 1;
 }
 async function checkSource(input, directory) {
-  const db = await openLocalLibrary(directory, input, "resume");
+  const source = await realpath(input);
+  const identity = await lstat(source, { bigint: true });
+  const db = await openLocalLibrary(directory, source, "resume", identity);
   try {
     const current = db.list();
     let checked = 0,
@@ -271,6 +273,15 @@ async function checkSource(input, directory) {
         unavailable++;
       }
     }
+    // Reads use the pinned directory. The user's picker junction could
+    // now lead elsewhere even though those original bytes still match.
+    const currentRoot = lstatSync(source, { bigint: true });
+    if (
+      realpathSync.native(input) !== source ||
+      currentRoot.dev !== identity.dev ||
+      currentRoot.ino !== identity.ino
+    )
+      throw new Guidance("Source folder changed. Reconnect the original and check again.");
     output({ state: "references", checked, unavailable });
     if (unavailable) process.exitCode = 1;
   } finally {

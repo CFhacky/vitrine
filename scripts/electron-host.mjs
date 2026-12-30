@@ -14,6 +14,7 @@ import { openResumableBook } from "../src/desktop/offline-resume.ts";
 
 const source = join(__dirname, "fixture-input");
 const phase = process.env.VITRINE_ELECTRON_FIXTURE;
+const session = phase === "preview" || phase === "proof";
 const storage = join(__dirname, phase === "initial" ? "fixture-catalog" : "recovered");
 const receipt = join(__dirname, "catalog-digest");
 
@@ -38,6 +39,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
   app.setPath("sessionData", profile);
   app.disableHardwareAcceleration();
   await app.whenReady();
+  if (session) await verifyRecoverySnapshot(storage, await readFile(receipt, "utf8"));
   if (phase === "restore") {
     const digest = await readFile(receipt, "utf8");
     assert.deepEqual(await verifyRecoverySnapshot(storage, digest), {
@@ -102,21 +104,22 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       catalog.close();
     }
   }
-  await checkCopies(0);
+  if (!session) await checkCopies(0);
   let book = await openResumableBook(storage);
   if (phase === "restore") assert.equal(book.resume().status, "none");
   if (phase === "reopen") assert.deepEqual(book.resume(), { status: "ready", ordinal: 3 });
   let window;
   try {
     window = new BrowserWindow({
-      show: false,
+      show: phase === "preview",
+      autoHideMenuBar: session,
       width: 480,
       height: 660,
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
-        offscreen: true,
+        offscreen: phase !== "preview",
         backgroundThrottling: false,
         partition: "offline-reader-fixture",
         preload: join(__dirname, "preload.cjs"),
@@ -141,6 +144,13 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       event.sender === web &&
       event.senderFrame === web.mainFrame &&
       event.senderFrame?.url === entry;
+    const closed = session ? once(window, "closed") : undefined;
+    if (session) {
+      window.removeMenu();
+      ipcMain.on("closeReader", (event) => {
+        if (trusted(event)) window.close();
+      });
+    }
     let snapshots = 0;
     const reads = [];
     let lastRead = 0;
@@ -171,7 +181,12 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       event.returnValue = {
         pages: book.pages,
         readOnly,
-        start: saved.status === "ready" ? saved.ordinal : 1,
+        start:
+          saved.status === "ready"
+            ? saved.ordinal
+            : session
+              ? book.pages.findIndex((page) => !page.requiresSource) + 1
+              : 1,
       };
     });
     // The renderer serializes page turns. Keep just one host read and
@@ -212,12 +227,37 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       }
     });
 
+    if (session && !book.pages.some((page) => !page.requiresSource))
+      throw Error("No current managed pages.");
     await window.loadURL(entry);
     const inspect = (code) => web.executeJavaScript(code);
     assert.equal(
       await inspect('typeof require === "undefined" && typeof process === "undefined"'),
       true,
     );
+    if (session) {
+      if (phase === "proof") {
+        const end = Date.now() + 15000;
+        while (Date.now() < end && book.resume().status !== "ready") await delay(30);
+        const first = book.pages.findIndex((page) => !page.requiresSource) + 1;
+        assert.deepEqual(book.resume(), { status: "ready", ordinal: first });
+        assert.deepEqual(reads, [first]);
+        assert.equal(await inspect('!!document.querySelector("canvas")?.width'), true);
+        assert.equal(
+          await inspect(`(() => {
+          const close = Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="Close preview");
+          if (!close) return false;
+          setTimeout(() => close.click(), 20);
+          return true;
+        })()`),
+          true,
+        );
+      }
+      await closed;
+      assert.equal(denied, 0);
+      console.log("PASS Electron snapshot preview");
+      return;
+    }
     async function expectPage(label, pixel) {
       const end = Date.now() + 8000;
       while (Date.now() < end) {
@@ -392,12 +432,13 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       "PASS Electron interrupted worker, object inventory and checksums, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and native read cancellation and handle release.",
     );
   } finally {
+    ipcMain.removeAllListeners("closeReader");
     ipcMain.removeHandler("readPage");
     ipcMain.removeHandler("shown");
     ipcMain.removeAllListeners("snapshot");
     ipcMain.removeAllListeners("cancelRead");
     book.close();
-    window?.destroy();
+    if (window && !window.isDestroyed()) window.destroy();
   }
 }
 

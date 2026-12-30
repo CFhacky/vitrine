@@ -1,0 +1,118 @@
+// Run with Node 22.16 --experimental-strip-types and a trusted checkout
+// of c2be4666a836e017063022fc1baecd5da998da0a. No old install is needed.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
+
+const checkout = process.argv[2];
+assert.ok(checkout, "Pass a checkout of c2be466 containing the native v1 sources.");
+const hash = (input) => createHash("sha256").update(input).digest("hex");
+const scratch = await mkdtemp(join(tmpdir(), "vitrine-native-rollback-"));
+
+async function loadLegacy() {
+  const code = join(scratch, "old");
+  for (const [file, digest] of [
+    [
+      "src/desktop/local-library.ts",
+      "71586a1281d184eae567973d8b2fa45af02c90760e89bb8e5dd169998aa553d9",
+    ],
+    ["src/lib/image-probe.ts", "ac1d4551abbeec501c95b5b9cda42cfab747e14d7de8e634f2031bf2e05044bc"],
+  ]) {
+    const body = (await readFile(join(checkout, file), "utf8")).replaceAll("\r\n", "\n");
+    assert.equal(hash(body), digest, "Use the unmodified c2be466 sources.");
+    await mkdir(dirname(join(code, file)), { recursive: true });
+    await writeFile(join(code, file), body);
+  }
+  await writeFile(join(code, "package.json"), '{"type":"module"}');
+  return import(pathToFileURL(join(code, "src/desktop/local-library.ts")).href);
+}
+
+function version(root) {
+  const db = new DatabaseSync(join(root, "catalog.sqlite"), { readOnly: true });
+  try {
+    return db.prepare("PRAGMA user_version").get().user_version;
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  const old = await loadLegacy();
+  const input = join(scratch, "source");
+  const root = join(scratch, "managed");
+  const dest = join(scratch, "copies");
+  for (const folder of [input, root, dest]) await mkdir(folder);
+  const [a, b] = [
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgBAAAAwACS/Xd6gAAAABJRU5ErkJggg==",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAgAABAAD7+QY5AAAAABJRU5ErkJggg==",
+  ].map((s) => Buffer.from(s, "base64"));
+  const name = "第1頁 #1.png";
+  const file = join(input, name);
+  const link = join(input, "link.png");
+  await writeFile(file, a);
+  await writeFile(link, a);
+  const writer = await old.openLocalLibrary(root, input);
+  try {
+    await writer.ingest([name], "copy");
+    await writeFile(file, b);
+    await writer.ingest([name], "copy");
+    await writer.ingest(["link.png"], "reference");
+  } finally {
+    writer.close();
+  }
+  assert.equal(version(root), 1);
+
+  async function inspect(library) {
+    try {
+      assert.deepEqual(await library.read(1), a);
+      assert.deepEqual(await library.read(2), b);
+      assert.deepEqual(await library.read(3), a);
+      assert.equal(library.list().length, 2);
+    } finally {
+      library.close();
+    }
+  }
+  // Preserve a verified detached v1 copy before binding the source.
+  const reader = await openLocalLibrary(root);
+  let copy;
+  try {
+    copy = await reader.snapshot(dest);
+  } finally {
+    reader.close();
+  }
+  const { directory, catalogDigest } = copy;
+  const check = () => verifyRecoverySnapshot(directory, catalogDigest);
+  const expected = { revisions: 3, references: 1, queued: 0, objects: 2 };
+  assert.deepEqual(await check(), expected);
+  assert.equal(version(root), 1);
+
+  await writeFile(link, b);
+  await assert.rejects(openLocalLibrary(root, input), /confirm the v1 source/);
+  assert.equal(version(root), 1);
+  await writeFile(link, a);
+  await inspect(await openLocalLibrary(root, input));
+  assert.equal(version(root), 2);
+  await assert.rejects(old.openLocalLibrary(root, input), /Unsupported desktop catalog version/);
+  await inspect(await openLocalLibrary(root, input));
+
+  // Restore to a different directory. Keep the preserved copy detached.
+  const restored = join(scratch, "rollback");
+  await cp(directory, restored, { recursive: true });
+  assert.deepEqual(await verifyRecoverySnapshot(restored, catalogDigest), expected);
+  await inspect(await old.openLocalLibrary(restored, input));
+  assert.equal(version(restored), 1);
+  await inspect(await openLocalLibrary(restored, input));
+  assert.equal(version(restored), 2);
+  assert.deepEqual(await check(), expected);
+  assert.deepEqual((await readdir(directory)).sort(), ["catalog.sqlite", "objects"]);
+  console.log(
+    "PASS Historical SQLite v1, mismatch refused, v2 upgrade, older build refused v2, rollback to fresh v1 and second upgrade. Both managed revisions and one reference survived.",
+  );
+} finally {
+  await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+}

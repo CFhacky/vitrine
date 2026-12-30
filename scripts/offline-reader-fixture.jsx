@@ -27,6 +27,7 @@ root.render(
     onClose={() => {
       root.unmount();
       window.previewClosed = true;
+      window.closeReaderSession?.();
     }}
   />,
 );

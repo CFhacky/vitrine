@@ -59,6 +59,11 @@ export async function checkCabinetWraps(page) {
     await back(name, nested);
     console.log("PASS visible focus in", name);
   };
+  await open("Keys");
+  const guide = page.getByRole("list", { name: "Keyboard shortcuts" });
+  await checkDialogWrap(page, button("Close"), guide, guide.locator("kbd").last());
+  await back("Keys", false);
+  console.log("PASS keyboard access to the final shortcut and back to Close.");
   await modal("Read later", "Close reading list", "Add chapter");
   await page.locator(".vt-volume").first().press("Enter");
   await modal("Series details", "Close series details", "Cancel");
@@ -82,7 +87,7 @@ export async function checkCabinetWraps(page) {
   await modal("Crop", page.getByLabel("Top trim (px)"), "Use crop", true);
   await modal("Insert or replace", page.getByLabel(/Source chapter/), "Insert after", true);
   await back(sheet);
-  console.log("PASS ten library, reader and Studio dialogs with 200% text at 320 px.");
+  console.log("PASS eleven library, reader and Studio dialogs with 200% text at 320 px.");
 
   await resize(1280, 720, 100);
   for (const name of ["Front and back", "Check pages", "Export history"]) {

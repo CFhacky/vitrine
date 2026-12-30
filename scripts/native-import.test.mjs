@@ -2,7 +2,17 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -260,7 +270,11 @@ test("reference checks and a live folder watch retain missing pages and accept n
   });
   await observe("watch-reference", async (next) => {
     await next((row) => row.saved === 0 && row.missing === 1);
+    await writeFile(join(root, "updated"), fixturePng(3));
+    await rename(join(root, "updated"), incoming);
+    await next((row) => row.saved === 1 && row.missing === 1 && !row.failed);
   });
+  assert.deepEqual(run("check-source"), { state: "references", checked: 1, unavailable: 0 });
   await rename(input, input + "-removed");
   const offline = await openLocalLibrary(catalog);
   try {
@@ -268,7 +282,66 @@ test("reference checks and a live folder watch retain missing pages and accept n
     assert.equal((await offline.verifyCopies()).verified, 2);
     assert.deepEqual(await offline.read(2), fixturePng(1));
     assert.deepEqual(await offline.read(3), fixturePng(2));
+    assert.equal(offline.list().find((row) => row.revision === 4)?.mode, "reference");
+    await assert.rejects(offline.read(4), /unavailable/i);
   } finally {
     offline.close();
   }
 });
+
+for (const event of ["lost", "retarget"]) {
+  test(
+    "check-source rejects a changed picker junction during a reference read: " + event,
+    async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "vitrine-private-link-"));
+      t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+      const input = join(root, "private-input");
+      const catalog = join(root, "private-catalog");
+      await mkdir(input);
+      await mkdir(catalog);
+      await writeFile(join(input, "page.png"), fixturePng(1));
+      const db = await openLocalLibrary(catalog, input);
+      try {
+        await db.ingest(["page.png"], "reference");
+      } finally {
+        db.close();
+      }
+      const probe = `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const open = fs.open;
+    const [, , , selected, directory] = process.argv;
+    fs.open = async (file, ...options) => {
+      const handle = await open(file, ...options);
+      if (file.endsWith("page.png")) {
+        await fs.unlink(selected);
+        if (selected.endsWith("retarget")) await fs.symlink(directory, selected, "junction");
+      }
+      return handle;
+    };
+    syncBuiltinESMExports();
+  `;
+      const selected = join(root, event);
+      await symlink(input, selected, "junction");
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--import",
+          "data:text/javascript," + encodeURIComponent(probe),
+          command,
+          "check-source",
+          selected,
+          catalog,
+        ],
+        { encoding: "utf8", timeout: 30000, env: { ...process.env, NODE_NO_WARNINGS: "1" } },
+      );
+      assert.ifError(result.error);
+      if (event === "lost") await assert.rejects(realpath(selected), { code: "ENOENT" });
+      else assert.equal(await realpath(selected), await realpath(catalog));
+      assert.equal(result.status, 1, event);
+      assert.equal(result.stdout, "");
+      assert.doesNotMatch(result.stderr, /private-|\.png|\.sqlite|[A-Z]:\\/i);
+    },
+  );
+}
