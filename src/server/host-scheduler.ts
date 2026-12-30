@@ -23,6 +23,7 @@ type Gate = {
   successes: number;
   until: number;
   firstFailure?: number;
+  lastFailure?: number;
   offlineUntil?: number;
   waiting: Ticket[];
   timer?: ReturnType<typeof setTimeout>;
@@ -55,9 +56,6 @@ export function hostScheduler() {
       waiting: [],
     };
     hosts.set(host, gate);
-    // An isolated failure followed by an idle interval is not a sustained outage.
-    if (!gate.active && !gate.waiting.length && Date.now() > gate.until + MAX_WAIT)
-      gate.firstFailure = undefined;
     function pump() {
       clearTimeout(gate.timer);
       const now = Date.now();
@@ -104,8 +102,15 @@ export function hostScheduler() {
     });
     try {
       signal?.throwIfAborted();
+      // Measure the quiet interval at admission. A queued page can wait out
+      // Retry-After without receiving any evidence of a continuing outage.
+      if (gate.lastFailure !== undefined && Date.now() - gate.lastFailure >= MAX_WAIT)
+        gate.firstFailure = undefined;
       const reply = await request();
+      // A slower sibling may still return after the offline pause starts.
+      // Any HTTP response proves reachability. Keep gate.until for pacing.
       gate.firstFailure = undefined;
+      gate.offlineUntil = undefined;
       if (reply.kind === "done") {
         if (reply.status === 429 || reply.status >= 500) {
           gate.limit = Math.max(1, Math.floor(gate.limit / 2));
@@ -134,6 +139,7 @@ export function hostScheduler() {
         gate.successes = 0;
         const now = Date.now();
         gate.until = Math.max(gate.until, now + NETWORK_RETRY);
+        gate.lastFailure = now;
         gate.firstFailure ??= now;
         // Otherwise 200 unavailable pages can occupy a stream for nearly
         // four minutes even when every connection fails immediately.

@@ -163,7 +163,7 @@ test("a quiet interval or a successful response separates unrelated connection f
 });
 
 test("a later connection drop cannot shorten another request's Retry-After", async (t) => {
-  const { tick } = clock(t);
+  const { tick, elapsed } = clock(t);
   const schedule = hostScheduler();
   const reply = schedule(
     "a.test",
@@ -187,8 +187,61 @@ test("a later connection drop cannot shorten another request's Retry-After", asy
   await tick(34_999);
   await assert.rejects(run(), /asked to pause/);
   await tick(1);
-  const next = run();
+  const next = requestWithRetries(schedule, "a.test", undefined, async () => {
+    if (++hits === 1) throw Error("The connection dropped.");
+    return ok;
+  });
   await tick(9_999);
+  assert.equal(hits, 0);
+  await tick(1);
+  assert.equal(hits, 1);
+  await tick(400);
+  await next;
+  assert.equal(hits, 2);
+  assert.equal(elapsed(), 45_400);
+});
+
+test("a healthy in-flight sibling ends an offline pause without bypassing transport pacing", async (t) => {
+  const { tick } = clock(t);
+  const schedule = hostScheduler();
+  let drop!: () => void;
+  let recover!: () => void;
+  const delayed = assert.rejects(
+    schedule("a.test", undefined, async () => {
+      await new Promise<void>((resolve) => {
+        drop = resolve;
+      });
+      throw Error("The connection dropped.");
+    }),
+    /dropped/,
+  );
+  const healthy = schedule("a.test", undefined, async () => {
+    await new Promise<void>((resolve) => {
+      recover = resolve;
+    });
+    return ok;
+  });
+  await assert.rejects(
+    schedule("a.test", undefined, async () => {
+      throw Error("The connection dropped.");
+    }),
+    /dropped/,
+  );
+  await tick(10_000);
+  drop();
+  await delayed;
+  await assert.rejects(
+    schedule("a.test", undefined, async () => ok),
+    /unreachable/,
+  );
+  recover();
+  await healthy;
+  let hits = 0;
+  const next = schedule("a.test", undefined, async () => {
+    hits++;
+    return ok;
+  });
+  await tick(399);
   assert.equal(hits, 0);
   await tick(1);
   await next;
