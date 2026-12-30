@@ -7,11 +7,41 @@ export type CabinetCopy = {
   journal: ImportArchive;
   preferences: Record<string, string | null>;
 };
-async function sum(blob: Blob | ArrayBuffer) {
-  const bytes = await crypto.subtle.digest(
-    "SHA-256",
-    blob instanceof Blob ? await blob.arrayBuffer() : blob,
-  );
+export type BackupProgress = {
+  phase: "base" | "verify" | "encode";
+  completed: number;
+  total: number;
+};
+export type BackupOptions = {
+  signal?: AbortSignal;
+  onProgress?: (progress: BackupProgress) => void;
+};
+
+// Count binary parts, including originals, held images and base references.
+// Reaching the last part does not imply the manifest has passed validation.
+function track(options: BackupOptions, phase: BackupProgress["phase"], total: number) {
+  const { signal, onProgress } = options;
+  let lastYield = performance.now();
+  return async (completed: number) => {
+    signal?.throwIfAborted();
+    onProgress?.({ phase, completed, total });
+    signal?.throwIfAborted();
+    // A run of cached hashes or references may complete without any I/O.
+    // Give the browser a turn to paint progress and dispatch cancellation.
+    if ((signal || onProgress) && performance.now() - lastYield >= 50) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      signal?.throwIfAborted();
+      lastYield = performance.now();
+    }
+  };
+}
+
+async function sum(blob: Blob | ArrayBuffer, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const input = blob instanceof Blob ? await blob.arrayBuffer() : blob;
+  signal?.throwIfAborted();
+  const bytes = await crypto.subtle.digest("SHA-256", input);
+  signal?.throwIfAborted();
   return Array.from(new Uint8Array(bytes), (x) => x.toString(16).padStart(2, "0")).join("");
 }
 type Part = { size: number; type: string; hash: string; fromBase?: true };
@@ -115,8 +145,9 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
 // complete current manifest (including deletions) and omit unchanged bytes.
 // The base index binds metadata and every ordered image digest.
 
-export async function encodeBackup(data: CabinetCopy, full?: Blob) {
-  const base = full ? await verifyBase(full, new Set()) : undefined;
+export async function encodeBackup(data: CabinetCopy, full?: Blob, options: BackupOptions = {}) {
+  options.signal?.throwIfAborted();
+  const base = full ? await verifyBase(full, new Set(), options) : undefined;
   const parts: Blob[] = [];
   const json = JSON.stringify(data, (_, value) =>
     value instanceof Blob ? { imagePart: parts.push(value) - 1 } : value,
@@ -124,14 +155,17 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob) {
   const images: Part[] = [];
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
+  const report = track(options, "encode", parts.length);
+  await report(0);
   for (const part of parts) {
     if (!part.size) throw Error("Cannot back up an empty image.");
-    const hash = hashes.get(part) ?? (await sum(part));
+    const hash = hashes.get(part) ?? (await sum(part, options.signal));
     hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };
     if (base?.byHash.get(hash)?.size === part.size) item.fromBase = true;
     else payload.push(part);
     images.push(item);
+    await report(images.length);
   }
   validateRecords(data, hashes);
   const manifest = new Blob([
@@ -145,22 +179,26 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob) {
   if (manifest.size > 64 * 1024 * 1024) throw Error("Backup index exceeds 64 MiB.");
   const length = new Uint8Array(4);
   new DataView(length.buffer).setUint32(0, manifest.size);
-  return new Blob([length, await sum(manifest), manifest, ...payload], {
+  return new Blob([length, await sum(manifest, options.signal), manifest, ...payload], {
     type: "application/octet-stream",
   });
 }
-export async function decodeBackup(file: Blob, full?: Blob): Promise<CabinetCopy> {
-  return (await inspectBackup(file, full)).data;
+export async function decodeBackup(
+  file: Blob,
+  full?: Blob,
+  options: BackupOptions = {},
+): Promise<CabinetCopy> {
+  return (await inspectBackup(file, full, options)).data;
 }
 
-export async function inspectBackup(file: Blob, full?: Blob) {
-  const index = await readIndex(file, !!full);
+export async function inspectBackup(file: Blob, full?: Blob, options: BackupOptions = {}) {
+  const index = await readIndex(file, !!full, options.signal);
   const needed = new Set<string>();
   if (full) {
     for (const part of index.images) if (part?.fromBase === true) needed.add(part.hash);
   }
-  const base = full ? await verifyBase(full, needed) : undefined;
-  const { data, integrity } = await unpack(file, index, base);
+  const base = full ? await verifyBase(full, needed, options) : undefined;
+  const { data, integrity } = await unpack(file, index, options, base);
   return { data, integrity };
 }
 
@@ -168,14 +206,18 @@ function invalid(): never {
   throw Error("Invalid, damaged or unsupported Vitrine backup.");
 }
 
-async function readIndex(file: Blob, delta: boolean) {
+async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (file.size < 68) invalid();
   const len = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+  signal?.throwIfAborted();
   if (len > 64 * 1024 * 1024 || len + 68 > file.size) invalid();
   const offset = len + 68;
   const index = await file.slice(68, offset).arrayBuffer();
-  const digest = await sum(index);
-  if (digest !== (await file.slice(4, 68).text())) invalid();
+  const digest = await sum(index, signal);
+  const expected = await file.slice(4, 68).text();
+  signal?.throwIfAborted();
+  if (digest !== expected) invalid();
   const { format, images, json, base: required } = JSON.parse(new TextDecoder().decode(index));
   if (
     format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
@@ -191,13 +233,23 @@ type Index = Awaited<ReturnType<typeof readIndex>>;
 // A base is always verified in full, including records and deleted pages.
 // Only the selected delta's references need detached bytes. Encoding needs
 // just the digest and part sizes; discard the base metadata after validation.
-async function verifyBase(file: Blob, retain: Set<string>): Promise<FullBackup> {
-  const index = await readIndex(file, false);
-  const { byHash } = await unpack(file, index, undefined, retain);
+async function verifyBase(
+  file: Blob,
+  retain: Set<string>,
+  options: BackupOptions,
+): Promise<FullBackup> {
+  const index = await readIndex(file, false, options.signal);
+  const { byHash } = await unpack(file, index, options, undefined, retain);
   return { digest: index.digest, byHash };
 }
 
-async function unpack(file: Blob, index: Index, base?: FullBackup, retain?: Set<string>) {
+async function unpack(
+  file: Blob,
+  index: Index,
+  options: BackupOptions,
+  base?: FullBackup,
+  retain?: Set<string>,
+) {
   let { offset } = index;
   const { required, images, json } = index;
   if (base && required !== base.digest)
@@ -207,6 +259,8 @@ async function unpack(file: Blob, index: Index, base?: FullBackup, retain?: Set<
   const blobs: Blob[] = [];
   const byHash = new Map<string, Blob>();
   const hashes = new Map<Blob, string>();
+  const report = track(options, retain ? "base" : "verify", images.length);
+  await report(0);
   for (const { size, type, hash, fromBase } of images) {
     if (
       !Number.isSafeInteger(size) ||
@@ -226,7 +280,7 @@ async function unpack(file: Blob, index: Index, base?: FullBackup, retain?: Set<
       // exact bytes we checked to IndexedDB, never a reference to the file.
       const slice = file.slice(offset, offset + size, type);
       const bytes = await slice.arrayBuffer();
-      if (bytes.byteLength !== size || (await sum(bytes)) !== hash) invalid();
+      if (bytes.byteLength !== size || (await sum(bytes, options.signal)) !== hash) invalid();
       // Never skip verification of a repeated payload. Share immutable bytes
       // only after checking this occurrence, preserving its own MIME type.
       const previous = byHash.get(hash);
@@ -238,6 +292,7 @@ async function unpack(file: Blob, index: Index, base?: FullBackup, retain?: Set<
     blobs.push(part);
     if (!byHash.has(hash)) byHash.set(hash, part);
     hashes.set(part, hash);
+    await report(blobs.length);
   }
   if (offset !== file.size) invalid();
   const data: CabinetCopy = JSON.parse(json, (_, v) => {

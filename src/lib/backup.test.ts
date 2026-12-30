@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { encodeBackup, decodeBackup, inspectBackup, type CabinetCopy } from "./backup.ts";
+import {
+  encodeBackup,
+  decodeBackup,
+  inspectBackup,
+  type CabinetCopy,
+  type BackupProgress,
+} from "./backup.ts";
 
 const metadata = {
   title: "Joined",
@@ -324,4 +330,74 @@ test("restored delta never depends on media containing the base or the delta", a
   ] as const) {
     assert.equal(new TextDecoder().decode(await blob.arrayBuffer()), expected);
   }
+});
+
+test("progress counts originals, held pages and reused bytes in each phase", async () => {
+  const full = await encodeBackup(source);
+  const events: BackupProgress[] = [];
+  const options = { onProgress: (event: BackupProgress) => events.push(event) };
+  const expected = (phase: BackupProgress["phase"]) =>
+    [0, 1, 2, 3].map((completed) => ({ phase, completed, total: 3 }));
+  const delta = await encodeBackup(source, full, options);
+  assert.deepEqual(events.splice(0), [...expected("base"), ...expected("encode")]);
+  await inspectBackup(delta, full, options);
+  assert.deepEqual(events.splice(0), [...expected("base"), ...expected("verify")]);
+  const empty = await encodeBackup({ ...source, pages: [], journal: { jobs: [], quarantine: [] } });
+  await decodeBackup(empty, undefined, options);
+  assert.deepEqual(events, [{ phase: "verify", completed: 0, total: 0 }]);
+});
+
+test("base, encode and verification cancellation stop the job and permit a clean retry", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const target of ["base", "encode", "verify"]) {
+    const controller = new AbortController();
+    const events: BackupProgress[] = [];
+    const options = {
+      signal: controller.signal,
+      onProgress(event: BackupProgress) {
+        events.push(event);
+        if (event.phase === target && event.completed === 1) controller.abort();
+      },
+    };
+    const operation =
+      target === "encode"
+        ? encodeBackup(source, full, options)
+        : inspectBackup(delta, full, options);
+    await assert.rejects(operation, { name: "AbortError" });
+    assert.deepEqual(events.at(-1), { phase: target, completed: 1, total: 3 });
+  }
+  const restored = await decodeBackup(await encodeBackup(source, full), full);
+  assert.equal(await restored.pages[0].blob.text(), "joined");
+});
+
+test("an abort before reading or during a part read prevents further file access", async () => {
+  const controller = new AbortController();
+  const reason = new Error("Stop reading");
+  const full = await encodeBackup(source);
+  const first = new DataView(await full.slice(0, 4).arrayBuffer()).getUint32(0) + 68;
+  const reads: number[] = [];
+  class Interrupt extends Blob {
+    override slice(start = 0, end?: number, type?: string) {
+      reads.push(start);
+      const slice = super.slice(start, end, type);
+      if (start === first) {
+        const read = slice.arrayBuffer.bind(slice);
+        slice.arrayBuffer = async () => {
+          const bytes = await read();
+          controller.abort(reason);
+          return bytes;
+        };
+      }
+      return slice;
+    }
+  }
+  const media = new Interrupt([full]);
+  const options = { signal: controller.signal };
+  await assert.rejects(decodeBackup(media, undefined, options), reason);
+  assert.equal(reads.at(-1), first);
+  reads.length = 0;
+  await assert.rejects(inspectBackup(media, undefined, options), reason);
+  await assert.rejects(encodeBackup(source, media, options), reason);
+  assert.deepEqual(reads, []);
 });

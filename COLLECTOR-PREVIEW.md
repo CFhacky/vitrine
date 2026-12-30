@@ -126,7 +126,7 @@ PDF progress can be cancelled during page preparation. Wait for the current oper
 
 ## Browser compatibility and recovery
 
-Use current desktop Chrome for the preview. Firefox has partial fixture coverage only. **Avoid WebKit for collection work.** Tests encountered unreadable stored images, failed highlights and a missing original-PDF download. Do not use a private browsing window for persistent storage. This preview does not migrate your old cabinet automatically.
+Use current desktop Chrome for the preview. Firefox has partial fixture coverage only. **Avoid WebKit for collection work.** Automated retests passed OCR, highlights and original PDF downloads after fixes. Long-term storage and device testing are still incomplete. Do not use a private browsing window for persistent storage. This preview does not migrate your old cabinet automatically.
 
 During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.
 
@@ -137,3 +137,5 @@ Reading settings keeps keyboard focus inside the panel. Use Done or Escape to re
 A backup can faithfully preserve a page that was already damaged. Before restoring, check for original checksum warnings, including hidden images and pages inside a spread. Keep older backups if you see a mismatch. Pages without an original checksum can only be checked against the saved archive. Verification and restore keep the dialog open while busy.
 
 PDF import can be stopped while loading a page or extracting text. When you delete the page holding the original PDF, Vitrine checks the receiving page before moving the attachment. If another tab changes that page, reload and review the book before trying again.
+
+Choose **Stop backup** while preparing or verifying a backup to cancel before download or restore. The current file read or checksum may take time to finish. Progress counts file parts, including hidden pages and originals. Wait for the final result before closing the panel. Once the download starts, use your browser’s download controls.

@@ -176,6 +176,21 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   assert.equal(await p.locator(".vt-volume").count(), 3);
 
   await p.setViewportSize({ width: 320, height: 700 });
+  // Check cancellation without touching the OS clipboard or opening browser dialogs.
+  const blocked = await p.evaluate(() => [
+    {key:"c",ctrlKey:true}, {key:"c",metaKey:true}, {key:"a",ctrlKey:true},
+    {key:"s",ctrlKey:true}, {key:"PageDown"}, {key:"ArrowDown"}, {key:" "},
+    {key:"Enter"}, {key:"Home"}, {key:"End"}, {key:"Delete"}, {key:"z",ctrlKey:true},
+  ].filter(init=>!document.body.dispatchEvent(
+    new KeyboardEvent("keydown", {bubbles:true,cancelable:true,...init}),
+  )));
+  assert.deepEqual(blocked, [], "Library swallowed browser shortcuts");
+  await p.evaluate(()=>window.scrollTo(0,0));
+  await p.keyboard.press("PageDown");
+  await p.waitForFunction(()=>window.scrollY > 0);
+  await p.keyboard.press("/");
+  assert.ok(await p.getByLabel("Filter chapters").evaluate(el=>el===document.activeElement));
+  console.log("PASS native gallery shortcuts, keyboard scrolling and filter focus.");
   await button(p, "Start reading").click();
   const zoomCheck = async (percent) => {
     assert.equal(await button(p, /^Reset zoom · [0-9]+%$/).textContent(), percent + "%");

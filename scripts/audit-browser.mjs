@@ -289,9 +289,41 @@ try {
   await waitMessage(p,"0 findings");
   const metadata = { s1: { alternateTitle: "", author: "Rowan", artist: "", tags: [], status: "", notes: "", arcs: [] } };
   await p.evaluate(records => localStorage.setItem("vitrine-series-meta-v1", JSON.stringify(records)), metadata);
+  async function stallRead(page, kind, start) {
+    await page.evaluate(kind => {
+      delete window.releaseRead;
+      const read = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = async function () {
+        if (kind === "header" ? this.size === 4 : this.type === "image/png") {
+          Blob.prototype.arrayBuffer = read;
+          await new Promise(resolve => { window.releaseRead = resolve; });
+        }
+        return read.call(this);
+      };
+    }, kind);
+    await start();
+    await page.waitForFunction(() => !!window.releaseRead);
+  }
+  async function cancelBackup(page) {
+    await button(page, "Stop backup").press("Enter");
+    await page.evaluate(() => window.releaseRead());
+    await waitMessage(page, "Backup cancelled.");
+    await button(page, "Stop backup").waitFor({ state: "hidden" });
+  }
+  const downloads = [];
+  const received = file => downloads.push(file);
+  p.on("download", received);
+  const saved = await snapshot();
+  await stallRead(p, "image", () => button(p, "Download backup").click());
+  await cancelBackup(p);
+  assert.deepEqual(await snapshot(), saved);
+  assert.equal(downloads.length, 0);
   const [download]=await Promise.all([p.waitForEvent("download"),button(p,"Download backup").click()]);
   const path=join(dir,"repaired.vitrine");
   await download.saveAs(path);
+  p.off("download", received);
+  assert.equal(downloads.length, 1);
+  console.log("PASS cancelled backup creation without download or cabinet changes, then retried.");
   const restored=await freshCabinet();
   await button(restored,"Cabinet backup").click();
   await restored.locator("input[accept='.vitrine']").setInputFiles(path);
@@ -299,24 +331,13 @@ try {
   // Hold a real header read so both dismissal paths run mid-verification.
   const fullInput = restored.locator("input[accept='.vitrine']");
   const restoreButton = button(restored, "Restore into empty cabinet");
-  await restored.evaluate(() => {
-    const read = Blob.prototype.arrayBuffer;
-    Blob.prototype.arrayBuffer = async function () {
-      if (this.size === 4) {
-        Blob.prototype.arrayBuffer = read;
-        await new Promise(resolve => { window.releaseHeader = resolve; });
-      }
-      return read.call(this);
-    };
-  });
-  await fullInput.setInputFiles(path);
-  await restored.waitForFunction(() => !!window.releaseHeader);
+  await stallRead(restored, "header", () => fullInput.setInputFiles(path));
   assert.equal(await restoreButton.count(), 0);
   await restored.keyboard.press("Escape");
   assert(await restored.getByRole("dialog").isVisible());
   await restored.mouse.click(5, 5);
   assert(await restored.getByRole("dialog").isVisible());
-  await restored.evaluate(() => window.releaseHeader());
+  await restored.evaluate(() => window.releaseRead());
   await waitMessage(restored, "Verified 2 pages");
   await restoreButton.waitFor();
   await restored.keyboard.press("Escape");
@@ -328,6 +349,16 @@ try {
   await fullInput.setInputFiles(path);
   await waitMessage(restored, "Verified 2 pages");
   console.log("PASS stalled verification resists Escape and outside clicks, then closes and clears the copy.");
+  // Start with a verified copy. Stopping the next check must not bring it back.
+  await stallRead(restored, "header", () => fullInput.setInputFiles(path));
+  await cancelBackup(restored);
+  assert.equal(await restoreButton.count(), 0);
+  assert.equal(await restored.locator("input[accept='.vitrine-delta']").count(), 0);
+  assert.deepEqual(await snapshot(restored), []);
+  await fullInput.setInputFiles(path);
+  await waitMessage(restored, "Verified 2 pages");
+  await restoreButton.waitFor();
+  console.log("PASS cancelled verification revoked the old restore action and allowed a fresh check.");
   // Valid transport checksums alone cannot establish that a journal is safe to
   // render. A malformed selection must also revoke the previous Restore action.
   const json = JSON.stringify({

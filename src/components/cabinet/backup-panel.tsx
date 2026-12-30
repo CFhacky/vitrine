@@ -10,7 +10,7 @@ import { Database } from "lucide-react";
 import { Button } from "./button";
 import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
 import { readImportArchive } from "@/lib/import-journal";
-import { encodeBackup, inspectBackup, type CabinetCopy } from "@/lib/backup";
+import { encodeBackup, inspectBackup, type BackupOptions, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
 type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
@@ -30,6 +30,34 @@ export function BackupPanel({disabled=false, onRepair}: {
    setBusy(true); setMessage("Checking cabinet…");
    try {await task()} catch(e){setMessage(e instanceof Error ? e.message : "Backup operation failed.")}
    finally {setBusy(false)}
+ }
+ const [operation,setOperation] = useState<AbortController|null>(null);
+ async function runBackup(task:(options:BackupOptions)=>Promise<void>){
+   const controller = new AbortController();
+   const {signal} = controller;
+   setOperation(controller);
+   await run(async ()=>{
+     try {
+       let previous = -1;
+       await task({
+         signal,
+         onProgress: ({phase,completed,total})=>{
+           if(signal.aborted) return;
+           const percent = total ? Math.floor(100*completed/total) : 0;
+           if(completed && percent===previous && completed!==total) return;
+           previous=percent;
+           const action = phase==="base" ? "Checking full backup" :
+             phase==="encode" ? "Preparing backup" : "Verifying backup";
+           setMessage(action+" · "+completed+" of "+total+" file parts");
+         }
+       });
+     } catch(error) {
+       if(!signal.aborted) throw error;
+       setMessage("Backup cancelled.");
+     } finally {
+       setOperation(null);
+     }
+   });
  }
  const [issues,setIssues]=useState<ReviewIssue[]>([]);
  const [replacement,setReplacement] = useState<{page: Piece; hash:string; file:File} | null>(null);
@@ -114,8 +142,9 @@ export function BackupPanel({disabled=false, onRepair}: {
  async function verifyFile(file: File, base?: File) {
    setCopy(null);
    if (!base) setFull(null);
-   await run(async () => {
-     const { data, integrity } = await inspectBackup(file, base);
+   await runBackup(async (options) => {
+     const { data, integrity } = await inspectBackup(file, base, options);
+     options.signal?.throwIfAborted();
      validateBackupPreferences(data.preferences);
      if (!base) setFull(file);
      setIntegrity(integrity);
@@ -125,7 +154,7 @@ export function BackupPanel({disabled=false, onRepair}: {
          "Restore in a fresh browser profile." : "Restoring will replace reading preferences."));
    });
  }
- async function backup(base?: File){
+ async function backup(options:BackupOptions,base?: File){
    const raw=await readRawCabinet();
    const shelfIds=new Set(raw.shelves.map(s=>s.id));
    if(raw.issues.some(i=>i.severity==="error") ||
@@ -136,7 +165,8 @@ export function BackupPanel({disabled=false, onRepair}: {
    const preferences=Object.fromEntries([...keys,...raw.shelves.map(s=>"vitrine-reader:"+s.id)].map(k=>[k,localStorage.getItem(k)]));
    const data = {pages,shelves:raw.shelves,journal:await readImportArchive(),preferences};
    validateBackupPreferences(preferences);
-   const file = await encodeBackup(data,base);
+   const file = await encodeBackup(data,base,options);
+   options.signal?.throwIfAborted();
    const link=document.createElement("a");
    link.href=URL.createObjectURL(file);
    link.download="Vitrine-"+new Date().toISOString().slice(0,10)+(base ? ".vitrine-delta" : ".vitrine");
@@ -212,7 +242,7 @@ export function BackupPanel({disabled=false, onRepair}: {
    </ol>
  </details>}
  <PdfOriginals pages={cabinet.pieces}/>
- <Button disabled={busy} onClick={()=>void run(backup)}>Download backup</Button>
+ <Button disabled={busy} onClick={()=>void runBackup(backup)}>Download backup</Button>
  <label>Verify a trusted backup
  <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{
  const file=e.target.files?.[0];if(!file)return;
@@ -223,7 +253,7 @@ export function BackupPanel({disabled=false, onRepair}: {
    <h3 className="font-semibold">Incremental backups</h3>
    <p className="break-words">Full backup · {full.name}</p>
    <p>Keep both files. Each update includes all current records and only the image data missing from this full backup. To restore, verify this full backup first, then select one update.</p>
-   {cabinet.pieces.length > 0 && <Button tone="quiet" disabled={busy} onClick={() => void run(() => backup(full))}>Download incremental backup</Button>}
+   {cabinet.pieces.length > 0 && <Button tone="quiet" disabled={busy} onClick={() => void runBackup(options => backup(options,full))}>Download incremental backup</Button>}
    <label>Verify an incremental backup
      <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine-delta" disabled={busy} onChange={e=>{
        const file=e.target.files?.[0];
@@ -232,6 +262,10 @@ export function BackupPanel({disabled=false, onRepair}: {
      }}/>
    </label>
  </section>}
+ {operation && <Button tone="quiet" disabled={operation.signal.aborted} onClick={()=>{
+   operation.abort();
+   setMessage("Stopping after the current file operation…");
+ }}>Stop backup</Button>}
  <p role="status">{message}</p>
  {copy && integrity && (integrity.mismatched > 0 || integrity.unverified > 0) && (
    <div role="alert" aria-atomic="true" id="backup-integrity" className="text-sm">

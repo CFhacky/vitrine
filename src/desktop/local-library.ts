@@ -35,6 +35,19 @@ function sameFile(before: Stats, after: Stats) {
   );
 }
 
+function requireImage(bytes: Uint8Array) {
+  const dimensions = imageDimensions(bytes);
+  if (
+    !sniffImageMime(bytes) ||
+    !dimensions ||
+    dimensions.width <= 0 ||
+    dimensions.height <= 0 ||
+    dimensions.width * dimensions.height > 48_000_000
+  )
+    throw Error("Unsupported or oversized image.");
+  return dimensions;
+}
+
 async function readRegular(root: string, name: string, signal?: AbortSignal) {
   if (
     !name ||
@@ -166,7 +179,12 @@ function bindCatalog(db: DatabaseSync, key: string, version: number, snapshot: u
 // One catalog per source tree. History remains queryable even if a later
 // version appears at the same relative path. No automatic object deletion.
 // Omit source to read managed copies without binding or migrating the catalog.
-export async function openLocalLibrary(directory: string, source?: string) {
+// Background resumes must never initialize or migrate a catalog.
+export async function openLocalLibrary(
+  directory: string,
+  source?: string,
+  intent: "open" | "resume" = "open",
+) {
   const root = await realpath(directory);
   const input =
     source === undefined
@@ -207,6 +225,7 @@ export async function openLocalLibrary(directory: string, source?: string) {
     else if (info && !existing) throw Error("Missing desktop catalog. Keep its recovery files.");
   }
   if (!existing) {
+    if (intent === "resume") throw Error("Missing desktop catalog. Reconnect before resuming.");
     await connectedSource();
     // A copied object tree without its index must not appear to be a new library.
     const orphaned = await lstat(objects).catch((error) => {
@@ -219,6 +238,8 @@ export async function openLocalLibrary(directory: string, source?: string) {
   try {
     db.exec("PRAGMA busy_timeout=3000;");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
+    if (intent === "resume" && version !== 2)
+      throw Error("Open the current desktop catalog before resuming copies.");
     if (version !== 0 && version !== 1 && version !== 2)
       throw Error("Unsupported desktop catalog version.");
     if (version === 0 && (existing || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()))
@@ -243,10 +264,11 @@ export async function openLocalLibrary(directory: string, source?: string) {
     const catalogFile = await lstat(catalog);
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
     if (version === 1 && input) await verifyLegacySource(db, input);
-    if (input) await mkdir(objects, { recursive: true, mode: 0o700 });
+    if (input && intent === "open") await mkdir(objects, { recursive: true, mode: 0o700 });
     if ((await realpath(objects)) !== objects) throw Error("Linked object directory.");
     if (input && key) {
-      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+      if (intent === "open") db.exec("PRAGMA journal_mode=WAL;");
+      db.exec("PRAGMA synchronous=FULL;");
       if (version === 0) snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
       if (version !== 2) {
         await connectedSource();
@@ -257,11 +279,92 @@ export async function openLocalLibrary(directory: string, source?: string) {
     const add = db.prepare(
       "INSERT INTO history(name,digest,mode,bytes,width,height) VALUES (?,?,?,?,?,?)",
     );
-    async function ingest(
+    // Keep the optional queue beside history so a successful import can
+    // consume its request atomically. Offline opens never create the table.
+    const queueTable = db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='copy_queue'",
+    );
+    // During a drain, probe the primary key instead of grouping every pending
+    // page for each failed job. Another writer can consume it between checks.
+    function hasPendingCopy(id: string) {
+      return (
+        !!queueTable.get() && !!db.prepare("SELECT 1 FROM copy_queue WHERE id=? LIMIT 1").get(id)
+      );
+    }
+    function pendingCopies() {
+      if (!queueTable.get()) return [];
+      return db
+        .prepare("SELECT id, count(*) AS pages FROM copy_queue GROUP BY id ORDER BY min(rowid)")
+        .all();
+    }
+    async function queueCopy(names: string[], signal?: AbortSignal) {
+      if (!names.length || names.length > 4096 || new Set(names).size !== names.length)
+        throw Error("Invalid copy request.");
+      const source = await connectedSource();
+      const id = randomUUID();
+      // Pin paths, bytes and revisions before accepting deferred work.
+      const entries = names.map((name) => ({
+        name,
+        prior: latest.get(name)?.revision ?? null,
+        digest: "",
+      }));
+      for (const entry of entries) {
+        signal?.throwIfAborted();
+        const { bytes } = await readRegular(source, entry.name, signal);
+        requireImage(bytes);
+        entry.digest = sha(bytes);
+      }
+      signal?.throwIfAborted();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        checkBinding(db, key);
+        if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+        db.exec(
+          "CREATE TABLE IF NOT EXISTS copy_queue (id TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, prior INTEGER, PRIMARY KEY(id,name)) STRICT",
+        );
+        const addPage = db.prepare("INSERT INTO copy_queue(id,name,digest,prior) VALUES (?,?,?,?)");
+        for (const { name, digest, prior } of entries) addPage.run(id, name, digest, prior);
+        db.exec("COMMIT");
+        return id;
+      } catch (error) {
+        db.exec("ROLLBACK");
+        throw error;
+      }
+    }
+    function cancelCopy(id: string) {
+      if (!key) throw Error("Reconnect the source before cancelling.");
+      checkBinding(db, key);
+      if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+      if (!queueTable.get()) return 0;
+      return db.prepare("DELETE FROM copy_queue WHERE id=?").run(id).changes;
+    }
+    async function resumeCopy(id: string, signal?: AbortSignal, progress?: (done: number) => void) {
+      await connectedSource();
+      if (!queueTable.get()) throw Error("Unknown or completed copy.");
+      const rows = db
+        .prepare("SELECT name,digest,prior FROM copy_queue WHERE id=? ORDER BY rowid LIMIT 4097")
+        .all(id);
+      if (!rows.length) throw Error("Unknown or completed copy.");
+      if (rows.length > 4096) throw Error("Invalid queued copy.");
+      const expected = new Map(
+        rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
+      );
+      return importBatch([...expected.keys()], "copy", signal, progress, { id, expected });
+    }
+    function ingest(
       names: string[],
       mode: Mode,
       signal?: AbortSignal,
       progress?: (done: number) => void,
+    ) {
+      return importBatch(names, mode, signal, progress);
+    }
+    async function importBatch(
+      names: string[],
+      mode: Mode,
+      signal?: AbortSignal,
+      progress?: (done: number) => void,
+      queued?: { id: string; expected: Map<string, { digest: unknown; prior: unknown }> },
     ) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
       if (names.length > 4096 || new Set(names).size !== names.length)
@@ -281,16 +384,10 @@ export async function openLocalLibrary(directory: string, source?: string) {
         signal?.throwIfAborted();
         const { bytes, info } = await readRegular(source, name, signal);
         scanned.set(name, info);
-        const dimensions = imageDimensions(bytes);
-        if (
-          !sniffImageMime(bytes) ||
-          !dimensions ||
-          dimensions.width <= 0 ||
-          dimensions.height <= 0 ||
-          dimensions.width * dimensions.height > 48_000_000
-        )
-          throw Error("Unsupported or oversized image.");
+        const dimensions = requireImage(bytes);
         const digest = sha(bytes);
+        if (queued && queued.expected.get(name)?.digest !== digest)
+          throw Error("Queued image changed. Restore the original or queue a new copy.");
         if (mode === "copy" && !managed.has(digest))
           managed.set(digest, await persist(objects, digest, bytes, signal));
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
@@ -300,10 +397,15 @@ export async function openLocalLibrary(directory: string, source?: string) {
       db.exec("BEGIN IMMEDIATE");
       try {
         checkBinding(db, key);
+        // A cancelled or competing worker cannot publish stale results.
+        if (queued && cancelCopy(queued.id) !== names.length)
+          throw Error("Queued copy was cancelled or completed elsewhere.");
         let saved = 0;
         for (const item of pending) {
           const prior = latest.get(item.name);
           if (prior?.digest === item.digest && prior.mode === mode) continue;
+          if (queued && (prior?.revision ?? null) !== queued.expected.get(item.name)?.prior)
+            throw Error("Queued revision changed. Review the current catalog.");
           if (prior?.revision !== priorRevisions.get(item.name))
             throw Error("Catalog changed during import. Retry the batch.");
           add.run(item.name, item.digest, mode, item.bytes, item.width, item.height);
@@ -359,7 +461,17 @@ export async function openLocalLibrary(directory: string, source?: string) {
         throw Error("Catalog metadata does not match the image.");
       return bytes;
     }
-    return { ingest, list, read, close: () => db.close() };
+    return {
+      ingest,
+      list,
+      read,
+      queueCopy,
+      pendingCopies,
+      hasPendingCopy,
+      cancelCopy,
+      resumeCopy,
+      close: () => db.close(),
+    };
   } catch (error) {
     db.close();
     throw error;

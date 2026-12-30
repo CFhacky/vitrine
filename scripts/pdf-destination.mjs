@@ -36,17 +36,21 @@ export async function checkPdfDestination(page, snapshot) {
           };
         case 4:
           throw new DOMException("Picker denied", "NotAllowedError");
+        case 5:
+          throw new DOMException("Picker blocked", "SecurityError");
+        case 6:
+          throw new Error("Picker unavailable");
         default:
           return handle;
       }
     };
   });
-  for (let pick = 1; pick <= 5; pick++) {
+  for (let pick = 1; pick <= 7; pick++) {
     await button("Studio").click();
     await button("Export PDF").click();
     await page.waitForFunction((n) => window.pdfPicks === n, pick);
     await button("Cancel PDF export").waitFor({ state: "hidden" });
-    if (pick < 5) {
+    if (pick < 7) {
       assert.deepEqual(downloads, [], "Unexpected fallback on attempt " + pick);
       assert.deepEqual(await snapshot(page), baseline);
     }
@@ -67,6 +71,6 @@ export async function checkPdfDestination(page, snapshot) {
   assert.deepEqual(downloads, []);
   page.off("download", received);
   console.log(
-    "PASS PDF picker cancellation and denial, denied write, disk-full stream, no alternate download and direct 14-sheet retry.",
+    "PASS PDF picker cancellation, denial, security and unexpected errors, denied write, disk-full stream, no alternate download and direct 14-sheet retry.",
   );
 }

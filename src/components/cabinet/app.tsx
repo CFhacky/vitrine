@@ -270,9 +270,9 @@ async function savePdfBlob(blob: Blob, fileName: string) {
     if (selected) {
       throw new Error("Could not save the PDF to the chosen file. Check permissions and free space, then retry.");
     }
-    if (error instanceof DOMException && (error.name === "AbortError" || error.name === "NotAllowedError")) throw error;
-    triggerBlobDownload(blob, fileName);
-    return "requested" as const;
+    // browser-fs-access already requests a download on unsupported browsers.
+    // A rejected picker must never trigger a second, unapproved destination.
+    throw error;
   }
 }
 
@@ -445,7 +445,7 @@ function ReadyCabinet() {
   const progressRef = useRef(progress);
   progressRef.current = progress;
   const gatherRef = useRef<(target?: string) => Promise<void>>(async () => {});
-  const actRef = useRef<(command: Command, target: EventTarget | null) => void>(() => {});
+  const actRef = useRef<(command: Command, target: EventTarget | null) => boolean>(() => false);
 
   useEffect(() => {
     void bootCabinet();
@@ -496,8 +496,9 @@ function ReadyCabinet() {
       if (!command) return;
       if (isEditableTarget(event.target) && !runsWhileTyping(command.id)) return;
       if (isControlTarget(event.target) && (command.id === "open" || command.id === "mark")) return;
-      event.preventDefault();
-      actRef.current(command, event.target);
+      // Matching a key does not mean this view handles it. Preserve native
+      // scrolling, selection and browser shortcuts unless we act on it.
+      if (actRef.current(command, event.target)) event.preventDefault();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1565,7 +1566,11 @@ function ReadyCabinet() {
         : quality === "compact"
           ? { maxWidth: 1200, jpegQuality: 0.82 }
           : undefined;
-    const seriesSlug = (chosen[0]?.seriesName || "vitrine")
+    // A batch may span series, even inside a single ten-chapter part.
+    // Keep each file's metadata tied to its own chapters.
+    const mixed = chosen.some(item => item.shelfId !== chosen[0].shelfId);
+    const collectionTitle = "Vitrine collection";
+    const seriesSlug = mixed ? "vitrine-collection" : (chosen[0]?.seriesName || "vitrine")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "vitrine";
@@ -1619,7 +1624,8 @@ function ReadyCabinet() {
             angle || crop ? (await editedStill(original, angle, crop)).blob : original;
           signal.throwIfAborted();
           yield {
-            chapter: piece === item.pieces[0] ? item.label : undefined,
+            chapter: piece !== item.pieces[0] ? undefined
+              : mixed ? item.seriesName + " — " + item.label : item.label,
             bytes: new Uint8Array(await blob.arrayBuffer()),
             mime: blob.type || piece.mime || "image/jpeg",
           };
@@ -1632,10 +1638,12 @@ function ReadyCabinet() {
     try {
       if (mode === "combined") {
         const pages = loadPages(chosen,volume?.matter);
-        const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title: volume?.title ?? chosen[0]?.seriesName});
+        const title = mixed ? collectionTitle : chosen[0].seriesName;
+        const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
         const fileName = volume ? safeSegment(volume.title) + ".pdf" :
+          mixed ? seriesSlug + ".pdf" :
           firstNum !== null && firstNum !== undefined && lastNum !== null && lastNum !== undefined
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
@@ -1653,15 +1661,18 @@ function ReadyCabinet() {
           const slice = chosen.slice(i, i + chunkSize);
           if (!slice.some(ch => ch.pieces.length)) continue;
           const pages = loadPages(slice);
-          const pdf = await chapterPdf(pages, undefined, {...options, title: volume?.title ?? chosen[0]?.seriesName});
+          const mixedPart = slice.some(item => item.shelfId !== slice[0].shelfId);
+          const title = mixedPart ? collectionTitle : slice[0].seriesName;
+          const pdf = await chapterPdf(pages, undefined, {...options, title});
+          const prefix = mixed ? safeSegment(title) : seriesSlug;
           const first = slice[0]?.number;
           const last = slice.at(-1)?.number;
           const name =
-            slice.length === 1 && first !== null && first !== undefined
-              ? `${safeSegment(chapterFolder(first, slice[0]?.label ?? "Chapter"))}.pdf`
-              : first !== null && first !== undefined && last !== null && last !== undefined
-                ? `${seriesSlug}-ch-${first}-${last}.pdf`
-                : `${seriesSlug}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
+            slice.length === 1 && first != null
+              ? (mixed ? prefix + "-" : "") + safeSegment(chapterFolder(first, slice[0].label)) + ".pdf"
+              : !mixedPart && first != null && last != null
+                ? `${prefix}-ch-${first}-${last}.pdf`
+                : `${prefix}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
           files.push({ name: String(i + 1).padStart(4, "0") + "-" + name, blob: pdf });
         }
         if (files.length === 0) {
@@ -1669,7 +1680,7 @@ function ReadyCabinet() {
           return;
         }
         signal.throwIfAborted();
-        const zipBlob = await zipStored(files);
+        const zipBlob = await zipStored(files, signal);
         signal.throwIfAborted();
         const zipName = `${seriesSlug}-pdfs.zip`;
         triggerBlobDownload(zipBlob, zipName);
@@ -1958,62 +1969,67 @@ function ReadyCabinet() {
   }
 
   actRef.current = (command, target) => {
-    if (keysOpen && command.id !== "close" && command.id !== "help") return;
+    if (keysOpen && command.id !== "close" && command.id !== "help") return false;
     if (command.id === "close") {
-      if (isEditableTarget(target)) {
-        if (target instanceof HTMLElement) target.blur();
-        return;
-      }
-      if (keysOpen) return setKeysOpen(false);
-      if (openPieceId) return setOpenPieceId(null);
-      if (handoff) return setHandoff(null);
-      if (readingChapterKey) return setReadingChapterKey(null);
-      if (pickedPages.size > 0) return setPickedPages(new Set());
-      if (query) { setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); return setQuery(""); }
-      return;
+      if (isEditableTarget(target) && target instanceof HTMLElement) target.blur();
+      else if (keysOpen) setKeysOpen(false);
+      else if (openPieceId) setOpenPieceId(null);
+      else if (handoff) setHandoff(null);
+      else if (readingChapterKey) setReadingChapterKey(null);
+      else if (pickedPages.size > 0) setPickedPages(new Set());
+      else if (query) {
+        setSelectedChapters(new Set());
+        setPickedPages(new Set());
+        setExpandedChapter(null);
+        setQuery("");
+      } else return false;
+      return true;
     }
-    if (command.id === "help") return setKeysOpen((open) => !open);
-    if (command.id === "search" || command.id === "find") {
-      document.getElementById("search")?.focus();
-      return;
+    if (command.id === "help") {
+      setKeysOpen((open) => !open);
+      return true;
     }
-    if (command.id === "address") {
-      document.getElementById("page-url")?.focus();
-      return;
+    if (command.id === "search" || command.id === "find" || command.id === "address") {
+      const field = document.getElementById(command.id === "address" ? "page-url" : "search");
+      if (!field) return false;
+      field.focus();
+      return true;
     }
     if (command.id === "gather") {
       void runImport();
-      return;
+      return true;
     }
-    if (command.id === "undo") {
+    if (command.id === "undo" && undoStack.current.length > 0) {
       void undoDelete();
-      return;
+      return true;
     }
     if (command.id === "remove" && expandedChapter && pickedPages.size > 0) {
       const ids = [...pickedPages];
       void deletePiecesByIds(ids, `${ids.length} page${ids.length === 1 ? "" : "s"}`);
-      return;
+      return true;
     }
     if (command.id === "nextChapter" && readingChapter) {
       stepReaderChapter(1);
-      return;
+      return true;
     }
     if (command.id === "prevChapter" && readingChapter) {
       stepReaderChapter(-1);
-      return;
+      return true;
     }
     if ((command.id === "next" || command.id === "down") && readingChapter) {
       const idx = readingPieces.findIndex((p) => p.id === cursorPieceId);
       const next = readingPieces[idx + 1];
       if (next) setCursorPieceId(next.id);
       else stepReaderChapter(1);
-      return;
+      return true;
     }
     if ((command.id === "prev" || command.id === "up") && readingChapter) {
       const idx = readingPieces.findIndex((p) => p.id === cursorPieceId);
       const prev = readingPieces[idx - 1];
       if (prev) setCursorPieceId(prev.id);
+      return true;
     }
+    return false;
   };
 
   const continuePiece = useMemo(() => {
