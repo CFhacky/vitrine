@@ -141,3 +141,9 @@ PDF import can be stopped while loading a page or extracting text. When you dele
 Choose **Stop backup** while preparing or verifying a backup to cancel before download or restore. The current file read or checksum may take time to finish. Progress counts file parts, including hidden pages and originals. Wait for the final result before closing the panel. Once the download starts, use your browser’s download controls.
 
 **Cabinet backup → Original PDFs** includes PDFs whose last page is held for review. Save a copy there without releasing the page into the library. Refresh the tab first if another window changed held pages.
+
+## Optional OCR languages
+
+In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. The preview recognizes those two files by their contents. A renamed file from another version may be refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image.
+
+If a held page and a visible page share a source address, move the visible page to another shelf before retrying Restore. The review queue keeps the held copy until the restore adds its own page.

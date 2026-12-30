@@ -196,6 +196,55 @@ try {
     await button(panel, "Recognize this page").click();
     await model;
   }
+  const language = panel.locator(".vt-model summary");
+  const modelFile = panel.getByLabel("Local language model");
+  const sentinel = "private-model-fixture";
+  const leaks = [];
+  const observe = (request) => {
+    if (request.url().includes(sentinel)) leaks.push(request.method());
+  };
+  p.context().on("request", observe);
+  const chooser = p.waitForEvent("filechooser");
+  await language.press("Enter");
+  await p.keyboard.press("Tab");
+  assert(await modelFile.evaluate((el) => el === document.activeElement));
+  await p.keyboard.press("Enter");
+  const picker = await chooser;
+  await picker.setFiles({
+    name: sentinel + ".traineddata",
+    mimeType: "application/octet-stream",
+    buffer: Buffer.alloc(1130365),
+  });
+  await panel.getByText("OCR language · Local file").waitFor();
+  assert(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth));
+  await button(panel, "Recognize this page").press("Enter");
+  await panel
+    .getByRole("status")
+    .filter({ hasText: /Unrecognized OCR model/ })
+    .waitFor();
+  assert.equal(modelRequests, 0);
+  assert.equal((await panel.innerText()).includes(sentinel), false);
+  assert.equal(
+    await p.evaluate((name) => JSON.stringify(localStorage).includes(name), sentinel),
+    false,
+  );
+  await button(panel, "Use English").press("Enter");
+  assert(await modelFile.evaluate((el) => el === document.activeElement && !el.files.length));
+  await modelFile.setInputFiles({
+    name: sentinel + ".traineddata",
+    mimeType: "application/octet-stream",
+    buffer: Buffer.from("bad"),
+  });
+  await p.keyboard.press("Escape");
+  await panel.waitFor({ state: "hidden" });
+  await search.press("Enter");
+  await panel.getByText("OCR language · English").waitFor();
+  assert.equal(await modelFile.evaluate((el) => el.files.length), 0);
+  p.context().off("request", observe);
+  assert.deepEqual(leaks, []);
+  console.log(
+    "PASS keyboard model chooser, digest rejection, English reset and private filename checks.",
+  );
   await startRecognition();
   await button(panel, "Cancel recognition").click();
   await panel.getByText("Recognition cancelled.").waitFor();

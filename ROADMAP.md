@@ -4,7 +4,7 @@ Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and
 
 ## Release readiness on 2026-12-30
 
-**Development preview. No 1.0 candidate yet.** Keep every test on disposable profiles. Keep WebKit experimental until repeated PDF survival and metadata edit tests pass. Recheck the GitHub branch head, any running job and local edits first.
+**Development preview. No 1.0 candidate yet.** Keep every test on disposable profiles. Keep WebKit experimental pending longer storage tests. Next recheck held-page collisions between tabs, worker restart, and the newest publishing changes before broader field trials. Recheck the GitHub branch head, any running job and local edits first.
 
 | Area | Demonstrated in isolation | Still required |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and
 | 0.3–0.4 | Edition links, smart collections, responsive reader, keyboard controls | Physical touch devices, screen readers and wider migration samples |
 | 0.5 | Reversible layouts, original-preserving publishing, ZIP64 and delta backups | Large illustrated workloads, removable media and independent reader compatibility |
 | 0.6 | Native catalog, watched-folder and browser transfer prototypes | Same-machine shell comparison, full native integration, drives, durable background work, notifications, installer, upgrades and rollback on Windows |
-| 0.7 | English page OCR, PDF text, tag navigation, suggested visual matches | Licensed multilingual material, automatic region accuracy and sustained indexing |
+| 0.7 | Local English OCR and optional French and Spanish files, PDF text, tag navigation, suggested visual matches | Licensed multilingual material, automatic region accuracy and sustained indexing |
 | 1.0 | Automated accessibility and privacy checks, synthetic restart and migration fixtures | WebKit failures, manual accessibility, real-device performance, clean installation and rollback, independent release review |
 
 ## Working preview
@@ -238,3 +238,12 @@ Run 560eb813-790c-8330-bace-bdf8161371bf, group 39ba from [0e04e23](https://gith
 - **39ba/qa** 16:24:21–16:25:03. [Directory substitution test](src/desktop/local-library.test.ts) previously published after a directory move while the catalog was locked. Now a changed object directory aborts publication, retains the queue and permits retry after reconnection. 33 Linux desktop tests passed. Windows junctions remain untested.
 - **39ba/ux** 16:24:18–16:25:24. [Search](scripts/text-search-browser.mjs) returns focus to the input after OCR if focus was still on its control. Chromium and WebKit passed. 16:25:55–16:27:32 [Settings](scripts/accessibility-browser.mjs) covered zoom limits, trim reset, landscape and 200% text at 320×480. Both engines passed 28 states. Screen reader testing remains open.
 - **39ba/storage** 16:24:24–16:25:52. [Originals in hidden and nested pages](src/lib/backup.test.ts) are discoverable without releasing them. Full and incremental checks, mismatched digest and deduplication included in 22 focused passes. Refresh after changes in another tab.
+
+### Language files and held-page conflicts, 2026-12-30
+
+Run 560eb813-790c-8330-bace-bdf8161371bf, group 39ba from [7f2cac3](https://github.com/CFhacky/vitrine/commit/7f2cac35078f491e71f4b5c3271dcb0cdae41526). UTC observations below.
+
+- **39ba/root** through 16:30:30. Integrated the concurrent language experiment with the reader focus fixes. The worker uses a snapshot of the verified bytes. Ran [language fixture](scripts/ocr-languages.mjs) on Chromium, Firefox and WebKit with two existing local models, deliberately swapped names and changed bytes. Correct models recognized both three-word accent samples. Changed files were refused. Original digests and text survived reload. External requests blocked. No models committed. Run VITRINE_BROWSER=chromium node scripts/ocr-languages.mjs fra.traineddata spa.traineddata. No accuracy claim for illustrated pages. TypeScript, build and 236 tests passed. Browser suite ongoing.
+- **39ba/ux** 16:27:58–16:29:46. [Language picker](scripts/text-search-browser.mjs) tested via Enter and Tab. Wrong model, English reset, reopen and filename checks passed in three engines. Firefox also passed all 28 reader accessibility states after zoom fixes.
+- **39ba/qa** 16:27:19–16:28:10. [Publishing](scripts/library-browser.mjs) with --mupdf --pdf-batches passed 23 checks including 55 rendered sheets, 13 matching CBZ pages, direct-save failures, ZIP cancellation, destination labels and 144-page restore.
+- **39ba/storage** 16:27:01–16:28:39. [Held-page restore](scripts/book-browser.mjs) used to discard a held image if its address already existed. Chromium confirmed both versions, repair history and original PDF survived reload and retry. Cross-tab replacement of the held record requires separate testing.

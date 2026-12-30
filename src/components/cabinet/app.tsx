@@ -667,11 +667,11 @@ function ReadyCabinet() {
   async function restoreQuarantined(item: QuarantinedPage) {
     try {
       const [saved] = await addPiecesBatch([item.input]);
-      if (!saved && !getCabinetSnapshot().pieces.some(p => p.shelfId === item.input.shelfId &&
-        p.imageUrl === item.input.imageUrl && p.sourcePage === item.input.sourcePage)) {
-        throw new Error("Could not confirm restoration. Original retained.");
+      // A duplicate URL says nothing about the saved bytes, history or PDF.
+      // Release only after this restore actually committed its own record.
+      if (!saved) {
+        throw new Error("Another page already uses this address. Move it to another shelf, then retry. The held page is safe.");
       }
-      // Commit the original to the cabinet before removing its quarantine copy.
       await releasePage(item.id);
       URL.revokeObjectURL(item.previewUrl);
       heldUrls.current.delete(item.previewUrl);

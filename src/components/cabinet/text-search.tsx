@@ -28,6 +28,7 @@ function SearchPanel({ current, onJump }: Props) {
   const [throughOnly, setThroughOnly] = useState(false);
   const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
+  const [model, setModel] = useState<File>();
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
@@ -83,7 +84,7 @@ function SearchPanel({ current, onJump }: Props) {
     try {
       await recognizePage(current, task.signal, (message) => {
         if (!task.signal.aborted) setStatus(message);
-      });
+      }, model);
       if (!task.signal.aborted) {
         // The recognition button disappears on success. Leave readers who
         // have already moved on to another control where they are.
@@ -104,7 +105,7 @@ function SearchPanel({ current, onJump }: Props) {
   return (
     <>
       <Dialog.Description>
-        Search saved PDF text and English OCR across the library. Recognition runs on this device
+        Search saved PDF text and OCR across the library. Recognition runs on this device
         and can miss or misread words.
       </Dialog.Description>
       <label>
@@ -135,6 +136,25 @@ function SearchPanel({ current, onJump }: Props) {
         />
         Only pages read in this series through here
       </label>
+      {!source && (
+        <details className="vt-model">
+          <summary>OCR language · {model ? "Local file" : "English"}</summary>
+          <p>English is included. For French or Spanish, use fra.traineddata or spa.traineddata from tessdata_fast 4.1.0. Close search to clear your selection.</p>
+          <label>Local language model
+            <input type="file" accept=".traineddata" disabled={busy}
+              onChange={(event) => {
+                setModel(event.currentTarget.files?.[0]);
+                setStatus("");
+              }} />
+          </label>
+          {model && <button type="button" disabled={busy} onClick={(event) => {
+            const input = event.currentTarget.closest("details")?.querySelector("input");
+            if (input) { input.value = ""; input.focus(); }
+            setModel(undefined);
+            setStatus("");
+          }}>Use English</button>}
+        </details>
+      )}
       <div className="vn-row">
         <span>{source ? "This page · " + source.toUpperCase() : "No text on this page"}</span>
         {busy ? (

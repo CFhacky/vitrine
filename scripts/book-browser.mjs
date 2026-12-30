@@ -30,6 +30,8 @@ try {
     window.cabinet=cabinet;
     import { holdPage, readImportArchive } from "../src/lib/import-journal";
     window.journal={holdPage,readImportArchive};
+    import { toast } from "sonner";
+    window.notices=()=>toast.getHistory().map(item=>item.title);
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
@@ -526,6 +528,11 @@ try {
         ...owner,
         blob: await copy(pieceBlob(owner.id)),
         pdfSource: { ...owner.pdfSource, blob: await copy(owner.pdfSource.blob) },
+        imageRevision: "held-repair",
+        imageHistory: [{
+          revision: "held-repair", width: 1, height: 1, bytes: 5, mime: "image/png",
+          blob: new Blob(["prior"], { type: "image/png" }),
+        }],
       };
       await window.journal.holdPage({ id: "held-pdf", input, rowKey: "review", reason: "Review" });
       await removePieces([owner.id]);
@@ -544,6 +551,59 @@ try {
     assert.deepEqual(await restored.evaluate(async () =>
       (await window.journal.readImportArchive()).quarantine.map((row) => row.id)), ["held-pdf"]);
     console.log("PASS held-only PDF downloaded byte for byte without releasing the page.");
+    await control("Close").click();
+    // A new render can occupy the same address without owning the held
+    // bytes, repair history or attached PDF. Do not release on URL alone.
+    await restored.evaluate(async (png) => {
+      const { input } = (await window.journal.readImportArchive()).quarantine[0];
+      await window.cabinet.addPiece({
+        ...input, title: "Different render", width: 1, height: 1,
+        blob: new Blob([new Uint8Array(png)], {type:"image/png"}),
+        pdfSource: undefined, imageHistory: undefined, imageRevision: undefined,
+        pageText: undefined, sourceDigest: undefined,
+      });
+    }, Array.from(bytes));
+    await restored.getByText("Held for review (1)", { exact: true }).click();
+    await control("Restore").click();
+    await restored.waitForFunction(() => window.notices().some((text) =>
+      /already uses this address/.test(text)));
+    await restored.reload();
+    await restored.waitForFunction(() => window.cabinet.getCabinetSnapshot().ready);
+    const conflict = await restored.evaluate(async () => {
+      const [held] = (await window.journal.readImportArchive()).quarantine;
+      const saved = window.cabinet.getCabinetSnapshot().pieces.find(p => p.title === "Different render");
+      return {
+        saved: Array.from(new Uint8Array(await window.cabinet.pieceBlob(saved.id).arrayBuffer())),
+        held: held?.id,
+        history: await held?.input.imageHistory[0].blob.text(),
+        pdf: held && Array.from(new Uint8Array(await held.input.pdfSource.blob.arrayBuffer())),
+      };
+    });
+    assert.equal(conflict.held, "held-pdf");
+    assert.deepEqual(conflict.saved, Array.from(bytes));
+    assert.equal(conflict.history, "prior");
+    assert.deepEqual(conflict.pdf, Array.from(book.buffer));
+    await restored.evaluate(async () => {
+      const c = window.cabinet;
+      const saved = c.getCabinetSnapshot().pieces.find(p => p.title === "Different render");
+      const shelf = await c.addShelf("Other edition");
+      await c.movePieces([saved.id], shelf.id);
+    });
+    await restored.getByText("Held for review (1)", { exact: true }).click();
+    await control("Restore").click();
+    await restored.getByText("Held for review (1)", { exact: true }).waitFor({ state: "hidden" });
+    await restored.reload();
+    await restored.waitForFunction(() => window.cabinet.getCabinetSnapshot().ready);
+    const retry = await restored.evaluate(async () => {
+      const owner = window.cabinet.getCabinetSnapshot().pieces.find(p => p.pdfSource);
+      return [
+        (await window.journal.readImportArchive()).quarantine.length,
+        await owner.imageHistory[0].blob.text(),
+        Array.from(new Uint8Array(await owner.pdfSource.blob.arrayBuffer())),
+      ];
+    });
+    assert.deepEqual(retry, [0, "prior", Array.from(book.buffer)]);
+    console.log("PASS duplicate URL kept both versions, held history and PDF. Retry after moving succeeded.");
     await restored.close();
     console.log(
       "PASS fresh-profile restore retained PDF pixels, text coordinates and exact original PDF bytes.",
