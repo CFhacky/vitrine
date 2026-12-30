@@ -50,12 +50,10 @@ function accumulated(saved: string[], next: string[]) {
   return [...new Set([...saved, ...next])];
 }
 
+type Visits = { page: Progress["page"]; ids: Set<string> };
+
 // Apply only this reader’s edits. An unchanged bookmark must not undo a peer removal.
-function mergeProgress(before: Progress, next: Progress, latest: Progress): Progress {
-  const page = { ...latest.page };
-  for (const [chapter, id] of Object.entries(next.page)) {
-    if (before.page[chapter] !== id) page[chapter] = id;
-  }
+function mergeProgress(before: Progress, next: Progress, latest: Progress, visits: Visits): Progress {
   const bookmarks = new Set(latest.bookmarks);
   if (before.bookmarks !== next.bookmarks) {
     const old = new Set(before.bookmarks);
@@ -63,17 +61,16 @@ function mergeProgress(before: Progress, next: Progress, latest: Progress): Prog
     for (const id of old) if (!updated.has(id)) bookmarks.delete(id);
     for (const id of updated) if (!old.has(id)) bookmarks.add(id);
   }
-  const visit = next.history[0];
+  const recent = [...visits.ids].slice(-60).reverse();
   return {
     ...latest,
-    page,
+    page: { ...latest.page, ...visits.page },
     bookmarks: [...bookmarks],
     seen: accumulated(latest.seen, next.seen),
     exported: accumulated(latest.exported, next.exported),
-    history:
-      visit && visit !== before.history[0]
-        ? [visit, ...latest.history.filter((id) => id !== visit)].slice(0, 60)
-        : latest.history,
+    history: recent.length
+      ? [...new Set([...recent, ...latest.history])].slice(0, 60)
+      : latest.history,
     fit: next.fit === before.fit ? latest.fit : next.fit,
     rtl: next.rtl === before.rtl ? latest.rtl : next.rtl,
   };
@@ -81,17 +78,14 @@ function mergeProgress(before: Progress, next: Progress, latest: Progress): Prog
 
 // Another tab can clear the entire record. Carry only local changes into
 // the empty record, including any visits pending after a refused write.
-function afterReset(before: Progress, next: Progress): Progress {
+function afterReset(before: Progress, next: Progress, visits: Visits): Progress {
   const added = (prior: string[], current: string[]) => {
     const old = new Set(prior);
     return current.filter(id => !old.has(id));
   };
-  const changes = mergeProgress(before, next, EMPTY);
-  const history = [...new Set([...changes.history, ...added(before.history, next.history)])].slice(0, 60);
   return {
-    ...changes,
-    history,
-    seen: [...new Set([...added(before.seen, next.seen), ...history])],
+    ...mergeProgress(before, next, EMPTY, visits),
+    seen: [...new Set([...added(before.seen, next.seen), ...visits.ids])],
     exported: added(before.exported, next.exported),
   };
 }
@@ -110,10 +104,26 @@ export function createProgressWriter(
   // A failed write changes the in-memory view only. Retry its edits against
   // the last successful baseline, even if a different tab has since saved.
   let baseline = initial;
+  let previous = initial;
+  const visits: Visits = { page: {}, ids: new Set() };
   let pending = false;
   let snapshot: string | undefined;
   let savedList: ReturnType<typeof readListProgress>["readLater"];
   return (next: Progress): Progress => {
+    // Capture the actual turns. Returning to an earlier page during a
+    // storage failure can leave both the head and chapter equal to baseline.
+    const id = next.history[0];
+    if (id && id !== previous.history[0]) {
+      // Keep every distinct pending visit for seen, newest last for history.
+      visits.ids.delete(id);
+      visits.ids.add(id);
+    }
+    if (next.page !== previous.page) {
+      for (const [chapter, page] of Object.entries(next.page)) {
+        if (previous.page[chapter] !== page) visits.page[chapter] = page;
+      }
+    }
+    previous = next;
     try {
       const target = storage ?? localStorage;
       const raw = target.getItem(PROGRESS_KEY);
@@ -127,11 +137,15 @@ export function createProgressWriter(
             baseline,
             next,
             unchanged ? baseline : decodeProgress(data as Partial<Progress>),
+            visits,
           )
-        : baseline === EMPTY ? next : afterReset(baseline, next);
+        : baseline === EMPTY ? next : afterReset(baseline, next, visits);
       const serialized = JSON.stringify({ ...data, ...merged, readLater: data.readLater });
       target.setItem(PROGRESS_KEY, serialized);
       baseline = merged;
+      previous = merged;
+      visits.page = {};
+      visits.ids.clear();
       snapshot = serialized;
       savedList = data.readLater;
     } catch {

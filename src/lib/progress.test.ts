@@ -177,3 +177,57 @@ test("pending visits survive a peer reset without bringing back old state", () =
   const retry = write(turn(saved, "third"));
   assert.deepEqual(retry.history, ["third", "second", "first"]);
 });
+
+test("a rollback retains pending revisits and a new note bookmark without claiming hidden marks", () => {
+  const disk = cabinet();
+  const write = createProgressWriter(start, disk);
+  disk.full = true;
+  const first = write(turn(start, "first"));
+  const second = write(turn(first, "second"));
+  const back = write(turn(second, "a"));
+  // The peer restored its own preferences. The old bookmark "b" was
+  // removed there, and the unavailable bookmark must stay untouched.
+  disk.raw = JSON.stringify({ ...start, page: { chapter: "peer" }, history: ["peer", "a"], bookmarks: ["hidden"] });
+  disk.full = false;
+  const result = write({ ...back, bookmarks: [...back.bookmarks, "new-note"] });
+  assert.deepEqual(result.history, ["a", "second", "first", "peer"]);
+  assert.deepEqual(result.page, { chapter: "a" });
+  assert.deepEqual(result.bookmarks, ["hidden", "new-note"]);
+  assert.deepEqual(JSON.parse(disk.raw), result);
+
+  // The retry succeeded. A later bookmark edit must not replay those visits.
+  const newer = turn(result, "another-tab");
+  disk.raw = JSON.stringify(newer);
+  const edited = write({ ...result, bookmarks: ["hidden"] });
+  assert.deepEqual(edited.history, newer.history);
+  assert.deepEqual(edited.page, newer.page);
+});
+
+test("a peer reset retains pending visits to previously read pages in order", () => {
+  const known = { ...start, history: ["a", "b", "c"], seen: ["a", "b", "c"] };
+  const disk = { ...cabinet(), raw: JSON.stringify(known) as string | null, full: true };
+  const write = createProgressWriter(known, disk);
+  const first = write(turn(known, "b"));
+  const second = write(turn(first, "c"));
+  disk.raw = null;
+  disk.full = false;
+  const saved = write(turn(second, "a"));
+  assert.deepEqual(saved.history, ["a", "c", "b"]);
+  assert.deepEqual(saved.page, { chapter: "a" });
+  assert.deepEqual(saved.seen.sort(), ["a", "b", "c"]);
+  assert.deepEqual(saved.bookmarks, []);
+});
+
+test("the 60-entry history limit does not erase pending visits after a peer reset", () => {
+  const ids = Array.from({ length: 80 }, (_, i) => "known-" + i);
+  const known = { ...start, seen: ["a", ...ids] };
+  const disk = { ...cabinet(), raw: JSON.stringify(known) as string | null, full: true };
+  const write = createProgressWriter(known, disk);
+  let view = known;
+  for (const id of ids) view = write(turn(view, id));
+  disk.raw = null;
+  disk.full = false;
+  const saved = write(view);
+  assert.deepEqual(saved.history, [...ids].reverse().slice(0, 60));
+  assert.deepEqual(new Set(saved.seen), new Set(ids));
+});
