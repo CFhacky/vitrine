@@ -360,7 +360,19 @@ export function buildLibrary(
         unread,
       };
     });
+    // Group assembled books by import, then use their explicit reading order.
+    // Natural numbering remains the order for ordinary, non-assembled chapters.
+    const bookPosition = (ch: Chapter) => /^archive:\/\/local\/([^/]+)\/position-(\d+)\//.exec(ch.sourcePage);
+    const bookDates = new Map<string,number>();
+    for (const ch of chapters) {
+      const book = bookPosition(ch)?.[1];
+      if (book) bookDates.set(book,Math.min(bookDates.get(book) ?? Infinity,ch.pieces[0].savedAt));
+    }
     chapters.sort((a, b) => {
+      const x = bookPosition(a), y = bookPosition(b);
+      if (x && y) return bookDates.get(x[1])! - bookDates.get(y[1])! ||
+        x[1].localeCompare(y[1]) || Number(x[2]) - Number(y[2]);
+      if (x || y) return x ? 1 : -1;
       const left = a.track.split("|").at(-1) ?? "";
       const right = b.track.split("|").at(-1) ?? "";
       return compareTokens(left, right) || (a.pieces[0]?.savedAt ?? 0) - (b.pieces[0]?.savedAt ?? 0);

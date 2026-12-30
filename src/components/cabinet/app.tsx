@@ -1,3 +1,5 @@
+import { Studio } from "./studio";
+import { isBookArchive, importBookArchive } from "@/lib/book-import";
 import { ReadView } from "./reader";
 import { BackupPanel } from "./backup-panel";
 import { holdPage, readImportArchive, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
@@ -1152,6 +1154,35 @@ export function CabinetApp() {
   gatherRef.current = (target) => runImport(target);
 
   async function importFiles(files: File[]) {
+    const books = files.filter(file => isBookArchive(file));
+    if (books.length) {
+      if (busy.current) { toast.message("Finish the active import before adding a book."); return; }
+      busy.current = true;
+      stopImport.current = false;
+      setImporting(true);
+      try {
+        for (const file of books) {
+          setImportStatus("Opening " + file.name);
+          setImportDetail("");
+          try {
+            const result = await importBookArchive(file);
+            const report = result.title + " / " + result.chapters + " chapters / " + result.saved + " pages saved / " + result.skipped + " skipped";
+            setImportStatus(report);
+            toast.message(report);
+          } catch(error) {
+            const report = errorMessage(error, "Could not read book.");
+            setImportStatus(report);
+            toast.error(report);
+          }
+          if (stopImport.current) break;
+        }
+      } finally {
+        busy.current = false;
+        setImporting(false);
+      }
+      files = files.filter(file => !isBookArchive(file));
+      if (!files.length) return;
+    }
     const accepted = files.filter((file) => LOCAL_TYPES.has(file.type) && file.size <= 12 * 1024 * 1024);
     let skipped = files.length - accepted.length;
     if (accepted.length === 0) {
@@ -1194,7 +1225,7 @@ export function CabinetApp() {
     if (skipped > 0) toast.error(`${skipped} file${skipped === 1 ? "" : "s"} skipped.`);
   }
 
-  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string): Promise<NamedFile[]> {
+  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: string): Promise<NamedFile[]> {
     const groups = new Map<string, Piece[]>();
     for (const piece of list) {
       const key = `${piece.shelfId}\n${piece.sourcePage || piece.id}`;
@@ -1205,6 +1236,7 @@ export function CabinetApp() {
     const files: NamedFile[] = [];
     const bySeries = new Map<string, ManifestChapter[]>();
 
+    let sequence = 0;
     for (const [key, group] of groups) {
       const ordered = [...group].sort((a, b) => {
         const left = pageIndex(a.title);
@@ -1215,7 +1247,7 @@ export function CabinetApp() {
       const source = key.split("\n").slice(1).join("\n");
       const series = shelfNames.get(ordered[0]?.shelfId ?? "") || fallbackSeries;
       const number = chapterNumber(source, ordered[0]?.title ?? "");
-      const folder = chapterFolder(number, chapterLabel(source, ordered[0]?.title) ?? chapterLabelFromUrl(source));
+      const folder = (assembly ? String(++sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, chapterLabel(source, ordered[0]?.title) ?? chapterLabelFromUrl(source));
       const manifestPages: ManifestPage[] = [];
 
       for (let index = 0; index < ordered.length; index += 1) {
@@ -1272,7 +1304,7 @@ export function CabinetApp() {
     }
 
     for (const [series, chapters] of bySeries) {
-      const manifest = buildSeriesManifest({ series, chapters });
+      const manifest = buildSeriesManifest({ series, chapters, preserveOrder: !!assembly });
       files.push({
         name: `${safeSegment(series)}/manifest.json`,
         blob: new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" }),
@@ -1293,11 +1325,11 @@ export function CabinetApp() {
       " selected chapters have unresolved imports. Export available pages anyway?");
   }
 
-  async function openSave(list: Piece[], label: string) {
+  async function openSave(list: Piece[], label: string, assembly?: string) {
     if (!allowPartialExport(list)) return;
     let files: NamedFile[];
     try {
-      files = await archiveFilesForPieces(list, "Vitrine");
+      files = await archiveFilesForPieces(list, "Vitrine", assembly);
       if (new Set(files.map(f=>f.name.toLowerCase())).size !== files.length)
         throw new Error("Duplicate output paths. Save these chapters individually.");
     } catch(error) {
@@ -1330,12 +1362,11 @@ export function CabinetApp() {
     window.addEventListener("message", onMessage);
   }
 
-  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality) {
-    const chosen = allChapters
+  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: Chapter[]; title: string }) {
+    const chosen = volume ? volume.chapters.map(ch => ({...ch,seriesName:volume.title})) : allChapters
       .filter((item) => chosenKeys.has(item.key))
       .sort((a, b) => {
         if (a.seriesName !== b.seriesName) return a.seriesName.localeCompare(b.seriesName);
-        if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
         return 0;
       });
     if (chosen.length === 0 || makingPdf || !allowPartialExport(chosen)) return;
@@ -1351,12 +1382,13 @@ export function CabinetApp() {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "vitrine";
     const loadPages = async (chapters: typeof chosen) => {
-      const pages: { bytes: Uint8Array; mime: string }[] = [];
+      const pages: { bytes: Uint8Array; mime: string; chapter?: string }[] = [];
       for (const item of chapters) {
         for (const piece of item.pieces) {
           const blob = pieceBlob(piece.id);
           if (!blob) throw new Error("Stored image missing. Repair this chapter before exporting.");
           pages.push({
+            chapter: piece === item.pieces[0] ? item.label : undefined,
             bytes: new Uint8Array(await blob.arrayBuffer()),
             mime: blob.type || piece.mime || "image/jpeg",
           });
@@ -1372,10 +1404,10 @@ export function CabinetApp() {
           toast.message("Selected chapters have no stored pages.");
           return;
         }
-        const pdf = await chapterPdf(pages, undefined, options);
+        const pdf = await chapterPdf(pages, undefined, {...options, title: volume?.title ?? chosen[0]?.seriesName});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
-        const fileName =
+        const fileName = volume ? safeSegment(volume.title) + ".pdf" :
           firstNum !== null && firstNum !== undefined && lastNum !== null && lastNum !== undefined
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
@@ -1388,7 +1420,7 @@ export function CabinetApp() {
           const slice = chosen.slice(i, i + chunkSize);
           const pages = await loadPages(slice);
           if (pages.length === 0) continue;
-          const pdf = await chapterPdf(pages, undefined, options);
+          const pdf = await chapterPdf(pages, undefined, {...options, title: volume?.title ?? chosen[0]?.seriesName});
           const first = slice[0]?.number;
           const last = slice.at(-1)?.number;
           const name =
@@ -1420,7 +1452,7 @@ export function CabinetApp() {
   async function checkSeriesUpdates(series: Series, mode: "new" | "missing") {
     if (busy.current || checkingSeries) return;
     const latest = [...series.chapters]
-      .filter((ch) => ch.sourcePage)
+      .filter((ch) => /^https?:/i.test(ch.sourcePage))
       .sort((a, b) => (b.number ?? 0) - (a.number ?? 0))[0];
     if (!latest) {
       toast.message("No source URL saved for this series.");
@@ -1973,7 +2005,7 @@ export function CabinetApp() {
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/jpeg,image/png,image/gif,image/webp,image/avif,image/bmp"
+                accept=".cbz,.zip,image/jpeg,image/png,image/gif,image/webp,image/avif,image/bmp"
                 multiple
                 className="sr-only"
                 onChange={(event) => {
@@ -2046,6 +2078,11 @@ export function CabinetApp() {
         ) : null}
         {readingChapter && readingPieces.length > 0 ? (
           <ReadView
+            bookmarkIds={progress.bookmarks}
+            onNoteJump={(id) => {
+              const ch = readingOrder.find(c => c.pieces.some(p => p.id === id));
+              if (ch) { setReadingChapterKey(ch.key); setCursorPieceId(id); }
+            }}
             key={readingChapter.shelfId}
             seriesName={shelfNames.get(readingChapter.shelfId)}
             chapterLabel={readingChapter.label}
@@ -2080,7 +2117,7 @@ export function CabinetApp() {
           <section className="rounded-lg border border-dashed border-line bg-surface/60 px-6 py-12 text-center">
             <p className="text-base font-medium">Your cabinet is empty</p>
             <p className="mt-1 text-sm text-muted">
-              Paste a manga chapter URL above and click Import, or drop image files anywhere on this page.
+              Paste a manga chapter URL above and click Import, or drop CBZ, ZIP or image files anywhere on this page.
             </p>
           </section>
         ) : (
@@ -2109,6 +2146,10 @@ export function CabinetApp() {
                   <option value="unread">Unread pages</option>
                 </select>
               )}
+              {fullLibrary.length > 0 && <Studio series={fullLibrary} busy={makingPdf || importing}
+                onPdf={(chapters,title) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title})}
+                onSave={(chapters,title) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,title)}
+              />}
               <div className="vt-modes">
                 <button type="button" aria-label="Gallery view" title="Gallery view" aria-pressed={showGallery} onClick={() => changeView(true)}><LayoutGrid size={19}/></button>
                 <button type="button" aria-label="List view" title="List view" aria-pressed={!showGallery && !detail} onClick={() => changeView(false)}><List size={21}/></button>
@@ -2223,6 +2264,7 @@ export function CabinetApp() {
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
+                        {series.chapters.some(ch => /^https?:/i.test(ch.sourcePage)) ? <>
                         <Button
                           tone="quiet"
                           disabled={importing || checkingSeries !== null}
@@ -2240,6 +2282,7 @@ export function CabinetApp() {
                             Fill {series.gaps.length} missing
                           </Button>
                         ) : null}
+                        </> : <span className="text-sm text-muted">Local book</span>}
                         <Button
                           tone="quiet"
                           onClick={() => setEdgeReviewShelfId(series.shelfId)}
@@ -2576,7 +2619,7 @@ export function CabinetApp() {
       {dragOver ? (
         <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center border-4 border-dashed border-brass bg-bg/85">
           <p className="rounded-md bg-surface px-6 py-4 text-lg font-medium shadow">
-            Drop images or a chapter link to add to Vitrine
+            Drop a CBZ, ZIP, images or a chapter link to add to Vitrine
           </p>
         </div>
       ) : null}

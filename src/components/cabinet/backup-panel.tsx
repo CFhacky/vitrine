@@ -7,7 +7,7 @@ import { readImportArchive, replaceImportArchive } from "@/lib/import-journal";
 import { encodeBackup, decodeBackup, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
-const keys = ["vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
+const keys = ["vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
 export function BackupPanel({disabled=false}: {disabled?: boolean}) {
  const cabinet = useCabinet();
  const [copy,setCopy] = useState<CabinetCopy|null>(null);

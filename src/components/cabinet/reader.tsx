@@ -1,3 +1,4 @@
+import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2 } from "lucide-react";
 import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
@@ -29,7 +30,7 @@ function sheets(pieces: Piece[], spread: boolean, cover: boolean) {
 
 export function ReadView({
   seriesName, chapterLabel, pieces, cursorId, rtl, fit, bookmarked, onCursor, onOpen, onBack,
-  onPrevChapter, onNextChapter, onBookmark, onSeen,
+  onPrevChapter, onNextChapter, onBookmark, onSeen, bookmarkIds = [], onNoteJump,
 }: {
   seriesName?: string;
   chapterLabel: string;
@@ -47,6 +48,8 @@ export function ReadView({
   onDirection: () => void;
   onBookmark: () => void;
   onSeen?: (id: string) => void;
+  bookmarkIds?: string[];
+  onNoteJump?: (id: string) => void;
 }) {
   const key = "vitrine-reader:" + pieces[0]?.shelfId;
   const [prefs, setPrefs] = useState(() => loadOptions(key, rtl, fit));
@@ -156,6 +159,9 @@ export function ReadView({
         <button onClick={onBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
         </button>
+        <Notebook current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
+          bookmarked={bookmarked} bookmarkIds={bookmarkIds} onBookmark={onBookmark}
+          onJump={id=>{const target=pieces.findIndex(p=>p.id===id);if (target>=0) jump(target); else onNoteJump?.(id);}}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
         <button onClick={() => setSettings(!settings)} aria-expanded={settings} title="Reading settings" aria-label="Reading settings"><Settings2 /></button>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>

@@ -125,6 +125,8 @@ try {
         return {
           shelves,
           pages,
+          studio: localStorage.getItem("vitrine-studio-v1"),
+          notes: localStorage.getItem("vitrine-notebook-v1"),
           cover: localStorage.getItem("vitrine-covers"),
           theme: localStorage.getItem("vitrine-theme"),
           progress: JSON.parse(
@@ -227,6 +229,38 @@ try {
     "PASS gallery and list across seven widths (320 to 1280), all 24 chapter labels visible.",
   );
   await button(p, "Gallery view").click();
+  await button(p, "Studio").click();
+  await p.getByLabel("Volume title").fill("Volume Zero");
+  await button(p, "Add Chapter 1").click();
+  await button(p, "Add Chapter 2").click();
+  await button(p, "Move Chapter 2 up").click();
+  await button(p, "Save volume").click();
+  await button(p, "Save files").click();
+  await button(p, "Pack CBZ").click();
+  const [cbz] = await Promise.all([
+    p.waitForEvent("download"),
+    p.getByRole("link", {name: "Save CBZ"}).click(),
+  ]);
+  const book = join(dir,"Volume-Zero.cbz");
+  await cbz.saveAs(book);
+  await button(p,"Close save dialog").click();
+  const {readFile} = await import("node:fs/promises");
+  const {default: JSZip} = await import("jszip");
+  const zip = await JSZip.loadAsync(await readFile(book));
+  const manifest = JSON.parse(await zip.file(/manifest\.json$/)[0].async("string"));
+  assert.deepEqual(manifest.chapters.map(c => c.number),[2,1]);
+  assert.ok(manifest.chapters[0].folder.startsWith("0001-"));
+  const imported = await freshCabinet();
+  await imported.locator('input[accept*=".cbz"]').setInputFiles(book);
+  await imported.locator(".vt-volume").first().waitFor();
+  const loaded = await snapshot(imported);
+  assert.equal(loaded.pages.length,12);
+  assert.deepEqual(loaded.pages.map(x=>Buffer.from(x.digest).toString("hex")).sort(),
+    manifest.chapters.flatMap(ch=>ch.pages.map(page=>page.sha256)).sort());
+  await imported.locator(".vt-volume").first().click();
+  assert.match(await imported.locator(".vt-chapter").first().innerText(),/Chapter 2/);
+  await imported.close();
+  console.log("PASS custom Studio order, CBZ export, local reimport and 12 original image digests.");
   await p.getByLabel("Appearance").selectOption("midnight");
   await p.reload();
   await p.locator(".vt-volume").first().click();
@@ -238,11 +272,18 @@ try {
   await button(p, "Read").first().click();
   await p.getByText("3 of 6", { exact: true }).waitFor();
   assert.ok(await p.locator(".vt-masthead").isHidden());
+  await button(p, "Notebook").click();
+  await p.getByLabel("Page note").fill("Panel composition");
+  await button(p, "Save note").click();
+  await p.getByText("Note saved.", {exact:true}).waitFor();
+  await button(p, "Close notebook").click();
   await button(p, "Library").click();
   await button(p, "Save").first().click();
   await button(p, "Close save dialog").click();
   const state = await snapshot(p);
   assert.equal(state.pages.length, 144);
+  assert.match(state.notes,/Panel composition/);
+  assert.match(state.studio,/Volume Zero/);
   assert.deepEqual(state.progress.exported, []);
   assert.equal(state.progress.history[0], "1-1-3");
   assert.equal(JSON.parse(state.cover).s1, "1-1-3");

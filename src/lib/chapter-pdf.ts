@@ -1,8 +1,8 @@
-import { PDFDocument, type PDFImage } from "pdf-lib";
+import { PDFDocument, PDFHexString, PDFName, type PDFImage } from "pdf-lib";
 import { sniffImageMime } from "./image-probe.ts";
 
-export type PdfPage = { bytes: Uint8Array; mime: string };
-export type PdfOptions = { maxWidth?: number; jpegQuality?: number };
+export type PdfPage = { chapter?: string; bytes: Uint8Array; mime: string };
+export type PdfOptions = { title?: string; maxWidth?: number; jpegQuality?: number };
 export type JpegConverter = (bytes: Uint8Array, mime: string, options?: PdfOptions) => Promise<Uint8Array>;
 
 async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptions): Promise<Uint8Array> {
@@ -80,6 +80,26 @@ export async function chapterPdf(
     const sheet = doc.addPage([image.width, image.height]);
     sheet.drawImage(image, { x: 0, y: 0, width: image.width, height: image.height });
   }
+  if (options?.title) doc.setTitle(options.title);
+  const entries = pages.flatMap((page,index) => page.chapter ? [{index,label:page.chapter}] : []);
+  if (entries.length) {
+    const root = doc.context.nextRef();
+    const refs = entries.map(() => doc.context.nextRef());
+    entries.forEach(({index,label}, i) => {
+      doc.context.assign(refs[i],doc.context.obj({
+        Title: PDFHexString.fromText(label),
+        Parent: root,
+        ...(i ? {Prev: refs[i-1]} : {}),
+        ...(i+1 < entries.length ? {Next: refs[i+1]} : {}),
+        Dest: [doc.getPage(index).ref, PDFName.of("Fit")],
+      }));
+    });
+    doc.context.assign(root,doc.context.obj({
+      Type: "Outlines", Count: refs.length, First: refs[0], Last: refs[refs.length-1],
+    }));
+    doc.catalog.set(PDFName.of("Outlines"),root);
+  }
   const saved = await doc.save();
   return new Blob([saved.slice()], { type: "application/pdf" });
 }
+

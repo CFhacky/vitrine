@@ -1,0 +1,189 @@
+import * as Dialog from "@radix-ui/react-dialog";
+import { ArrowDown, ArrowUp, BookMarked, Check, Plus, Trash2, X } from "lucide-react";
+import { useState } from "react";
+import { pieceObjectUrl } from "@/lib/cabinet-store";
+import type { Chapter, Series } from "@/lib/library";
+import {
+  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, STUDIO_KEY, type Volume,
+} from "@/lib/studio";
+import { Button } from "./button";
+import "./studio.css";
+
+type Output = (chapters: Chapter[], title: string) => void | Promise<void>;
+
+export function Studio({series, busy, onPdf, onSave}: {
+  series: Series[];
+  busy: boolean;
+  onPdf: Output;
+  onSave: Output;
+}) {
+  const [open, setOpen] = useState(false);
+  const [raw, setRaw] = useState<string | null>(null);
+  const [projects, setProjects] = useState<Volume[]>([]);
+  const [project, setProject] = useState<Volume>(newVolume);
+  const [draft, setDraft] = useState(false);
+  const [note, setNote] = useState("");
+  const [filter, setFilter] = useState("");
+  const [writable, setWritable] = useState(false);
+  const active = series.find(s => s.shelfId === project.shelfId);
+  const selected = new Set(project.items.map(i => i.key));
+  const matching = active?.chapters.filter(ch => ch.label.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
+  const { rows, pages, missing, chapters } = resolveVolume(project, active);
+  const ready = !!project.title.trim() && chapters.length > 0 && !busy;
+
+  function load(next: Volume) {
+    setProject(next);
+    setFilter("");
+    setNote("");
+    setDraft(false);
+  }
+  function edit(next: Volume) {
+    setProject(next);
+    setDraft(true);
+    setNote("");
+  }
+  function show(next: boolean) {
+    setOpen(next);
+    if (!next) return;
+    try {
+      const current = localStorage.getItem(STUDIO_KEY);
+      const saved = readVolumes(current);
+      setWritable(true);
+      setProjects(saved);
+      if (draft && raw !== current) {
+        setWritable(false);
+        setNote("Saved volumes changed elsewhere. Reload before saving.");
+        return;
+      }
+      setRaw(current);
+      if (!draft) load(saved.find(p => p.id === project.id) ?? saved[0] ?? newVolume(series[0]));
+    } catch {
+      setWritable(false);
+      if (!draft) load(newVolume(series[0]));
+      setNote("Saved volumes unavailable. You can still assemble a temporary volume.");
+    }
+  }
+  function persist(next: Volume[], value: Volume, message: string) {
+    try {
+      if (localStorage.getItem(STUDIO_KEY) !== raw) {
+        setNote("Volumes changed elsewhere. Reload before saving.");
+        return;
+      }
+      const json = JSON.stringify(next);
+      localStorage.setItem(STUDIO_KEY, json);
+      setRaw(json);
+      setProjects(next);
+      load(value);
+      setNote(message);
+    } catch {
+      setNote("Could not save. Check available browser storage.");
+    }
+  }
+  function save() {
+    const volume = { ...project, title: project.title.trim(), id: project.id || crypto.randomUUID() };
+    persist([volume, ...projects.filter(p => p.id !== volume.id)], volume, "Volume saved on this device.");
+  }
+  function forget() {
+    if (!window.confirm("Delete this saved volume? Chapters stay in your library.")) return;
+    const remaining = projects.filter(p => p.id !== project.id);
+    persist(remaining, remaining[0] ?? newVolume(series[0]), "Volume deleted.");
+  }
+  function exportVolume(callback: Output) {
+    if (!ready) return;
+    setOpen(false);
+    void callback(chapters,project.title.trim());
+  }
+
+  return <Dialog.Root open={open} onOpenChange={show}>
+    <Dialog.Trigger className="vs-trigger" aria-label="Studio" title="Volume Studio">
+      <BookMarked size={19}/><span>Studio</span>
+    </Dialog.Trigger>
+    <Dialog.Portal>
+      <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60"/>
+      <Dialog.Content className="vs-window" onKeyDown={e => e.stopPropagation()} onPaste={e => e.stopPropagation()}>
+        <header>
+          <div>
+            <Dialog.Title className="vt-heading">Volume Studio</Dialog.Title>
+            <Dialog.Description>Arrange chapters into a book. Your library order stays unchanged.</Dialog.Description>
+          </div>
+          <Dialog.Close title="Close Studio" aria-label="Close Studio"><X size={22}/></Dialog.Close>
+        </header>
+        <div className="vs-fields">
+          <label>Saved volumes
+            <select value={project.id} onChange={e => {
+              if (draft && !window.confirm("Discard unsaved changes?")) return;
+              load(projects.find(p => p.id === e.target.value) ?? newVolume(series[0]));
+            }}>
+              <option value="">New volume</option>
+              {projects.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
+            </select>
+          </label>
+          <label>Series
+            <select value={project.shelfId} onChange={e => {
+              if (project.items.length && !window.confirm("Start a new volume for this series? Unsaved changes will be discarded.")) return;
+              load(newVolume(series.find(s => s.shelfId === e.target.value)));
+            }}>
+              {!active && <option value={project.shelfId}>Series unavailable</option>}
+              {series.map(s => <option key={s.shelfId} value={s.shelfId}>{s.name}</option>)}
+            </select>
+          </label>
+          <label>Volume title
+            <input value={project.title} maxLength={140} onChange={e => edit({...project,title:e.target.value})}/>
+          </label>
+        </div>
+        <div className="vs-work">
+          <section>
+            <div className="vs-line">
+              <h3>Chapters</h3>
+              <button type="button" disabled={!matching.some(c => !selected.has(c.key))}
+                onClick={() => edit(addChapters(project, matching))}>Add {filter.trim() ? "matches" : "all"}</button>
+            </div>
+            <input type="search" placeholder="Find a chapter" aria-label="Find a chapter" value={filter}
+              onChange={e=>setFilter(e.target.value)}/>
+            <div className="vs-list">
+              {!matching.length && <p>{series.length ? "No matching chapters." : "Import a series to get started."}</p>}
+              {matching.map(ch => <button className="vs-source" key={ch.key} aria-label={"Add " + ch.label}
+                disabled={selected.has(ch.key)} onClick={()=>edit(addChapters(project,[ch]))}>
+                {selected.has(ch.key) ? <Check size={17}/> : <Plus size={17}/>}
+                <span>{ch.label}</span><small>{ch.pieces.length} pp.</small>
+              </button>)}
+            </div>
+          </section>
+          <section>
+            <div className="vs-line">
+              <h3>Contents</h3>
+              <span>{rows.length} chapters · {pages} pages</span>
+            </div>
+            {missing > 0 && <p role="alert">Restore or remove {missing} missing chapters before export.</p>}
+            <ol className="vs-list" aria-label="Volume order">
+              {!rows.length && <li>Add chapters to set the reading order.</li>}
+              {rows.map(({item,chapter,page}, index) => {
+                const cover = chapter && pieceObjectUrl(chapter.pieces[0].id);
+                return <li className="vs-entry" key={item.key}>
+                  {cover && <img src={cover} alt="" loading="lazy"/>}
+                  <div><strong>{item.label}</strong>
+                    <small>{chapter ? "p. " + page + " · " + chapter.pieces.length + " pp." : "Missing"}</small>
+                  </div>
+                  <button disabled={!index} aria-label={"Move " + item.label + " up"}
+                    onClick={() => edit(moveChapter(project,index,-1))}><ArrowUp size={17}/></button>
+                  <button disabled={index === rows.length-1} aria-label={"Move " + item.label + " down"}
+                    onClick={() => edit(moveChapter(project,index,1))}><ArrowDown size={17}/></button>
+                  <button aria-label={"Remove " + item.label}
+                    onClick={()=>edit({...project,items:project.items.filter(i=>i.key!==item.key)})}><X size={17}/></button>
+                </li>;
+              })}
+            </ol>
+          </section>
+        </div>
+        <p role="status">{note || (!writable ? "Storage unavailable" : draft ? "Unsaved changes" : "Exports use the latest available pages.")}</p>
+        <footer>
+          <Button tone="quiet" disabled={!writable || !project.title.trim() || !rows.length} onClick={save}>Save volume</Button>
+          {project.id && <button className="vs-delete" disabled={!writable} aria-label="Delete volume" onClick={forget}><Trash2 size={18}/></button>}
+          <span/>
+          <Button tone="quiet" disabled={!ready} onClick={()=>exportVolume(onSave)}>Save files</Button>
+          <Button disabled={!ready} onClick={()=>exportVolume(onPdf)}>Export PDF</Button>
+        </footer>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>;
+}

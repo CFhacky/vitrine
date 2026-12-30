@@ -31,9 +31,10 @@ export type SeriesManifest = {
 export function buildSeriesManifest(input: {
   series: string;
   exportedAt?: string;
+  preserveOrder?: boolean;
   chapters: ManifestChapter[];
 }): SeriesManifest {
-  const orderedChapters = [...input.chapters].sort((a, b) => {
+  const orderedChapters = input.preserveOrder ? input.chapters : [...input.chapters].sort((a, b) => {
     if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
     if (a.number !== null && b.number === null) return -1;
     if (a.number === null && b.number !== null) return 1;
@@ -52,3 +53,4 @@ export function buildSeriesManifest(input: {
     })),
   };
 }
+
