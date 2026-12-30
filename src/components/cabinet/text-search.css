@@ -89,3 +89,7 @@
 .vt-model [role="status"]:not(:empty) {
   margin-top: 0.5rem;
 }
+
+.vt-search :is(.vt-chapter-result, [role="alert"], .vt-model [role="status"], .vn-row + [role="status"] p) {
+  line-height: 1.25;
+}

@@ -4,9 +4,9 @@ import { ScanText, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
-import { identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
+import { chapterRecognizer, identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
-import { indexPageText, pageMatcher } from "@/lib/page-text-search";
+import { createPageTextIndexer, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
 import { readProgress } from "@/lib/progress";
 import { pageIndex } from "@/lib/page-targets";
@@ -118,7 +118,7 @@ function watchSearchLayout(description: HTMLParagraphElement | null) {
   const observer = new ResizeObserver(() => {
     const active = document.activeElement;
     if (active && sheet.contains(active) && !active.matches('[role="listbox"]'))
-      active.scrollIntoView({ block: "nearest" });
+      active.scrollIntoView({ block: active.hasAttribute("data-ocr-feedback") ? "start" : "nearest" });
   });
   observer.observe(sheet);
   observer.observe(description);
@@ -139,6 +139,7 @@ function SearchPanel({ current, onJump }: Props) {
   const [throughOnly, setThroughOnly] = useState(false);
   const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
+  const [chapterRun, setChapterRun] = useState(false);
   const [failure, setFailure] = useState("");
   const problem = useRef<HTMLParagraphElement>(null);
   const focusProblem = useRef(false);
@@ -191,6 +192,13 @@ function SearchPanel({ current, onJump }: Props) {
     field.current?.focus();
     field.current?.scrollIntoView({ block: "nearest" });
   });
+  const chapterResult = chapterRun && !busy ? status : "";
+  // Show the outcome beside the field that kept or regained focus. Do
+  // not move the dialog if the reader has already tabbed elsewhere.
+  useLayoutEffect(() => {
+    const input = model?.invalid ? modelInput.current : chapterResult ? field.current : null;
+    if (input && document.activeElement === input) input.scrollIntoView({ block: "start" });
+  }, [chapterResult, model?.invalid]);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
@@ -211,20 +219,21 @@ function SearchPanel({ current, onJump }: Props) {
       ),
     [library, current.id, current.shelfId],
   );
+  const byId = useMemo(() => new Map(pieces.map((piece) => [piece.id, piece])), [pieces]);
+  const indexPage = useMemo(createPageTextIndexer, []);
   const pages = useMemo(() => {
-    const visible = new Map(pieces.map((piece) => [piece.id, piece]));
     return library.flatMap((series) =>
       series.chapters.flatMap((chapter) =>
         chapter.pieces.flatMap(({ id }, i) => {
           if (throughOnly && !allowed.has(id)) return [];
-          const piece = visible.get(id);
-          const index = piece && indexPageText(piece);
+          const piece = byId.get(id);
+          const index = piece && indexPage(piece);
           if (!index) return [];
           return [{ id, label: series.name + " · " + chapter.label + " · p. " + (i + 1), index }];
         }),
       ),
     );
-  }, [pieces, library, throughOnly, allowed]);
+  }, [byId, indexPage, library, throughOnly, allowed]);
   const source = pages.find((page) => page.id === current.id)?.index.source;
   const results = useMemo(() => {
     const find = pageMatcher(query);
@@ -242,13 +251,12 @@ function SearchPanel({ current, onJump }: Props) {
     const chapter = library.find((series) => series.shelfId === current.shelfId)
       ?.chapters.find((item) => item.pieces.some(({ id }) => id === current.id));
     if (!chapter || chapter.pieces.length < 2) return [];
-    const byId = new Map(pieces.map((piece) => [piece.id, piece]));
     return chapter.pieces.flatMap(({ id }, i) => {
       const piece = byId.get(id);
       if (!piece?.sourceDigest || piece.pageText || (throughOnly && !allowed.has(id))) return [];
       return [{ piece, number: i + 1 }];
     });
-  }, [pieces, library, current.shelfId, current.id, throughOnly, allowed]);
+  }, [byId, library, current.shelfId, current.id, throughOnly, allowed]);
   const offerChapter = targets.some(({ piece }) => piece.id !== current.id);
   const chapterButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -270,20 +278,24 @@ function SearchPanel({ current, onJump }: Props) {
   }, []);
   const focusCancel = useRef(false);
   useLayoutEffect(() => {
-    if (busy && focusCancel.current) cancelButton.current?.focus();
+    const cancel = cancelButton.current;
+    if (busy && focusCancel.current) cancel?.focus();
     focusCancel.current = false;
     // A control can move on cancellation even if the message height stays the same.
     revealFeedback(cancelButton.current ?? recognizeButton.current, recognitionFeedback.current);
-  }, [busy, phase]);
+  }, [busy, phase, source, offerChapter]);
 
   async function recognize(chapter = false) {
     if (active.current || (model && !model.label)) return;
     const task = new AbortController();
     active.current = task;
     focusCancel.current = chapter;
+    setChapterRun(chapter);
     setFailure("");
     setPhase("running");
     setStatus("Starting recognition…");
+    const session = chapter ? chapterRecognizer() : undefined;
+    if (session) task.signal.addEventListener("abort", session.close, { once: true });
     let saved = 0;
     let empty = 0;
     let at = 0;
@@ -301,7 +313,7 @@ function SearchPanel({ current, onJump }: Props) {
             if (task.signal.aborted) return;
             // Announce a single recognition milestone per page in chapter mode.
             setStatus(prefix + (chapter && message.startsWith("Recognizing text") ? "Recognizing text" : message));
-          }, model?.file);
+          }, model?.file, session);
           saved++;
         } catch (error) {
           if (!chapter || !(error instanceof NoPageTextError)) throw error;
@@ -321,6 +333,8 @@ function SearchPanel({ current, onJump }: Props) {
         setStatus("");
       }
     } finally {
+      if (session) task.signal.removeEventListener("abort", session.close);
+      session?.close();
       if (active.current === task) {
         active.current = null;
         setPhase("idle");
@@ -334,22 +348,26 @@ function SearchPanel({ current, onJump }: Props) {
         Search saved PDF text and OCR across the library. Recognition runs on this device
         and can miss or misread words.
       </Dialog.Description>
-      <label>
-        Find words or a phrase
-        <input
-          ref={field}
-          type="search"
-          autoComplete="off"
-          spellCheck={false}
-          maxLength={256}
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setPreview(null);
-            setLimit(batch);
-          }}
-        />
-      </label>
+      <div>
+        <label>
+          Find words or a phrase
+          <input
+            ref={field}
+            data-ocr-feedback={chapterResult ? "" : undefined}
+            type="search"
+            autoComplete="off"
+            spellCheck={false}
+            maxLength={256}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setPreview(null);
+              setLimit(batch);
+            }}
+          />
+        </label>
+        <p role="status" className="vt-chapter-result">{chapterResult}</p>
+      </div>
       <label className="vt-search-scope">
         <input
           type="checkbox"
@@ -377,6 +395,7 @@ function SearchPanel({ current, onJump }: Props) {
             Local language model
             <input
               ref={modelInput}
+              data-ocr-feedback={model?.invalid ? "" : undefined}
               type="file"
               accept=".traineddata"
               disabled={busy}
@@ -413,6 +432,7 @@ function SearchPanel({ current, onJump }: Props) {
         {busy ? (
           <button
             ref={cancelButton}
+            data-ocr-feedback=""
             type="button"
             aria-disabled={phase === "stopping"}
             onClick={() => {
@@ -432,7 +452,7 @@ function SearchPanel({ current, onJump }: Props) {
           )
         )}
       </div>
-      <div ref={recognitionFeedback} role="status" aria-atomic="true">{status}</div>
+      <div ref={recognitionFeedback} role="status" aria-atomic="true">{chapterResult ? "" : status}</div>
       {!busy && offerChapter && (
         <details className="vt-model">
           <summary>Recognize chapter text</summary>

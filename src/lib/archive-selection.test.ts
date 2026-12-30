@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { validatePage } from "./book-import.ts";
+import { readBook, validatePage } from "./book-import.ts";
+import { buildLibrary } from "./library.ts";
 import { strict as assert } from "node:assert";
 import test from "node:test";
 import { crc32 } from "node:zlib";
@@ -326,4 +327,29 @@ test("page digest matches the immutable byte range even if the caller reuses its
   const page = await work;
   assert.deepEqual(Buffer.from(await page.blob.arrayBuffer()), png);
   assert.equal(page.sourceDigest, createHash("sha256").update(png).digest("hex"));
+});
+
+test("both archive readers keep Studio ordering separate from sortable ordinary chapters", async () => {
+  for (const studio of [false, true]) {
+    const zip = new JSZip();
+    const order = studio ? ["1000", "12.1", "12A"] : ["12A", "12.1", "1000"];
+    order.forEach((chapter, i) => {
+      zip.file("000" + (i + 1) + (studio ? "-" : "_") + "Chapter-" + chapter + "/001.png", png);
+    });
+    const file = new File([await zip.generateAsync({ type: "blob" })], "Ink.cbz");
+    const [selection] = await prepareFolder(await planFolder(await archiveFiles(file)));
+    for (const book of [selection, await readBook(file)]) {
+      const pieces = book.pages.map((page, i) => ({
+        ...page, id: String(i), shelfId: "s", savedAt: i, order: i,
+      }));
+      pieces.push({
+        ...pieces[0], id: "late", sourcePage: "https://example.org/chapter-200/", title: "Chapter 200 Page 1",
+      });
+      const [shelf] = buildLibrary(pieces, [{ id: "s", name: "Ink" }], new Set(), "unsorted");
+      assert.deepEqual(
+        shelf.chapters.map(ch => ch.label),
+        (studio ? ["200", ...order] : ["12A", "12.1", "200", "1000"]).map(n => "Chapter " + n),
+      );
+    }
+  }
 });

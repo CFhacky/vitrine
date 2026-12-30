@@ -435,9 +435,35 @@ test("a blocked worker reports the untouched jobs and pages, then drains them on
     assert.doesNotMatch(proc.stdout + proc.stderr, /private-|\.png|\.sqlite/i);
     return proc.stdout.trim().split("\n").map((row) => JSON.parse(row));
   }
+  function stopAt(phase) {
+    const interrupt = `
+      process.once("worker", worker => {
+        if (process.env.phase === "exit") worker.once("exit", () => process.emit("SIGINT"));
+        else worker.once("message", ({ status }) => {
+          if (status.state === "preparing") process.emit("SIGINT");
+        });
+      });
+    `;
+    const preload = "data:text/javascript," + encodeURIComponent(interrupt);
+    const stopped = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "--import", preload, command, "resume", input, directory],
+      { timeout: 30000, encoding: "utf8", env: { ...process.env, phase, NODE_NO_WARNINGS: "1" } },
+    );
+    assert.ifError(stopped.error);
+    assert.equal(stopped.status, 130, stopped.stderr);
+    assert.doesNotMatch(stopped.stdout + stopped.stderr, /private-|\.png|\.sqlite/i);
+    return JSON.parse(stopped.stdout.trim().split("\n").at(-1));
+  }
   const peer = new DatabaseSync(join(directory, "catalog.sqlite"));
   try {
     peer.exec("BEGIN IMMEDIATE");
+    // Stop after preparation while publication is blocked.
+    assert.deepEqual(stopAt("preparing"), {
+      state: "interrupted",
+      pendingJobs: 2,
+      pendingPages: 3,
+    });
     const result = run(1, "resume", input, directory);
     assert.equal(result.at(-2).blockedBy, "catalog");
     assert.equal(result.at(-1).pending, 2);
@@ -454,6 +480,18 @@ test("a blocked worker reports the untouched jobs and pages, then drains them on
   assert.equal(saved.saved, 3);
   assert.equal(saved.pendingJobs, 0);
   assert.equal(saved.pendingPages, 0);
+
+  // A stop after commit must not count the completed request as pending.
+  const next = await openLocalLibrary(directory, input);
+  try {
+    await writeFile(join(input, "d.png"), fixturePng(4));
+    await next.queueCopy(["d.png"]);
+  } finally {
+    next.close();
+  }
+  assert.deepEqual(stopAt("exit"), { state: "interrupted", pendingJobs: 0, pendingPages: 0 });
+  assert.equal(run(0, "resume", input, directory).at(-1).saved, 0);
+  assert.equal(run(0, "check", directory)[0].verified, 2);
 });
 
 test("resume reports pending work only from the drained catalog after a disconnect", async (t) => {
@@ -483,11 +521,12 @@ test("resume reports pending work only from the drained catalog after a disconne
       const { mode } = process.env;
       const path = mode === "source" ? input : directory;
       renameSync(path, path + "-away");
-      if (mode === "replace") renameSync(directory + "-other", directory);
+      if (mode.includes("replace")) renameSync(directory + "-other", directory);
+      if (mode === "stop-replace") process.emit("SIGINT");
     }));
   `;
   const preload = "data:text/javascript," + encodeURIComponent(disconnect);
-  for (const mode of ["source", "missing", "replace"]) {
+  for (const mode of ["source", "missing", "replace", "stop-replace"]) {
     const proc = spawnSync(
       process.execPath,
       ["--experimental-strip-types", "--import", preload, command, "resume", input, directory],
@@ -495,7 +534,7 @@ test("resume reports pending work only from the drained catalog after a disconne
     );
     assert.ifError(proc.error);
     assert.doesNotMatch(proc.stdout + proc.stderr, /private-|\.png|\.sqlite/i);
-    assert.equal(proc.status, 1, proc.stderr);
+    assert.equal(proc.status, mode === "stop-replace" ? 130 : 1, proc.stderr);
     const rows = proc.stdout
       .trim()
       .split("\n")
@@ -512,10 +551,10 @@ test("resume reports pending work only from the drained catalog after a disconne
       await rename(input + "-away", input);
     } else {
       assert.equal(
-        rows.some((row) => row.state === "finished"),
+        rows.some((row) => row.state === "finished" || row.state === "interrupted"),
         false,
       );
-      if (mode === "replace") await rename(directory, other);
+      if (mode.includes("replace")) await rename(directory, other);
       await rename(directory + "-away", directory);
     }
   }

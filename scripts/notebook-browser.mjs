@@ -20,7 +20,8 @@ const largeHistory = process.argv.includes("--progress");
 const forced = process.argv.includes("--forced-colors");
 const runContinuous = process.argv.includes("--continuous");
 const longSpread = process.argv.includes("--long-spread");
-const full = !runList && !runNotes && !largeHistory && !forced && !runContinuous && !longSpread;
+const runSlider = process.argv.includes("--page-slider");
+const full = !runList && !runNotes && !largeHistory && !forced && !runContinuous && !runSlider && !longSpread;
 let browser;
 try {
   await writeFile(
@@ -106,7 +107,7 @@ try {
   const seed = (page, sample = "standard") => page.evaluate(async (sample) => {
     const pairs = sample === "pairs";
     const mixed = sample === "mixed";
-    const long = sample === "long";
+    const long = sample === "long" || sample === "even";
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
@@ -117,13 +118,14 @@ try {
       canvas.width = 240;
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
-      const names = long ? ["Collected edition"] : mixed ? ["Mixed pages"] : pairs ? ["Twin panels"] :
-        ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const names = long ? ["Long chapter"] : mixed ? ["Mixed pages"] :
+        pairs ? ["Twin panels"] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
       const chapterCount = pairs || long ? 1 : mixed ? 2 : 8;
+      const pageCount = long ? (sample === "even" ? 124 : 121) : pairs ? 4 : 6;
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
         for (let n = 1; n <= chapterCount; n++)
-          for (let j = 1; j <= (long ? 124 : pairs ? 4 : 6); j++) {
+          for (let j = 1; j <= pageCount; j++) {
             if (mixed) canvas.height = j === 2 || j === 6 ? 120 : 360;
             if (pairs) { canvas.width = 480; canvas.height = j % 2 ? 480 : 240; }
             const id = [s, n, j].join("-");
@@ -182,6 +184,7 @@ try {
   }, sample);
   const fixture = { freshCabinet, button, seed, errors };
   if (full || longSpread) await checkLongSpread(fixture);
+  if (full || runSlider) await checkPageSlider(fixture);
   if (full || runContinuous) await checkContinuous(fixture);
   if (full || forced) await checkForcedColors(fixture);
   if (largeHistory) await checkProgress(fixture);
@@ -194,6 +197,45 @@ try {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// A three-digit spread can consume the entire footer at large text sizes
+// even when the footer itself has no horizontal overflow.
+async function checkPageSlider({ freshCabinet, button, seed, errors }) {
+  const page = await freshCabinet({ viewport: { width: 320, height: 240 } });
+  await seed(page, "long");
+  await page.reload();
+  await button(page, "Start reading").press("Enter");
+  await button(page, "Reading settings").press("Enter");
+  await page.getByLabel("Layout").selectOption("spread");
+  await button(page, "Done").press("Enter");
+  await page.locator(".vr-stage").focus();
+  await page.keyboard.press("End");
+  const last = page.getByText("120–121 of 121", { exact: true });
+  await last.waitFor();
+  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const slider = page.getByRole("slider", { name: "Page", exact: true });
+  await button(page, "Previous page").focus();
+  await page.keyboard.press("Tab");
+  for (const [width, height] of [[320, 240], [390, 700], [568, 320]]) {
+    await page.setViewportSize({ width, height });
+    assert.ok(await slider.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const footer = el.closest("footer");
+      return el === document.activeElement && box.width >= 80 && box.height >= 40 &&
+        footer.scrollWidth <= footer.clientWidth && box.bottom <= innerHeight &&
+        el === document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    }), "Hidden or collapsed Page slider at " + width);
+  }
+  await page.keyboard.press("Home");
+  await page.getByText("1 of 121", { exact: true }).waitFor();
+  await page.keyboard.press("End");
+  await last.waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator(".vr-stage:focus").waitFor();
+  await page.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS visible Page slider, Home, End and Escape at 200% text with 121 pages.");
 }
 
 // Landscape pages can fit entirely above or below the midpoint in a tall
@@ -240,21 +282,48 @@ async function checkContinuous({ freshCabinet, button, seed, errors }) {
   await seed(page, "mixed");
   await page.reload();
   await button(page, "Start reading").press("Enter");
+  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   await button(page, "Reading settings").press("Enter");
   await page.getByLabel("Layout").selectOption("scroll");
-  await page.getByLabel("Direction").selectOption("ltr");
+  await page.getByLabel("Direction").selectOption("rtl");
   await button(page, "Done").press("Enter");
-  await page.locator('.vr-pages[data-fit="scroll"][data-rtl="false"]').waitFor();
+  await page.locator('.vr-pages[data-fit="scroll"][data-rtl="true"]').waitFor();
   await check(page, 1, 1);
   await page.keyboard.press("ArrowDown");
   await check(page, 1, 2);
+  await button(page, "Reading settings").press("Enter");
+  for (const zoom of [125, 150, 175, 200]) {
+    await button(page, "Zoom in").press("Enter");
+    await check(page, 1, 2);
+    await button(page.getByRole("dialog"), "Reset zoom · " + zoom + "%").waitFor();
+  }
+  await button(page, "Done").press("Enter");
+  await page.locator('button[aria-label="Reading settings"]:focus').waitFor();
+  await page.keyboard.press("0");
+  await check(page, 1, 2);
   await page.keyboard.press("Shift+ArrowDown"); // manual pan resumes midpoint tracking
   await check(page, 1, 3);
+  const midpoint = () => page.locator(".vr-stage").evaluate(el =>
+    (el.scrollTop + el.clientHeight / 2) / el.scrollHeight,
+  );
+  const centre = await midpoint();
+  for (const key of ["=", "0"]) {
+    await page.keyboard.press(key);
+    await check(page, 1, 3);
+    assert.ok(Math.abs(await midpoint() - centre) < 0.001, "Manual pan lost its focal point");
+  }
   await page.keyboard.press("End");
   await check(page, 1, 6);
+  await page.keyboard.press("=");
+  await check(page, 1, 6);
+  await page.keyboard.press("0");
+  await check(page, 1, 6);
+  console.log("PASS continuous RTL zoom through 200%, manual pan focal point and saved page.");
   await page.keyboard.press("PageDown");
   await check(page, 2, 1);
   await page.keyboard.press("PageUp");
+  await check(page, 1, 6);
+  await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
   await check(page, 1, 6);
   await button(page, "Library").press("Enter");
   const before = await snapshot(page);
@@ -277,9 +346,9 @@ async function checkContinuous({ freshCabinet, button, seed, errors }) {
   await button(restored, "Resume").waitFor();
   assert.deepEqual(await snapshot(restored), before);
   await button(restored, "Resume").press("Enter");
-  await restored.locator('.vr-pages[data-fit="scroll"][data-rtl="false"]').waitFor();
+  await restored.locator('.vr-pages[data-fit="scroll"][data-rtl="true"]').waitFor();
   await check(restored, 1, 6);
-  await restored.keyboard.press("ArrowRight");
+  await restored.keyboard.press("ArrowLeft");
   await check(restored, 2, 1);
   await restored.close();
   assert.deepEqual(errors, []);
@@ -290,7 +359,7 @@ async function checkContinuous({ freshCabinet, button, seed, errors }) {
 // itself fits the viewport. Check the actual keyboard target in both directions.
 async function checkLongSpread({ freshCabinet, button, seed, errors }) {
   const p = await freshCabinet({ viewport: { width: 320, height: 480 } });
-  await seed(p, "long");
+  await seed(p, "even");
   await p.reload();
   await button(p, "Start reading").press("Enter");
   const slider = p.getByRole("slider", { name: "Page", exact: true });

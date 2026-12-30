@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readerTemporaryRoot } from "./reader-session.mjs";
 import { readTrial } from "./reader-trial-root.mjs";
 import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 
@@ -64,14 +65,17 @@ test("reader staging closes interrupted copies and protects the source", async (
   );
   await writeFile(join(input, "1.png"), png);
   const db = await openLocalLibrary(catalog, input);
-  let snapshot;
+  let snapshot, peer;
   try {
     await db.ingest(["1.png"], "copy");
     snapshot = await db.snapshot(root);
+    peer = await db.snapshot(root);
   } finally {
     db.close();
   }
   const { directory, catalogDigest } = snapshot;
+  const otherObjects = join(peer.directory, "objects");
+  await assert.rejects(readerTemporaryRoot(directory, otherObjects), /outside/);
   if (process.platform === "linux")
     await t.test("explicit trial copy only", async () => {
       const trial = join(root, "trial");
@@ -86,6 +90,8 @@ test("reader staging closes interrupted copies and protects the source", async (
         return result.status;
       }
       assert.equal(initialize(join(directory, "nested")), 1);
+      assert.equal(initialize(join(otherObjects, "trial")), 1);
+      assert.equal((await verifyRecoverySnapshot(peer.directory, peer.catalogDigest)).objects, 1);
       assert.equal(initialize(trial), 0);
       assert.equal(initialize(trial), 1);
       await assert.rejects(readTrial(directory));

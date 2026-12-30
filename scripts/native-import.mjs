@@ -6,6 +6,7 @@ import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep, isAbsolute } from "node:path";
 import {
+  checkCatalogDestination,
   checkCatalogPin,
   openLocalLibrary,
   pinCatalog,
@@ -33,6 +34,7 @@ function requireOutside(parent, target) {
 // either pass and check it before creating, publishing or removing files.
 async function destinationParent(path) {
   const parent = await realpath(dirname(path));
+  checkCatalogDestination(parent);
   const before = await lstat(parent, { bigint: true });
   function check() {
     const now = lstatSync(parent, { bigint: true });
@@ -122,14 +124,23 @@ async function resume(input, directory) {
   const results = await runQueuedCopies({ directory, source, pin }, signal, (event) => {
     if (event.state !== "preparing" || event.pages === event.total || event.pages % 32 === 0)
       output(event);
+  }).catch((error) => {
+    // A cooperative stop rejects with this exact reason after worker exit.
+    // Preserve all other failures, including a lost catalog connection.
+    if (!signal.aborted || error !== signal.reason) throw error;
   });
   // A storage failure stops the worker before it visits the remaining
   // jobs. Report the actual queue, including requests added during the run.
   const db = await openLocalLibrary(directory, undefined, "resume", undefined, pin);
   try {
     const counts = pendingCounts(db);
-    signal.throwIfAborted();
     checkCatalogPin(directory, pin);
+    if (signal.aborted) {
+      // An interrupted worker has no complete result list. Only report
+      // durable pending work, never an inferred number of saved pages.
+      output({ state: "interrupted", ...counts });
+      signal.throwIfAborted();
+    }
     output({
       state: "finished",
       saved: results.reduce((n, r) => n + r.pages, 0),
@@ -283,6 +294,8 @@ try {
     ["check-source", 2],
     ["watch-copy", 2],
     ["watch-reference", 2],
+    ["watch-tree-copy", 2],
+    ["watch-tree-reference", 2],
     ["resume", 2],
     ["check", 1],
     ["snapshot", 2],
@@ -291,11 +304,11 @@ try {
   ]);
   if (usage.get(action) !== args.length || args.some((value) => !value.trim()))
     throw new Guidance(
-      "Use stage or reference INPUT NEW_CATALOG, resume, watch-copy, watch-reference or check-source INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer[-position] CATALOG NEW.vitrine TITLE.",
+      "Use stage or reference INPUT NEW_CATALOG, resume, watch-copy, watch-reference, watch-tree-copy, watch-tree-reference or check-source INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer[-position] CATALOG NEW.vitrine TITLE.",
     );
   if (action === "stage" || action === "reference") await stage(...args);
   else if (action === "check-source") await checkSource(...args);
-  else if (action === "watch-copy" || action === "watch-reference") await watch(...args);
+  else if (action.startsWith("watch-")) await watch(...args);
   else if (action === "resume") await resume(...args);
   else await inspect(...args);
 } catch (error) {
@@ -360,11 +373,11 @@ async function watch(input, directory) {
     watcher = await watchFolder(
       directory,
       input,
-      action === "watch-copy" ? "copy" : "reference",
+      action.endsWith("-copy") ? "copy" : "reference",
       ({ saved, failed, missing }) =>
         output({ state: "scanned", saved, failed: failed.length, missing: missing.length }),
       (error) => complete.resolve(error),
-      { existingOnly: true },
+      { existingOnly: true, tree: action.startsWith("watch-tree-") },
     );
     const failure = await complete.promise;
     if (failure) throw failure;

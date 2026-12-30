@@ -1,4 +1,5 @@
 // Run from the repository root after npm ci: node scripts/book-browser.mjs
+// Add --folder-only to stop after local CBZ and folder checks.
 // Add --native-only with node --experimental-strip-types for the isolated CLI handoff.
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 // VITRINE_BROWSER=webkit VITRINE_PDF_TRANSFER_CYCLES=8 node scripts/book-browser.mjs
@@ -434,6 +435,8 @@ try {
       for (const n of [10, 1, 2]) await writeFile(join(destination, n + ".png"), bytes);
     }
     await writeFile(join(shelfDir, "notes.txt"), "ignored");
+    // Regrouping now waits on a real metadata read before rebuilding the selector.
+    await writeFile(join(shelfDir, "Chapter 2", "ComicInfo.xml"), "<ComicInfo/>");
     const button = (name) => page.getByRole("button", { name, exact: true });
     // Hold one read to exercise real cancellation without timing a fast local disk.
     const pauseRead = (name, size) =>
@@ -452,6 +455,7 @@ try {
             };
             window.pendingRead = {
               aborted: false,
+              resume: () => read.call(this, blob),
               release: () => read.call(this, new Blob(["x"])),
               deny: () => {
                 Object.defineProperty(this, "error", {
@@ -465,10 +469,10 @@ try {
         { name, size },
       );
     const selectFolder = async (directory = shelfDir) => {
-      if (!(await button("Folder").isVisible())) await button("Add titles").click();
+      if (!(await button("Folder").isVisible())) await button("Add titles").press("Enter");
       const [dialog] = await Promise.all([
         page.waitForEvent("filechooser"),
-        button("Folder").click(),
+        button("Folder").press("Enter"),
       ]);
       await dialog.setFiles(directory);
       await page.getByRole("heading", { name: "Import a folder" }).waitFor();
@@ -519,11 +523,14 @@ try {
     await selectFolder();
     // The first page passed decoding. Losing access to the next file must
     // not save a prefix, and choosing the same directory again must work.
-    await page.setViewportSize({ width: 320, height: 240 });
-    await page.evaluate(() => {
-      document.documentElement.style.fontSize = "200%";
-      document.body.style.fontSize = "1rem";
-    });
+    const magnify = async () => {
+      await page.setViewportSize({ width: 320, height: 240 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "200%";
+        document.body.style.fontSize = "1rem";
+      });
+    };
+    await magnify();
     // Confirm the temporary fixture rendered the same bounded sheet as the app.
     assert(
       await preview.evaluate(
@@ -531,8 +538,60 @@ try {
       ),
     );
     await checkDialogWrap(page, button("Close folder import"), button("Import selected"));
+    const group = preview.getByRole("combobox", { name: /Group as/ });
+    const onscreen = (control, focused = true) =>
+      control.evaluate((el, focused) => {
+        const rect = el.getBoundingClientRect();
+        return (!focused || document.activeElement === el) &&
+          rect.top >= 0 && rect.bottom <= innerHeight &&
+          el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      }, focused);
+    await page.keyboard.press("Tab");
+    assert(await onscreen(group));
+    const regroup = async (layout) => {
+      if (process.env.VITRINE_BROWSER === "webkit") await group.selectOption(layout);
+      else await page.keyboard.press(layout === "library" ? "End" : "Home");
+    };
+    // Moving to Close during a slow read must cancel the planned focus return.
+    await pauseRead("ComicInfo.xml");
+    await regroup("library");
+    await page.waitForFunction(() => window.pendingRead);
+    await page.keyboard.press("Tab");
+    assert(await onscreen(button("Close folder import")));
+    await page.evaluate(() => window.pendingRead.resume());
+    await preview.getByLabel("Series name").first().waitFor();
+    assert.equal(await group.inputValue(), "library");
+    assert(await onscreen(button("Close folder import")), "Regrouping stole focus from Close");
+    await page.keyboard.press("Tab");
+    assert(await onscreen(group));
+    for (const [layout, count] of [["series", 1], ["library", 2], ["series", 1]]) {
+      await regroup(layout);
+      await preview.getByLabel("Series name").first().waitFor();
+      assert.equal(await preview.getByLabel("Series name").count(), count);
+      assert(await onscreen(group), "Regrouping lost the keyboard position");
+    }
+    console.log("PASS keyboard grouping and Close retained focus across ComicInfo reads.");
     await pauseRead("2.png");
-    await button("Import selected").press("Enter");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    assert(await onscreen(button("Import selected")));
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.pendingRead);
+    const checking = preview.getByRole("progressbar", { name: "Checking images" });
+    assert.equal(await checking.getAttribute("value"), "1");
+    assert(await onscreen(checking, false), "Progress hidden above Cancel import");
+    assert(await onscreen(button("Cancel import")));
+    await page.keyboard.press("Space");
+    const stopped = preview.getByRole("status");
+    await preview.getByText(/Cancelled before saving/).waitFor();
+    assert(await onscreen(stopped));
+    await page.evaluate(() => window.pendingRead.deny());
+    assert.deepEqual(await bookRows(), []);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    assert(await onscreen(button("Import selected")));
+    await pauseRead("2.png");
+    await page.keyboard.press("Enter");
     await page.waitForFunction(() => window.pendingRead);
     await page.evaluate(() => window.pendingRead.deny());
     const alert = preview.getByRole("alert");
@@ -558,6 +617,7 @@ try {
       (el) => document.activeElement === el,
       await button("Folder").elementHandle(),
     );
+    console.log("PASS regrouping, progress, stop, keyboard retry and denied read at 320×240 and 200% text.");
     await page.evaluate(() => {
       document.body.style.removeProperty("font-size");
       document.documentElement.style.removeProperty("font-size");
@@ -589,7 +649,8 @@ try {
     await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
     await page.setViewportSize({ width: 1280, height: 800 });
     console.log("PASS preview switching, denied file, reselection and retry before a cancelled read settles.");
-    await button("Done").click();
+    await page.keyboard.press("Enter");
+    await preview.waitFor({ state: "hidden" });
     await page.reload();
     await page.locator(".vt-volume").filter({ hasText: "Stories" }).click();
     assert.deepEqual(await page.locator(".vt-chapter .truncate").allTextContents(), [
@@ -605,6 +666,31 @@ try {
       assert.deepEqual(row.bytes, Array.from(bytes));
       assert.equal(row.digest, createHash("sha256").update(bytes).digest("hex"));
     }
+    await magnify();
+    const read = page.locator(".vt-chapter").first().getByRole("button", { name: "Read", exact: true });
+    await read.press("Enter");
+    const area = page.getByLabel("Reading area", { exact: true });
+    await area.waitFor();
+    assert(await onscreen(area));
+    await page.keyboard.press("PageDown");
+    await page.waitForFunction(() => document.querySelector('input[aria-label="Page"]')?.value === "2");
+    await button("Library").press("Enter");
+    await read.waitFor();
+    assert(await onscreen(read));
+    await page.reload();
+    await magnify();
+    await button("Resume").press("Enter");
+    await area.waitFor();
+    assert(await onscreen(area));
+    assert.equal(await page.getByRole("slider", { name: "Page", exact: true }).inputValue(), "2");
+    assert.match(await page.locator(".vr-tools h2").innerText(), /Stories.*Chapter 2/s);
+    await button("Library").press("Enter");
+    await button("Resume").waitFor();
+    assert(await onscreen(button("Resume")));
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.reload();
+    await page.locator(".vt-volume").first().waitFor();
+    console.log("PASS resumed the retried folder on page 2 after reload and returned focus to Resume.");
     await selectFolder();
     await button("Import selected").click();
     await page.getByText(/0 pages added.*6 already saved/).waitFor();
@@ -648,6 +734,7 @@ try {
     console.log(
       "PASS folder picker, chapter and page ordering, cancellation, byte-for-byte reload, duplicate reimport and invalid file rejection.",
     );
+    if (process.argv.includes("--folder-only")) return;
     const { PDFDocument, rgb } = await import("pdf-lib");
     const pdf = await PDFDocument.create();
     for (const [w, h, color] of [

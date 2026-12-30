@@ -11,7 +11,16 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { open, link, mkdtemp, mkdir, lstat, realpath, type FileHandle } from "node:fs/promises";
+import {
+  open,
+  opendir,
+  link,
+  mkdtemp,
+  mkdir,
+  lstat,
+  realpath,
+  type FileHandle,
+} from "node:fs/promises";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -34,6 +43,28 @@ const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("he
 function inside(root: string, path: string) {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+}
+
+function sourceFingerprint(path: string, info: BigIntStats) {
+  return sha(Buffer.from(JSON.stringify([path, String(info.dev), String(info.ino)])));
+}
+
+// Never add a child to another catalog's objects folder. Even a valid new
+// snapshot there would invalidate the preserved copy's inventory. Check the
+// resolved ancestors rather than relying on a generated snapshot name.
+export function checkCatalogDestination(base: string, binding?: string) {
+  for (let path = base; ; path = dirname(path)) {
+    // Disconnected v2 readers know only the fingerprint of the source.
+    if (binding && sourceFingerprint(path, lstatSync(path, { bigint: true })) === binding)
+      throw Error("Select a backup location outside the library and source.");
+    if (
+      lstatSync(join(path, "objects"), { throwIfNoEntry: false })?.isDirectory() &&
+      (lstatSync(join(path, "catalog.sqlite"), { throwIfNoEntry: false }) ||
+        lstatSync(join(path, ".pending.sqlite"), { throwIfNoEntry: false }))
+    )
+      throw Error("Select a location outside existing catalogs and snapshots.");
+    if (dirname(path) === path) return;
+  }
 }
 
 type Identity = Pick<Stats, "dev" | "ino"> | Pick<BigIntStats, "dev" | "ino">;
@@ -64,6 +95,13 @@ export function checkCatalogPin(directory: string, expected: CatalogPin) {
     throw Error("Catalog changed. Reconnect the original and check pending copies.");
 }
 
+function sameInventory(before: BigIntStats, after: BigIntStats) {
+  return (
+    sameIdentity(before, after) &&
+    before.mtimeNs === after.mtimeNs &&
+    before.ctimeNs === after.ctimeNs
+  );
+}
 function sameFile(before: Stats, after: Stats) {
   return (
     sameIdentity(before, after) &&
@@ -527,10 +565,7 @@ export async function openLocalLibrary(
   if (sourceRoot && !sourceRoot.isDirectory()) throw Error("Choose a source directory.");
   // Keep the absolute path out of the catalog. A replacement drive or a
   // different directory mounted at the same path must not retarget references.
-  const key =
-    sourceRoot && input
-      ? sha(Buffer.from(JSON.stringify([input, String(sourceRoot.dev), String(sourceRoot.ino)])))
-      : undefined;
+  const key = sourceRoot && input ? sourceFingerprint(input, sourceRoot) : undefined;
   async function connectedSource() {
     if (!input || !sourceRoot) throwSourceUnavailable();
     if (!sameIdentity(sourceRoot, await lstat(input, { bigint: true }).catch(throwSourceUnavailable)))
@@ -569,6 +604,7 @@ export async function openLocalLibrary(
       if (lstatSync(path, { throwIfNoEntry: false }))
         throw Error("Missing desktop catalog. Recover the index before importing.");
     }
+    checkCatalogDestination(root);
   }
   // A post-open stat alone can attach the first database handle to
   // the second catalog's object directory. Check both sides of open.
@@ -992,6 +1028,7 @@ export async function openLocalLibrary(
       const base = await realpath(parent);
       if (inside(root, base) || (input && inside(input, base)))
         throw Error("Select a backup location outside the library and source.");
+      checkCatalogDestination(base, input ? undefined : binding);
       const directory = await mkdtemp(join(base, "vitrine-snapshot-"));
       const target = join(directory, "objects");
       const stage = join(directory, ".pending.sqlite");
@@ -1108,9 +1145,19 @@ export async function openLocalLibrary(
       }
       if (process.platform === "linux") await syncDirectory(target);
       check();
+      // Detached verification refuses extras, including a second writer's
+      // temporary files. Never publish such a copy or remove those files.
+      const inventory = lstatSync(target, { bigint: true });
+      for await (const entry of await opendir(target)) {
+        signal?.throwIfAborted();
+        if (!saved.has(entry.name)) throw Error("Unexpected files in snapshot objects.");
+      }
+      check();
       for (const [digest, { info }] of saved)
         if (!sameFile(info, lstatSync(join(target, digest))))
           throw Error("Snapshot object changed.");
+      if (!sameInventory(inventory, lstatSync(target, { bigint: true })))
+        throw Error("Snapshot object inventory changed.");
       if (!sameFile(staged, lstatSync(stage))) throw Error("Staged catalog changed.");
       // Publication is last. Never overwrite a destination or sweep a
       // partial directory which could have changed ownership.
@@ -1255,12 +1302,7 @@ export async function verifyRecoverySnapshot(
   function checkRoots() {
     // Keep the original inventory stamp through the final per-file recheck.
     const current = lstatSync(objects, { bigint: true });
-    if (
-      !sameIdentity(objectRoot, current) ||
-      objectRoot.mtimeNs !== current.mtimeNs ||
-      objectRoot.ctimeNs !== current.ctimeNs ||
-      !sameFile(original, lstatSync(catalog))
-    )
+    if (!sameInventory(objectRoot, current) || !sameFile(original, lstatSync(catalog)))
       throw Error("Snapshot changed.");
   }
   function checkDetached() {

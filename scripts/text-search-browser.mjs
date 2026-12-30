@@ -59,7 +59,6 @@ async function exercise() {
   const errors = [];
   const assets = new Set();
   const modelGate = Promise.withResolvers();
-  const second = Promise.withResolvers();
   let modelRequests = 0;
   async function freshCabinet(options = {}) {
     const context = await browser.newContext({
@@ -87,8 +86,7 @@ async function exercise() {
       if (url.pathname.endsWith(".gz")) {
         modelRequests++;
         if (keyboardSeries && modelRequests === 1) return route.fulfill({ status: 503 });
-        if (modelRequests === 2) second.resolve();
-        if (chapterMode ? modelRequests === 2 : modelRequests <= 2) await modelGate.promise;
+        if (!chapterMode && modelRequests <= 2) await modelGate.promise;
       }
       return route.fulfill({
         path: join(
@@ -214,7 +212,7 @@ async function exercise() {
   assert(await query.evaluate((el) => el === document.activeElement));
   if (chapterMode) {
     const { checkChapterOcr } = await import("./ocr-chapter.mjs");
-    await checkChapterOcr(p, panel, modelGate, () => modelRequests, second.promise);
+    await checkChapterOcr(p, panel, () => modelRequests);
     assert.deepEqual(errors, []);
     return;
   }
@@ -294,7 +292,7 @@ async function exercise() {
     const { checkKeyboardSeries } = await import("./ocr-keyboard-series.mjs");
     try {
       await checkKeyboardSeries(p, { panel, query, search, recognize, summary, modelGate, chapterRetry });
-      assert.equal(modelRequests, chapterRetry ? 4 : 3);
+      assert.equal(modelRequests, 3);
       assert.deepEqual(errors, []);
     } finally {
       modelGate.resolve();

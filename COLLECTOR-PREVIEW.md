@@ -218,7 +218,7 @@ Choose **Stop backup** while preparing or verifying a backup to cancel before do
 
 ## Optional OCR languages
 
-In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. Wait for the verified language name before starting. The preview checks the file contents and retains a temporary copy so recognition can finish if the drive disconnects. Other model versions are refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image. If another tab saves text for the same page first, reload to see that result. Cancellation stops an unfinished save. A completed save remains searchable.
+In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. Wait for the verified language name before starting. The preview validates each selection once and retains the same checked bytes in memory so recognition can finish if the drive disconnects. Other model versions are refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image. If another tab saves text for the same page first, reload to see that result. Cancellation stops an unfinished save. A completed save remains searchable.
 
 If a held page and a visible page share a source address, move the visible page to another shelf before retrying Restore. The review queue keeps the held copy until the restore adds its own page.
 
@@ -301,7 +301,7 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 ```
 
 1. **Stage** records the paths and hashes of up to 4,096 images. Hidden entries, links and other files are skipped. Review the selected and ignored counts. If input validation fails before the queue is saved, keep any partial folder separate and start again with an unused catalog name.
-2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
+2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. When the original catalog remains readable, Resume prints an `interrupted` summary and exits with status 130. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
 3. **Check** reports unique managed images, integrity failures, pending page count and linked pages. Check for `managedIntact: true` and zero pending pages before disconnecting the input. Check again after disconnecting. A managed checksum cannot establish that the original image is visually correct.
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.
@@ -331,7 +331,12 @@ node --experimental-strip-types scripts/native-import.mjs watch-copy Scans Trial
 node --experimental-strip-types scripts/native-import.mjs watch-reference Scans Links
 ```
 
-The watcher checks the top level on startup and after local file events settle. Subfolders are included only during the initial import. Watch up to 4,096 supported images. The report counts saved revisions, missing names and failed images. Removing an input file leaves the earlier record intact. A reference watch keeps existing managed copies of unchanged images. A changed input becomes a new revision in the selected mode. If a drive disconnects, reconnect it and restart the command. Stop the watch before making a separate snapshot or transfer.
+The ordinary watcher checks the top level on startup and after local file events settle. Subfolders are included only during the initial import. Watch up to 4,096 supported images. The report counts saved revisions, missing names and failed images. Removing an input file leaves the earlier record intact. A reference watch keeps existing managed copies of unchanged images. A changed input becomes a new revision in the selected mode. If a drive disconnects, reconnect it and restart the command. Stop the watch before making a separate snapshot or transfer.
+
+For nested chapter folders, opt in with `watch-tree-copy Scans Trial` or `watch-tree-reference Scans Links` in the same command. Start with a staged, fully resumed catalog or an initialized reference catalog. Use a dedicated input folder. All visible subfolders are in scope, including chapters added later. File events trigger a new scan after a quiet period. Restart after an outage to reconcile changes that the operating system missed.
+
+A tree scan covers up to 256 directories including the root, 16,384 entries and 4,096 supported images. Hidden names and symbolic links are skipped. Resolve conflicting filenames and retry after any limit error. A moved file can appear as one missing name and one new name. The catalog retains saved revisions. Missing linked bytes still need the original source.
+
 
 ## Which recovery copy to test
 
@@ -407,7 +412,7 @@ node --experimental-strip-types scripts/native-rollback.mjs "../vitrine-c2be466"
 
 The browser check creates a version 1 profile and explicitly upgrades its copy. The earlier writer must refuse this upgraded library. The fixture uses the previous decoder by default. Add `--restore-with-current` to decode the compatible archive with this build. Both paths use the earlier writer in an empty profile and verify a legacy edit followed by a second explicit upgrade. Neither path downgrades the existing database.
 
-The desktop check verifies two historical source files before loading them. It creates a v1 SQLite catalog, saves a detached snapshot and tests a source mismatch before migration. The older build refuses the upgraded v2 catalog. It can reopen a working copy of the v1 snapshot, which the current build can then upgrade independently. Keep the preserved copy closed and reconnect the original source for linked files.
+The desktop check verifies two historical source files before loading them. It creates a v1 SQLite catalog, saves a detached snapshot and tests a source mismatch before migration. The older build refuses the upgraded v2 catalog. It can reopen a working copy of the v1 snapshot, which the current build can then upgrade independently. Keep the preserved copy closed and reconnect the original source for linked files. Run older clients only on disposable copies. The ccd9778 client changed the catalog digest before refusing v2.
 
 ## Read a detached snapshot in Electron
 
@@ -436,7 +441,7 @@ To test migration, run `node scripts/profile-roundtrip.mjs ../older` and `node -
 
 ### Keep a position in a separate Linux trial
 
-Choose a trusted, closed test snapshot and a new folder outside the backup and any live catalog. Allow space for a full copy. Create it once, then use the second command on each launch.
+Choose a trusted, closed test snapshot and a new folder outside the backup and any live catalog. Keep trial copies, transfers and new backups in separate sibling folders. Writing inside an existing snapshot can invalidate its receipt. If an unexpected file appears during copying, keep that partial copy separate and retry in a clean folder. Allow space for a full copy. Create it once, then use the second command on each launch.
 
 ```sh
 node --experimental-strip-types scripts/reader-trial.mjs "Backups/vitrine-snapshot-EXAMPLE" SAVED_DIGEST "ReaderTrial"

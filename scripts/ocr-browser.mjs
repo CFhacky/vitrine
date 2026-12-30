@@ -20,9 +20,9 @@ try {
     `
     import { bootCabinet, replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, ensureShelf, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
-    import { recognizePage } from "../src/lib/local-ocr";
+    import { recognizePage, chapterRecognizer } from "../src/lib/local-ocr";
     bootCabinet().then(() => {
-      window.test = {replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, ensureShelf, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
+      window.test = {replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, ensureShelf, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage, chapterRecognizer};
     });
   `,
   );

@@ -1,6 +1,6 @@
 import { pieceBlob, savePageText, type Piece } from "./cabinet-store";
 import { createOcrDecoder } from "./ocr-decode";
-import { recognizeInWorker } from "./ocr-worker";
+import { createChapterWorker, recognizeInWorker } from "./ocr-worker";
 import { pageDigest } from "./page-digest";
 import { addTextBox, type TextBox } from "./page-text";
 import workerUrl from "tesseract.js/dist/worker.min.js?url";
@@ -16,16 +16,25 @@ function localAsset(path: string) {
 // The optional files are the uncompressed tessdata_fast 4.1.0 releases.
 // Pin bytes before handing the model to the worker and never use its filename
 // as a language identifier, URL or cache key.
-const modelCopies = new WeakMap<File, Blob>();
+const modelCopies = new WeakMap<File, ReturnType<typeof checkedModel>>();
 export async function identifyModel(file?: File) {
   if (!file) return { code: "eng", label: "English", data: undefined };
-  // Read removable media once. The worker receives the same bytes we checked.
+  // A selection and all pages in its run share one check of one immutable
+  // snapshot. A new File, even with the same name, must pass its own check.
+  let check = modelCopies.get(file);
+  if (!check) {
+    check = checkedModel(file);
+    modelCopies.set(file, check);
+    // Do not keep a failed read if a removable drive reconnects.
+    void check.catch(() => modelCopies.delete(file));
+  }
+  return { ...(await check) };
+}
+
+async function checkedModel(file: File) {
   if (file.size !== 1130365 && file.size !== 2294433)
     throw Error("Unrecognized OCR model. Choose fra.traineddata or spa.traineddata from tessdata_fast 4.1.0.");
-  // Reuse the UI selection snapshot for recognition, even if the source
-  // drive disappears. The weak key allows a dismissed file to be collected.
-  const data = modelCopies.get(file) ?? new Blob([await file.arrayBuffer()]);
-  modelCopies.set(file, data);
+  const data = new Blob([await file.arrayBuffer()]);
   const digest = await pageDigest(data);
   if (
     file.size === 1130365 &&
@@ -85,11 +94,20 @@ async function prepareImage(blob: Blob, signal: AbortSignal) {
 
 export class NoPageTextError extends Error {}
 
+function startWorker() {
+  return new Worker(localAsset(workerUrl));
+}
+
+export function chapterRecognizer() {
+  return createChapterWorker(startWorker);
+}
+
 export async function recognizePage(
   current: Piece,
   signal: AbortSignal,
   progress: (message: string) => void,
   model?: File,
+  chapter?: ReturnType<typeof chapterRecognizer>,
 ) {
   signal.throwIfAborted();
   const blob = pieceBlob(current.id);
@@ -124,7 +142,9 @@ export async function recognizePage(
       gzip: !selected,
       image: bytes,
     };
-    const result = await recognizeInWorker(new Worker(localAsset(workerUrl)), input, stop, progress);
+    const result = chapter
+      ? await chapter.recognize(input, stop, progress)
+      : await recognizeInWorker(startWorker(), input, stop, progress);
     const boxes: TextBox[] = [];
     for (const block of result.blocks ?? [])
       for (const paragraph of block.paragraphs)
