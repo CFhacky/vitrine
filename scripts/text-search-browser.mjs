@@ -219,6 +219,42 @@ async function exercise() {
     return;
   }
   await panel.getByText(chapterRetry ? "16 pages indexed" : "17 pages indexed").waitFor();
+  async function searchFocus(control, action) {
+    assert(await control.evaluate(async el => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const r = el.getBoundingClientRect();
+      return document.activeElement === el && r.top >= 0 && r.bottom <= innerHeight &&
+        r.left >= 0 && r.right <= innerWidth &&
+        el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }), "Search control hidden after " + action);
+  }
+  await p.keyboard.press("Shift+Tab");
+  const closeSearch = button(panel, "Close text search");
+  await searchFocus(closeSearch, "Shift+Tab");
+  assert(await closeSearch.evaluate(el => el.offsetWidth >= 44 && el.offsetHeight >= 44));
+  await p.keyboard.press("Tab");
+  await p.setViewportSize({ width: 320, height: 240 });
+  await p.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  await searchFocus(query, "enlarging text");
+  await p.setViewportSize({ width: 320, height: 700 });
+  await searchFocus(query, "expanding the sheet");
+  await p.setViewportSize({ width: 568, height: 240 });
+  await searchFocus(query, "landscape rotation");
+  await p.setViewportSize({ width: 320, height: 700 });
+  await p.keyboard.press("Tab");
+  await p.setViewportSize({ width: 568, height: 240 });
+  await searchFocus(panel.getByRole("checkbox"), "rotating with scope focused");
+  await p.setViewportSize({ width: 320, height: 700 });
+  await p.evaluate(() => {
+    document.documentElement.style.removeProperty("font-size");
+    document.body.style.removeProperty("font-size");
+  });
+  await p.keyboard.press("Shift+Tab");
+  await searchFocus(query, "returning from scope");
+  console.log("PASS search close target and keyboard focus through 200% text and rotation.");
   async function startRecognition() {
     const model = p
       .context()

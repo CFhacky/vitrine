@@ -67,3 +67,62 @@ test(
     assert.deepEqual(await readdir(root), ["test host"]);
   },
 );
+
+test(
+  "invalid reader usage and successful private sessions never echo runtime paths",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "private-proof-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const launcher = fileURLToPath(new URL("./electron-reader.mjs", import.meta.url));
+    const executable = join(root, "test-host");
+    function launch(...args) {
+      const result = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", launcher, executable, ...args],
+        {
+          env: { ...process.env, TMPDIR: root, NODE_NO_WARNINGS: "1" },
+          encoding: "utf8",
+          timeout: 30000,
+        },
+      );
+      assert.ifError(result.error);
+      return result;
+    }
+    const { openLocalLibrary } = await import("../src/desktop/local-library.ts");
+    const { prepareReaderSession } = await import("./reader-session.mjs");
+    const { publishTrial } = await import("./reader-trial-root.mjs");
+    const input = await mkdtemp(join(root, "input-"));
+    const catalog = await mkdtemp(join(root, "catalog-"));
+    const trial = await mkdtemp(join(root, "trial-"));
+    await writeFile(
+      join(input, "1.png"),
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgBAAAAwACS/Xd6gAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    );
+    const db = await openLocalLibrary(catalog, input);
+    try {
+      await db.ingest(["1.png"], "copy");
+      const snapshot = await db.snapshot(root);
+      await prepareReaderSession(snapshot.directory, snapshot.catalogDigest, trial);
+      await publishTrial(trial, snapshot.catalogDigest);
+    } finally {
+      db.close();
+    }
+    await writeFile(
+      executable,
+      '#!/bin/sh\necho "$VITRINE_ELECTRON_TRIAL/private-runtime"\necho "PASS Electron $VITRINE_ELECTRON_FIXTURE"\n',
+      { mode: 0o700 },
+    );
+    const session = launch("--check-trial", trial);
+    assert.equal(session.status, 0, session.stderr);
+    assert.doesNotMatch(session.stdout + session.stderr, /private-|\.mjs/);
+    assert.match(session.stdout, /PASS Electron trial-resume/);
+    const invalid = launch("--trial");
+    assert.equal(invalid.status, 2);
+    assert.equal(invalid.stderr.trim().split("\n").length, 1);
+    assert.doesNotMatch(invalid.stderr, /private-|\.mjs/);
+  },
+);

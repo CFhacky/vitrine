@@ -93,7 +93,7 @@ async function checkReleases(freshCabinet, snapshot, releases, prefixed, checkFo
   const zip = await JSZip.loadAsync(buffer, { checkCRC32: true });
   const pages = Object.keys(zip.files).filter((name) => name.endsWith(".png"));
   const expected = releases.map(
-    (release, index) => "Ink-夜/" + (prefixed ? String(index + 1).padStart(4, "0") + "-" : "") +
+    (release, index) => "Ink-夜/" + (prefixed ? String(index + 1).padStart(4, "0") + "_" : "") +
       "Chapter-" + release.replace(/^\d+/, (n) => n.padStart(4, "0")) + "/001.png",
   );
   const info = await Promise.all(
@@ -109,7 +109,7 @@ async function checkReleases(freshCabinet, snapshot, releases, prefixed, checkFo
     info,
   );
   assert.deepEqual(metadata, releases.map((release, i) => [
-    "Ink & 夜", release, expected[i].split("/")[1].replace(/^\d+-/, "").replace("Chapter-", "Chapter "), "1",
+    "Ink & 夜", release, expected[i].split("/")[1].replace(/^\d+_/, "").replace("Chapter-", "Chapter "), "1",
   ]));
   assert.deepEqual(pages, expected);
   assert.deepEqual([...pages].sort(), expected);
@@ -130,7 +130,7 @@ async function checkReleases(freshCabinet, snapshot, releases, prefixed, checkFo
     mimeType: "application/vnd.comicbook+zip",
     buffer,
   });
-  await checkImported(imported, snapshot, releases, digests);
+  await checkImported(imported, snapshot, releases, digests, checkFolder ? zip.file(expected[0]) : undefined);
   if (!checkFolder) return;
   const root = await mkdtemp(join(tmpdir(), "vitrine-series-"));
   try {
@@ -161,7 +161,7 @@ async function checkReleases(freshCabinet, snapshot, releases, prefixed, checkFo
   }
 }
 
-async function checkImported(imported, snapshot, releases, digests) {
+async function checkImported(imported, snapshot, releases, digests, sample) {
   await imported.locator(".vt-volume").filter({ hasText: "Ink & 夜" }).click();
   const rows = (await snapshot(imported)).pages.sort((a, b) => a.order - b.order);
   assert.deepEqual(
@@ -172,9 +172,26 @@ async function checkImported(imported, snapshot, releases, digests) {
     rows.map((row) => Buffer.from(row.digest).toString("hex")),
     digests,
   );
-  assert.deepEqual(
-    await imported.locator(".vt-chapter button[aria-pressed]").evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label"))),
-    releases.map(release => "Select Chapter " + release),
-  );
+  const labels = () => imported.locator(".vt-chapter button[aria-pressed]")
+    .evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label")));
+  assert.deepEqual(await labels(), releases.map(release => "Select Chapter " + release));
+  if (sample) {
+    // Adding an ordinary chapter later must not move earlier mixed releases
+    // into a separate, explicitly positioned Studio volume.
+    const extra = new JSZip();
+    extra.file("Chapter-0200/001.png", await sample.async("nodebuffer"));
+    extra.file("Chapter-0200/ComicInfo.xml", "<ComicInfo><Series>Ink &amp; 夜</Series><Number>200</Number></ComicInfo>");
+    await imported.locator('input[accept*=".cbz"]').setInputFiles({
+      name: "extra.cbz",
+      mimeType: "application/vnd.comicbook+zip",
+      buffer: await extra.generateAsync({ type: "nodebuffer" }),
+    });
+    await imported.getByRole("button", { name: "Select Chapter 200", exact: true }).waitFor();
+    assert.deepEqual(
+      await labels(),
+      releases.flatMap(release => release === "101" ? ["Select Chapter 101", "Select Chapter 200"] : ["Select Chapter " + release]),
+    );
+    console.log("PASS later chapter filed at numeric position among mixed releases.");
+  }
   await imported.context().close();
 }

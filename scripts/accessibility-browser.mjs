@@ -436,13 +436,23 @@ async function run() {
     ));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), name + " overflows");
     if (name === "Series details") {
+      await p.evaluate(() => (document.body.style.fontSize = "1rem"));
       await dialog.getByLabel("Tags", { exact: true }).press("Tab");
-      assert(await dialog.getByLabel("Series notes").evaluate(field => {
-        const r = field.getBoundingClientRect();
-        const panel = field.closest('[role="dialog"]').getBoundingClientRect();
-        return document.activeElement === field && r.top >= panel.top && r.bottom <= panel.bottom &&
-          document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === field;
-      }), "Series notes hidden behind the footer after Tab");
+      const notes = dialog.getByLabel("Series notes");
+      for (const height of [240, 700]) {
+        await p.setViewportSize({ width: 320, height });
+        assert(await notes.evaluate(async field => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const r = field.getBoundingClientRect();
+          const panel = field.closest('[role="dialog"]').getBoundingClientRect();
+          const content = field.closest(".vm-content").getBoundingClientRect();
+          return document.activeElement === field && r.top >= Math.max(panel.top, content.top) - 1 &&
+            r.bottom <= Math.min(panel.bottom, content.bottom) + 1 &&
+            document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === field;
+        }), "Series notes hidden behind the footer at 320 × " + height);
+      }
+      await p.evaluate(() => document.body.style.removeProperty("font-size"));
+      await p.setViewportSize({ width: 320, height: 240 });
     }
     const endItem = name === "Keys" ? last.locator("kbd").last() : undefined;
     await checkDialogWrap(p, first, last, endItem);

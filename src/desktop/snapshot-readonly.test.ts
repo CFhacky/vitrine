@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { openLocalLibrary } from "./local-library.ts";
+import { openLocalLibrary, verifyRecoverySnapshot } from "./local-library.ts";
+import { openResumableBook } from "./offline-resume.ts";
 
 function journalMode(directory: string) {
   const db = new DatabaseSync(join(directory, "catalog.sqlite"), { readOnly: true });
@@ -31,7 +32,7 @@ test("a standalone snapshot opens on read-only storage without creating WAL side
   try {
     await live.ingest(["1.png"], "copy");
     const id = await live.queueCopy(["2.png"]);
-    const { directory } = await live.snapshot(target);
+    const { directory, catalogDigest } = await live.snapshot(target);
     const file = join(directory, "catalog.sqlite");
     assert.equal(journalMode(root), "wal");
     // The directory cannot host a transient -shm or -wal on read-only media.
@@ -42,6 +43,19 @@ test("a standalone snapshot opens on read-only storage without creating WAL side
         await chmod(file, 0o400);
         await chmod(directory, 0o500);
       }
+      // Reading and checking transferable progress require no marker or lock.
+      // A transient stage would also change the directory modification time.
+      const before = (await stat(directory, { bigint: true })).mtimeNs;
+      const reader = await openResumableBook(directory);
+      try {
+        assert.deepEqual(reader.resume(), { status: "none" });
+        assert.deepEqual((await reader.read(1)).bytes, png);
+        assert.equal(reader.transferPosition(), null);
+      } finally {
+        reader.close();
+      }
+      assert.equal((await verifyRecoverySnapshot(directory, catalogDigest)).objects, 1);
+      assert.equal((await stat(directory, { bigint: true })).mtimeNs, before);
       const offline = await openLocalLibrary(directory);
       try {
         assert.deepEqual(await offline.read(1), png);

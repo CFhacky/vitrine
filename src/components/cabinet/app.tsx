@@ -1569,7 +1569,11 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     for (const [index, { chapter, ordered, source, series, number }] of sections.entries()) {
       signal?.throwIfAborted();
       const sequence = index + 1;
-      const prefix = assembly || prefixSeries.has(series) ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + "-" : "";
+      // A four-digit prefix followed by "-" tells both importers to keep
+      // a Studio volume together. Ordinary chapters must accept later inserts.
+      const prefix = assembly || prefixSeries.has(series)
+        ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + (assembly ? "-" : "_")
+        : "";
       const folder = prefix + folders[index];
       // Use a consistent width for readers that sort filenames as strings.
       const sheetCount = ordered.length - (chapter?.spreads?.length ?? 0)
