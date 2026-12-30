@@ -194,6 +194,8 @@ If **Library unavailable** appears, editing has stopped. Close other Vitrine tab
 
 During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.
 
+Before choosing **Clear all**, verify a backup in a different browser profile. **Confirm clear** affects every shelf and removes held images, import history and queued requests. If another tab changed the shelves, page list, saved jobs, held images or queue, reload and review before trying again. Keep other tabs closed during the operation. Clearing the cabinet and its import records uses separate storage transactions. If interrupted, inspect both before retrying.
+
 If a restore reports that it rolled back after running out of space, keep your backup files. Free space or use an empty browser profile and verify the same files again. For an incremental restore, select the full backup first. Avoid clearing a profile that contains your only copy.
 
 A backup can faithfully preserve a page that was already damaged. Before restoring, check for original checksum warnings, including hidden images and pages inside a spread. Keep older backups if you see a mismatch. Pages without an original checksum can only be checked against the saved archive. Verification and restore keep the dialog open while busy.
@@ -453,3 +455,5 @@ This test does not install a background service, send system notifications or ce
 ### Checking ZIP64 reader compatibility
 
 For synthetic data, run `node --experimental-strip-types scripts/zip64-check.mjs --java` with Node 22.16 and Python 3. The optional mode prepares sizes and CRCs before each file header for Java ZipInputStream. It reads each file twice and checks for accidental changes before closing the staged output. Normal streaming still reads each file once. With a JDK installed, `node --experimental-strip-types scripts/zip-stream-study.mjs` compares sequential and random-access Java readers. The test reports the known sequential-reader limitation of the default STORED descriptors. These commands use their own temporary directories.
+
+To check ZIP64 offsets around 4 GiB with minimal storage, run `node --experimental-strip-types scripts/zip64-boundary.mjs`. Python reads a virtual archive suffix. The separate `--large` scale test writes actual payload bytes and requires free disk space.

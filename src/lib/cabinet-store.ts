@@ -787,15 +787,44 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
 }
 
 
-export async function clearAllPieces(): Promise<void> {
+export async function clearAllPieces(expected = snapshot): Promise<void> {
+  // A peer may have committed an import before this tab took the clear lock.
+  // Check the displayed shelves and page IDs under the deletion transaction.
+  // Only fetch keys for pages, including at most one unexpected arrival.
   const database = await openDb();
+  const shelves = new Map(expected.shelves.map(shelf => [shelf.id, shelf]));
+  const ids = new Set(expected.pieces.map(piece => piece.id));
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
-  clearBlobStore(tx.objectStore("pieces"));
+  const done = transactionDone(tx);
   const shelfStore = tx.objectStore("shelves");
-  for (const shelf of snapshot.shelves) {
-    if (shelf.id !== UNSORTED_ID) shelfStore.delete(shelf.id);
+  const pieces = tx.objectStore("pieces");
+  const current = shelfStore.getAll(undefined, shelves.size + 1);
+  const keys = pieces.getAllKeys(undefined, ids.size + 1);
+  let failure: unknown;
+  keys.onsuccess = () => {
+    try {
+      const changedShelf = current.result.some((row: Shelf) => {
+        const prior = shelves.get(row.id);
+        return !prior || prior.name !== row.name || prior.createdAt !== row.createdAt;
+      });
+      if (!expected.ready || expected.error || changedShelf || current.result.length !== shelves.size ||
+          keys.result.length !== ids.size || keys.result.some(key => typeof key !== "string" || !ids.has(key))) {
+        throw Error("Cabinet changed or contains unreadable records. Reload and review before clearing.");
+      }
+      clearBlobStore(pieces);
+      for (const id of shelves.keys()) {
+        if (id !== UNSORTED_ID) shelfStore.delete(id);
+      }
+    } catch (error) {
+      failure = error;
+      tx.abort();
+    }
+  };
+  try {
+    await done;
+  } catch (error) {
+    throw explain(failure ?? error);
   }
-  await transactionDone(tx);
   resetImageCache();
   publish({
     ...snapshot,

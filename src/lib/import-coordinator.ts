@@ -1,4 +1,4 @@
-import { storageSession } from "./import-journal";
+import { readJournalSnapshot, storageSession } from "./import-journal";
 import { withImportAccess, withStorageLock } from "./restore-recovery";
 import { refreshForImport } from "./cabinet-store";
 import {
@@ -100,8 +100,24 @@ export function runLocalImport<T>(task: () => Promise<T>) {
   );
 }
 
-export function clearWithQueue(task: () => Promise<void>) {
+export type ReviewedImports = {
+  jobs: string | undefined;
+  revisions: Map<string, string | undefined>;
+  waiting: WaitingImport[];
+};
+
+export function clearWithQueue(reviewed: ReviewedImports, task: () => Promise<void>) {
   return withImportAccess(async () => {
+    // Compare under the same exclusive lock used to clear both stores.
+    // Hold IDs can be reused. A legacy row can also lack a revision.
+    const { jobs, revisions } = await readJournalSnapshot();
+    if (
+      JSON.stringify(read()) !== JSON.stringify(reviewed.waiting) ||
+      JSON.stringify(jobs) !== reviewed.jobs ||
+      revisions.size !== reviewed.revisions.size ||
+      Array.from(revisions).some(([id, revision]) =>
+        !reviewed.revisions.has(id) || reviewed.revisions.get(id) !== revision)
+    ) throw Error("Imports changed. Reload to review the cabinet before clearing.");
     await task();
     write([]);
   }, true);

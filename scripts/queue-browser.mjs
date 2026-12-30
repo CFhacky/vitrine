@@ -78,11 +78,12 @@ const downloads = [];
 const errors = [];
 // --queue-only omits the separate CDP renderer crash / restart suite.
 const focusOnly = process.argv.includes("--queue-focus");
-const queueOnly = process.argv.includes("--queue-only");
+const clearOnly = process.argv.includes("--stale-clear");
+const queueOnly = clearOnly || process.argv.includes("--queue-only");
 const browser = await launchFixtureBrowser();
 const gate = Promise.withResolvers();
 async function run() {
-  if (!focusOnly) await queuePressure(browser, bundle, job(1), submit);
+  if (!focusOnly && !clearOnly) await queuePressure(browser, bundle, job(1), submit);
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
   context.on("page", (page) => page.on("pageerror", (err) => errors.push(err.message)));
@@ -119,6 +120,12 @@ async function run() {
         ),
       row.url,
     );
+  }
+  if (!focusOnly) {
+    const { staleClear } = await import("./stale-clear.mjs");
+    await staleClear(open, active);
+    assert.deepEqual(errors, []);
+    if (clearOnly) return;
   }
   await checkQueueFocus(open, rows);
   assert.deepEqual(errors, []);
