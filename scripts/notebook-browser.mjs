@@ -237,21 +237,48 @@ async function checkContinuous({ freshCabinet, button, seed, errors }) {
   await seed(page, "mixed");
   await page.reload();
   await button(page, "Start reading").press("Enter");
+  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   await button(page, "Reading settings").press("Enter");
   await page.getByLabel("Layout").selectOption("scroll");
-  await page.getByLabel("Direction").selectOption("ltr");
+  await page.getByLabel("Direction").selectOption("rtl");
   await button(page, "Done").press("Enter");
-  await page.locator('.vr-pages[data-fit="scroll"][data-rtl="false"]').waitFor();
+  await page.locator('.vr-pages[data-fit="scroll"][data-rtl="true"]').waitFor();
   await check(page, 1, 1);
   await page.keyboard.press("ArrowDown");
   await check(page, 1, 2);
+  await button(page, "Reading settings").press("Enter");
+  for (const zoom of [125, 150, 175, 200]) {
+    await button(page, "Zoom in").press("Enter");
+    await check(page, 1, 2);
+    await button(page.getByRole("dialog"), "Reset zoom · " + zoom + "%").waitFor();
+  }
+  await button(page, "Done").press("Enter");
+  await page.locator('button[aria-label="Reading settings"]:focus').waitFor();
+  await page.keyboard.press("0");
+  await check(page, 1, 2);
   await page.keyboard.press("Shift+ArrowDown"); // manual pan resumes midpoint tracking
   await check(page, 1, 3);
+  const midpoint = () => page.locator(".vr-stage").evaluate(el =>
+    (el.scrollTop + el.clientHeight / 2) / el.scrollHeight,
+  );
+  const centre = await midpoint();
+  for (const key of ["=", "0"]) {
+    await page.keyboard.press(key);
+    await check(page, 1, 3);
+    assert.ok(Math.abs(await midpoint() - centre) < 0.001, "Manual pan lost its focal point");
+  }
   await page.keyboard.press("End");
   await check(page, 1, 6);
+  await page.keyboard.press("=");
+  await check(page, 1, 6);
+  await page.keyboard.press("0");
+  await check(page, 1, 6);
+  console.log("PASS continuous RTL zoom through 200%, manual pan focal point and saved page.");
   await page.keyboard.press("PageDown");
   await check(page, 2, 1);
   await page.keyboard.press("PageUp");
+  await check(page, 1, 6);
+  await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
   await check(page, 1, 6);
   await button(page, "Library").press("Enter");
   const before = await snapshot(page);
@@ -274,9 +301,9 @@ async function checkContinuous({ freshCabinet, button, seed, errors }) {
   await button(restored, "Resume").waitFor();
   assert.deepEqual(await snapshot(restored), before);
   await button(restored, "Resume").press("Enter");
-  await restored.locator('.vr-pages[data-fit="scroll"][data-rtl="false"]').waitFor();
+  await restored.locator('.vr-pages[data-fit="scroll"][data-rtl="true"]').waitFor();
   await check(restored, 1, 6);
-  await restored.keyboard.press("ArrowRight");
+  await restored.keyboard.press("ArrowLeft");
   await check(restored, 2, 1);
   await restored.close();
   assert.deepEqual(errors, []);

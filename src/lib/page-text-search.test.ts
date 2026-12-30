@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { indexPageText, pageMatcher } from "./page-text-search.ts";
+import { createPageTextIndexer, indexPageText, pageMatcher } from "./page-text-search.ts";
 
 const line = { text: " A  ﬁrst\nlook [1]. Look", x: 0, y: 0, w: 1, h: 0.1 };
 const word = { text: "again", x: 0.2, y: 0.5, w: 0.3, h: 0.2 };
@@ -91,4 +91,53 @@ test("Mixed script searches preserve literal Latin boundaries and normalized acc
   assert.deepEqual(pageMatcher("第二章 cafe\u0301 [1]. 東京 12b")!(index)?.boxes, boxes);
   assert.equal(pageMatcher("第二章Café")!(index), null);
   assert.equal(pageMatcher("東京12B")!(index), null);
+});
+
+test("Search indexes belong to one dialog and reject stale, edited or invalid layers", () => {
+  const read = createPageTextIndexer();
+  const copy = structuredClone(page);
+  const first = read(copy)!;
+  assert.equal(read({ ...copy }), first);
+  assert.notEqual(createPageTextIndexer()(copy), first);
+  assert.equal(read({ ...copy, sourceDigest: "2".repeat(64) }), null);
+  assert.notEqual(read(copy), first);
+  assert.equal(read({ sourceDigest: copy.sourceDigest }), null);
+
+  const replacement = structuredClone(copy);
+  replacement.pageText.boxes[1].x = 0.4;
+  const moved = read(replacement)!;
+  assert.notEqual(moved, first);
+  assert.equal(pageMatcher("again")!(moved)?.boxes[0], replacement.pageText.boxes[1]);
+  assert.equal(pageMatcher("again")!(moved)?.boxes[0].x, 0.4);
+
+  // The cabinet replaces layers, but supplied objects are not frozen.
+  replacement.pageText.boxes[1].text = "renewed";
+  const edited = read(replacement)!;
+  assert.equal(pageMatcher("again")!(edited), null);
+  assert.equal(pageMatcher("renewed")!(edited)?.count, 1);
+  replacement.pageText.boxes[1] = { ...word, text: "renewed" };
+  assert.equal(
+    pageMatcher("renewed")!(read(replacement)!)?.boxes[0],
+    replacement.pageText.boxes[1],
+  );
+  replacement.pageText.boxes[1].w = -1;
+  assert.equal(read(replacement), null);
+  replacement.pageText.boxes[1] = { ...word };
+  assert.ok(read(replacement));
+  Reflect.deleteProperty(replacement.pageText.boxes, 1);
+  assert.equal(read(replacement), null);
+});
+
+test("One OCR save in 5,000 pages reuses every unchanged layer including its highlights", () => {
+  const read = createPageTextIndexer();
+  const pieces = Array.from({ length: 5000 }, () => structuredClone(page));
+  const initial = pieces.map(read);
+  const changed = 247;
+  const next = pieces.map((piece, i) =>
+    i === changed ? { ...piece, pageText: { ...piece.pageText, boxes: [{ ...word }] } } : piece,
+  );
+  const current = next.map(read);
+  assert.equal(current.filter((index, i) => index === initial[i]).length, pieces.length - 1);
+  assert.equal(pageMatcher("look")!(current[changed]!), null);
+  assert.equal(pageMatcher("again")!(current[changed]!)?.boxes[0], next[changed].pageText.boxes[0]);
 });

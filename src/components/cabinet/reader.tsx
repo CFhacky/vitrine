@@ -111,8 +111,17 @@ export function ReadView({
     if (!node || !centre) return;
     node.scrollLeft = centre.x * node.scrollWidth - node.clientWidth / 2;
     node.scrollTop = centre.y * node.scrollHeight - node.clientHeight / 2;
+    // The centre of the stage may belong to a neighbouring page after an
+    // explicit jump to a short spread. Preserve the selected page in that
+    // case, but leave the focal point alone after a manual vertical pan.
+    if (scrolling && alignedTop.current !== null) {
+      const image = node.querySelectorAll("img")[index]?.getBoundingClientRect();
+      const middle = node.getBoundingClientRect().top + node.clientHeight / 2;
+      if (image && (middle < image.top || middle >= image.bottom)) alignPage(index);
+      else alignedTop.current = node.scrollTop;
+    }
     focalPoint.current = null;
-  }, [zoom]);
+  }, [zoom, scrolling, index]);
 
   function alignPage(i: number) {
     const node = stage.current;
@@ -166,6 +175,13 @@ export function ReadView({
   function trackScroll() {
     const node = stage.current;
     if (!node || !scrolling || node.scrollTop === alignedTop.current) return;
+    // Reducing the text size can give the stage more height and clamp
+    // its bottom edge again without a reader gesture.
+    if (alignedTop.current !== null && alignedTop.current > node.scrollTop &&
+        node.scrollTop === node.scrollHeight - node.clientHeight) {
+      alignedTop.current = node.scrollTop;
+      return;
+    }
     alignedTop.current = null;
     const y = node.getBoundingClientRect().top + node.clientHeight / 2;
     const images = node.querySelectorAll("img");

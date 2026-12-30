@@ -23,9 +23,9 @@ try {
     `
     import { bootCabinet, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
-    import { recognizePage } from "../src/lib/local-ocr";
+    import { identifyModel, recognizePage } from "../src/lib/local-ocr";
     bootCabinet().then(() => {
-      window.test = {addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
+      window.test = {addPiece, getCabinetSnapshot, pieceBlob, pageDigest, identifyModel, recognizePage};
     });
   `,
   );
@@ -114,6 +114,39 @@ try {
       await page
         .locator("input")
         .setInputFiles({ name: mislabel, mimeType: "application/octet-stream", buffer });
+      if (!tampered) {
+        // Overlapping model selection and chapter calls share the verified bytes.
+        const counts = await page.evaluate(async () => {
+          const file = document.querySelector("input").files[0];
+          const read = file.arrayBuffer;
+          const digest = crypto.subtle.digest;
+          let reads = 0,
+            hashes = 0;
+          file.arrayBuffer = function () {
+            reads++;
+            return read.call(this);
+          };
+          crypto.subtle.digest = function (algorithm, bytes) {
+            if (bytes.byteLength === file.size) hashes++;
+            return digest.call(this, algorithm, bytes);
+          };
+          try {
+            const inspect = () => window.test.identifyModel(file);
+            const models = await Promise.all([inspect(), inspect()]);
+            for (let i = 0; i < 12; i++) models.push(await inspect());
+            return {
+              reads,
+              hashes,
+              same: models.every(({ data }) => data === models[0].data),
+              language: models[0].label,
+            };
+          } finally {
+            delete file.arrayBuffer;
+            crypto.subtle.digest = digest;
+          }
+        });
+        assert.deepEqual(counts, { reads: 1, hashes: 1, same: true, language });
+      }
       const outcome = await page.evaluate(async (piece) => {
         const file = document.querySelector("input").files[0];
         const progress = [];
