@@ -2,6 +2,7 @@
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 // VITRINE_BROWSER=webkit VITRINE_PDF_TRANSFER_CYCLES=8 node scripts/book-browser.mjs
 import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -232,6 +233,26 @@ try {
     }
     await writeFile(join(shelfDir, "notes.txt"), "ignored");
     const button = (name) => page.getByRole("button", { name, exact: true });
+    // Hold one read to exercise real cancellation without timing a fast local disk.
+    const pauseRead = (name, size) =>
+      page.evaluate(
+        ({ name, size }) => {
+          window.pendingRead = null;
+          const read = Blob.prototype.arrayBuffer;
+          Blob.prototype.arrayBuffer = function (signal) {
+            if (this.name !== name || (size !== undefined && this.size !== size))
+              return read.call(this, signal);
+            Blob.prototype.arrayBuffer = read;
+            return new Promise((resolve) => {
+              window.pendingRead = {
+                signal,
+                release: () => resolve(new ArrayBuffer(1)),
+              };
+            });
+          };
+        },
+        { name, size },
+      );
     const selectFolder = async (directory = shelfDir) => {
       if (!(await button("Folder").isVisible())) await button("Add titles").click();
       const [dialog] = await Promise.all([
@@ -261,12 +282,41 @@ try {
     assert.equal(await preview.evaluate((e) => e.scrollWidth <= e.clientWidth), true);
     await preview.getByLabel("Page order").selectOption("2");
     await preview.getByAltText("Preview of 10.png").waitFor();
+    const order = preview.getByLabel("Page order");
+    await pauseRead("1.png");
+    await order.selectOption("0");
+    await page.waitForFunction(() => window.pendingRead);
+    await order.selectOption("1");
+    await preview.getByAltText("Preview of 2.png").waitFor();
+    assert.ok(await page.evaluate(() => window.pendingRead.signal.aborted));
+    await page.evaluate(() => window.pendingRead.release());
+    assert.equal(await preview.getByRole("alert").count(), 0);
+    await pauseRead("1.png");
+    await order.selectOption("0");
+    await page.waitForFunction(() => window.pendingRead);
+    await page.evaluate(() => window.pendingRead.release());
+    await preview
+      .getByRole("alert")
+      .filter({ hasText: "File changed during import: 1.png" })
+      .waitFor();
+    await order.selectOption("1");
+    await preview.getByAltText("Preview of 2.png").waitFor();
+    assert.equal(await preview.getByRole("alert").count(), 0);
     await page.setViewportSize({ width: 1280, height: 800 });
     await button("Cancel").click();
     assert.deepEqual(await bookRows(), []);
     await selectFolder();
+    await pauseRead("1.png");
+    await button("Import selected").click();
+    await page.waitForFunction(() => window.pendingRead);
+    await button("Cancel import").click();
+    assert.ok(await page.evaluate(() => window.pendingRead.signal.aborted));
+    await page.evaluate(() => window.pendingRead.release());
+    await preview.getByText("Cancelled before saving. Your cabinet is unchanged.").waitFor();
+    assert.deepEqual(await bookRows(), []);
     await button("Import selected").click();
     await page.getByText(/6 pages added/).waitFor();
+    console.log("PASS preview switching, short-read alert, cancellation without writes and retry.");
     await button("Done").click();
     await page.reload();
     await page.locator(".vt-volume").filter({ hasText: "Stories" }).click();
@@ -617,6 +667,44 @@ try {
     assert.equal(createHash("sha256").update(Buffer.from(retry.restored)).digest("hex"), heldImageDigest);
     assert.deepEqual(retry.pdf, Array.from(book.buffer));
     console.log("PASS duplicate URL kept both versions, held history and PDF. Retry after moving succeeded.");
+    // Repair a formerly held render, then undo. Each storage transition
+    // must preserve the earlier history and the independently attached PDF.
+    for (const step of ["move", "replace", "undo"]) {
+      await restored.evaluate(async ({ step, png }) => {
+        const c = window.cabinet;
+        const owner = c.getCabinetSnapshot().pieces.find((p) => p.pdfSource);
+        if (step === "move") {
+          const shelf = await c.addShelf("Repaired edition");
+          await c.movePieces([owner.id], shelf.id);
+        } else if (step === "replace") {
+          const file = new File([new Uint8Array(png)], "repair.png", { type: "image/png" });
+          await c.replaceDamagedImage(owner, owner.sourceDigest, file);
+        } else {
+          await c.undoImageReplacement(owner);
+        }
+      }, { step, png: Array.from(bytes) });
+      await restored.reload();
+      await restored.waitForFunction(() => window.cabinet.getCabinetSnapshot().ready);
+      const state = await restored.evaluate(async () => {
+        const c = window.cabinet;
+        const { pieces, shelves } = c.getCabinetSnapshot();
+        const owner = pieces.find((p) => p.pdfSource);
+        const read = async (blob) => Array.from(new Uint8Array(await blob.arrayBuffer()));
+        return {
+          shelf: shelves.find((s) => s.id === owner.shelfId).name,
+          current: await read(c.pieceBlob(owner.id)),
+          history: await Promise.all(owner.imageHistory.map((item) => read(item.blob))),
+          pdf: await read(owner.pdfSource.blob),
+        };
+      });
+      assert.equal(state.shelf, "Repaired edition");
+      assert.deepEqual(state.current, step === "replace" ? Array.from(bytes) : retry.restored);
+      const history = [Array.from(Buffer.from("prior"))];
+      if (step === "replace") history.push(retry.restored);
+      assert.deepEqual(state.history, history);
+      assert.deepEqual(state.pdf, Array.from(book.buffer));
+      console.log("PASS formerly held page kept exact image, earlier history and PDF after", step);
+    }
     await restored.close();
     console.log(
       "PASS fresh-profile restore retained PDF pixels, text coordinates and exact original PDF bytes.",
@@ -709,31 +797,54 @@ try {
     const large = process.argv.includes("--large");
     const { bsize, bavail } = await statfs(dir);
     if (large && bsize * bavail < 6 * 1024 ** 3) throw Error("Need 6 GiB free");
-    const writer = new ZipWriter(Writable.toWeb(createWriteStream(zipPath, { flags: "wx" })), {
-      level: 0,
-      zip64: true,
-      useWebWorkers: false,
-      bufferedWrite: false,
-    });
-    await writer.add("Chapter 1/1.png", new BlobReader(new Blob([bytes])));
-    if (large) {
-      const padding = new Blob([new Uint8Array(4 * 1024 * 1024)]);
-      for (let i = 0; i < 1024; i++)
-        await writer.add("other/" + i + ".bin", new BlobReader(padding));
+    const sparse = process.argv.includes("--sparse");
+    if (sparse) {
+      assert(!large, "Choose --sparse or --large");
+      const report = execFileSync(process.env.PYTHON || "python3", [join(root, "scripts/sparse-book.py"), zipPath], {
+        input: bytes, encoding: "utf8",
+      });
+      console.log("Sparse ZIP64", JSON.parse(report));
+    } else {
+      const writer = new ZipWriter(Writable.toWeb(createWriteStream(zipPath, { flags: "wx" })), {
+        level: 0,
+        zip64: true,
+        useWebWorkers: false,
+        bufferedWrite: false,
+      });
+      await writer.add("Chapter 1/1.png", new BlobReader(new Blob([bytes])));
+      if (large) {
+        const padding = new Blob([new Uint8Array(4 * 1024 * 1024)]);
+        for (let i = 0; i < 1024; i++)
+          await writer.add("other/" + i + ".bin", new BlobReader(padding));
+      }
+      await writer.add("Chapter 2/2.png", new BlobReader(new Blob([bytes])));
+      await writer.close();
     }
-    await writer.add("Chapter 2/2.png", new BlobReader(new Blob([bytes])));
-    await writer.close();
     const { size } = await stat(zipPath);
-    if (large) assert.ok(size > 2 ** 32);
+    if (large || sparse) assert.ok(size > 2 ** 32);
     if (!(await button("Large ZIP").isVisible())) await button("Add titles").click();
-    const [picker] = await Promise.all([
-      page.waitForEvent("filechooser"),
-      button("Large ZIP").click(),
-    ]);
-    const start = performance.now();
-    await picker.setFiles(zipPath);
+    const selectZip = async () => {
+      const [picker] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        button("Large ZIP").click(),
+      ]);
+      await picker.setFiles(zipPath);
+    };
     const panel = page.getByRole("dialog");
+    // Directory inspection starts with a bounded, unnamed tail slice.
+    await pauseRead(undefined, Math.min(size, 65633));
+    await selectZip();
+    await page.waitForFunction(() => window.pendingRead);
+    await panel.getByText("Reading archive directory…").waitFor();
+    await button("Cancel").click();
+    await panel.waitFor({ state: "hidden" });
+    assert.deepEqual(await bookRows("archive"), []);
+    const start = performance.now();
+    await selectZip();
     await panel.getByRole("checkbox").first().uncheck();
+    await page.evaluate(() => window.pendingRead.release());
+    assert.equal(await panel.getByRole("alert").count(), 0);
+    console.log("PASS ZIP directory cancellation and late error after reopening.");
     await button("Preview Longbook/Chapter 2").click();
     await panel.getByAltText("Preview of 2.png").waitFor();
     await button("Import selected").click();

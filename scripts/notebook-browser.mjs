@@ -631,7 +631,10 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   await press("Reading settings");
   await phone.getByLabel("Layout").focus();
   await phone.keyboard.press("Escape");
-  assert.equal(await button(phone,"Reading settings").evaluate(el=>el===document.activeElement),true);
+  // Radix restores its trigger after the focus scope unmounts. Wait for
+  // the actual focus handoff, without moving focus from the test itself.
+  await phone.getByRole("dialog", { name: "Reading settings" }).waitFor({ state: "hidden" });
+  await phone.locator('button[aria-label="Reading settings"]:focus').waitFor({ timeout: 3000 });
   await press("Hide controls");
   assert.equal(await phone.locator(".vr-stage").evaluate(el=>el===document.activeElement),true);
   await phone.keyboard.press("Enter");

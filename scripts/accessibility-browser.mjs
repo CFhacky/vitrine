@@ -98,8 +98,46 @@ try {
           .map((animation) => animation.finished),
       );
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      const outcome = await window.axe.run(document);
+      const outcome = await window.axe.run(document, { elementRef: true });
+      // Axe also reports text underneath stacked dialogs. Check the foreground
+      // independently while retaining the full document's results below.
+      const foreground = [...document.querySelectorAll('[role="dialog"]')].find(
+        (el) => !el.closest('[aria-hidden="true"]'),
+      );
+      const unresolved = outcome.incomplete
+        .filter((rule) => rule.id === "color-contrast")
+        .flatMap((rule) => rule.nodes)
+        .filter((node) => foreground?.contains(node.element))
+        .map((node) => node.target);
+
+      // Axe skips placeholder text. Composite its actual CSS color (including
+      // partial opacity) onto each opaque field before measuring luminance.
+      const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+      const luminance = () => {
+        const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+        if (a !== 255) throw new Error("Expected an opaque field background");
+        const linear = (v) => (v <= 10 ? v / 3294.6 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+      };
+      const placeholders = [];
+      for (const field of (foreground ?? document).querySelectorAll(":placeholder-shown:enabled")) {
+        if (!field.getClientRects().length) continue;
+        const hint = getComputedStyle(field, "::placeholder");
+        context.clearRect(0, 0, 1, 1);
+        context.globalAlpha = 1;
+        context.fillStyle = getComputedStyle(field).backgroundColor;
+        context.fillRect(0, 0, 1, 1);
+        const bg = luminance();
+        context.globalAlpha = Number(hint.opacity);
+        context.fillStyle = hint.color;
+        context.fillRect(0, 0, 1, 1);
+        const fg = luminance();
+        const ratio = (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+        placeholders.push({ hint: field.placeholder, ratio });
+      }
       return {
+        unresolved,
+        placeholders,
         overflow: document.documentElement.scrollWidth > window.innerWidth,
         passes: outcome.passes.length,
         incomplete: outcome.incomplete.map((row) => row.id),
@@ -111,6 +149,9 @@ try {
         })),
       };
     });
+    assert.deepEqual(result.unresolved, [], screen + " foreground dialog contrast");
+    for (const { hint, ratio } of result.placeholders)
+      assert(ratio >= 4.5, screen + " placeholder “" + hint + "” contrast " + ratio);
     if (result.failures.length) console.error(screen, JSON.stringify(result.failures));
     console.log(
       screen,

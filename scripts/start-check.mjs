@@ -1,0 +1,83 @@
+// Probe the browser's localhost origin without following redirects.
+// Exit 2 only if the launcher can start a new IPv4 server on this port.
+import { get } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+
+const port = Number(process.argv[2]);
+const wait = process.argv.includes("--wait");
+
+// A release-specific readiness check, not authentication of the server.
+function isVitrinePage(html) {
+  const head = html.match(/<head>([\s\S]*?)<\/head>/i)?.[1];
+  return (
+    head?.includes("<title>Vitrine</title>") &&
+    head.includes('content="A private cabinet for manga chapters gathered from public pages."') &&
+    !/<meta\s[^>]*http-equiv\s*=\s*["']?refresh\b/i.test(html)
+  );
+}
+
+function probe(hostname, timeout = 5000) {
+  return new Promise((resolve) => {
+    const request = get(
+      {
+        hostname,
+        port,
+        path: "/",
+        headers: { Host: "localhost:" + port },
+        agent: false,
+        signal: AbortSignal.timeout(timeout),
+      },
+      (response) => {
+        if (
+          hostname === "::1" ||
+          response.statusCode !== 200 ||
+          response.headers.refresh !== undefined ||
+          !/^text\/html(?:\s*;|$)/i.test(response.headers["content-type"] ?? "")
+        ) {
+          resolve("occupied");
+          response.destroy();
+          return;
+        }
+        let html = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => {
+          html += chunk;
+          if (html.length > 256 * 1024) response.destroy();
+        });
+        response.on("error", () => resolve("occupied"));
+        response.on("close", () =>
+          resolve(
+            response.complete && html.length <= 256 * 1024 && isVitrinePage(html)
+              ? "ready"
+              : "occupied",
+          ),
+        );
+      },
+    );
+    request.on("error", (error) => {
+      const noIPv6 =
+        hostname === "::1" && ["EAFNOSUPPORT", "EADDRNOTAVAIL", "ENETUNREACH"].includes(error.code);
+      resolve(error.code === "ECONNREFUSED" || noIPv6 ? "free" : "occupied");
+    });
+  });
+}
+
+async function checkLauncher() {
+  const deadline = Date.now() + 30000;
+  do {
+    // localhost can resolve to either loopback family. Vitrine binds IPv4.
+    // Cold Vite startup may take longer than an already running server.
+    const timeout = wait ? Math.max(1, deadline - Date.now()) : 5000;
+    const [v4, v6] = await Promise.all([probe("127.0.0.1", timeout), probe("::1")]);
+    if (v6 !== "free" || v4 === "occupied") return "occupied";
+    if (v4 === "ready") return "ready";
+    if (!wait) return "free";
+    await delay(500);
+  } while (Date.now() < deadline);
+  return "timeout";
+}
+
+const state = await checkLauncher();
+if (state === "occupied") console.error("Port is in use or Vitrine could not be verified.");
+if (state === "timeout") console.error("Timed out waiting for Vitrine.");
+process.exitCode = state === "ready" ? 0 : state === "free" ? 2 : 1;

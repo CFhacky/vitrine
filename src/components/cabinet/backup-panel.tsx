@@ -144,7 +144,12 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    setCopy(null);
    if (!base) setFull(null);
    await runBackup(async (options) => {
-     const { data, integrity } = await inspectBackup(file, base, options);
+     const { data, integrity } = await inspectBackup(file, base, options).catch(error => {
+       if (error instanceof DOMException && ["NotFoundError", "NotReadableError"].includes(error.name)) {
+         throw Error("A backup file could not be read. Select the full backup again, then any matching incremental file.", { cause: error });
+       }
+       throw error;
+     });
      options.signal?.throwIfAborted();
      validateBackupPreferences(data.preferences);
      if (!base) setFull(file);

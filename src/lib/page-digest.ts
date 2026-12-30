@@ -13,8 +13,12 @@ async function digestBytes(bytes: ArrayBuffer): Promise<string> {
 // WebKit can leave a rewritten IndexedDB Blob unreadable after reload.
 // Neither slice() nor new Blob([blob]) detaches its file backing. Reuse
 // the bytes read for checksum verification to make an independent copy.
-export async function checkedBlob(blob: Blob, digest: string): Promise<Blob> {
+export async function checkedBlob(
+  blob: Blob,
+  digest: string,
+  mismatch = "Source checksum does not match.",
+): Promise<Blob> {
   const bytes = await blob.arrayBuffer();
-  if ((await digestBytes(bytes)) !== digest) throw Error("Source checksum does not match.");
+  if ((await digestBytes(bytes)) !== digest) throw Error(mismatch);
   return new Blob([bytes], { type: blob.type });
 }

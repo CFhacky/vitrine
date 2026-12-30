@@ -1,7 +1,6 @@
 import { runLocalImport } from "@/lib/import-coordinator";
 import * as Dialog from "@radix-ui/react-dialog";
 import { FolderOpen, X } from "lucide-react";
-import { MAX_IMAGE, validatePage } from "@/lib/book-import";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { formatBytes } from "@/lib/format";
@@ -9,6 +8,7 @@ import {
   folderSelection,
   planFolder,
   prepareFolder,
+  previewFolderPage,
   saveFolder,
   type FolderPlan,
   type FolderFile,
@@ -48,34 +48,40 @@ export function FolderImport({
     }
   }, [plan]);
 
-  async function preview(files: FolderFile[], mode?: FolderPlan["layout"]) {
+  useEffect(() => () => controller.current?.abort(), []);
+
+  async function preview(source: FolderFile[] | File, mode?: FolderPlan["layout"]) {
+    controller.current?.abort();
+    const abort = new AbortController();
+    controller.current = abort;
+    selection.current = [];
+    setArchive(Array.isArray(source) ? !!source[0]?.archive : true);
     setView("");
-    selection.current = files;
     setPlan(null);
     setIssue("");
     setStage("planning");
-    setNotice("Reading folder names and ComicInfo metadata…");
+    setNotice(
+      Array.isArray(source)
+        ? "Reading folder names and ComicInfo metadata…"
+        : "Reading archive directory…",
+    );
     try {
-      setPlan(await planFolder(files, mode));
+      const files = Array.isArray(source)
+        ? source
+        : await (await import("@/lib/archive-selection")).archiveFiles(source, abort.signal);
+      const next = await planFolder(files, mode, abort.signal);
+      if (!abort.signal.aborted) {
+        selection.current = files;
+        setPlan(next);
+      }
     } catch (error) {
-      setIssue(errorText(error));
+      if (!abort.signal.aborted) setIssue(errorText(error));
     } finally {
-      setStage("preview");
-      setNotice("");
-    }
-  }
-  async function openArchive(file: File) {
-    setArchive(true);
-    setIssue("");
-    setNotice("Reading archive directory…");
-    setStage("planning");
-    try {
-      const { archiveFiles } = await import("@/lib/archive-selection");
-      await preview(await archiveFiles(file));
-    } catch (error) {
-      setIssue(errorText(error));
-      setNotice("");
-      setStage("preview");
+      if (controller.current === abort) {
+        controller.current = null;
+        setStage("preview");
+        setNotice("");
+      }
     }
   }
   function edit(index: number, update: (group: FolderPlan["series"][number]) => void) {
@@ -92,7 +98,9 @@ export function FolderImport({
     setPlan({ ...plan, series });
   }
   function close() {
-    if (busy) return;
+    if (stage === "checking" || stage === "saving") return;
+    controller.current?.abort();
+    controller.current = null;
     selection.current = [];
     setStage("idle");
     setArchive(false);
@@ -177,7 +185,7 @@ export function FolderImport({
         onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = "";
-          if (file) void openArchive(file);
+          if (file) void preview(file);
         }}
       />
       <Dialog.Root
@@ -211,7 +219,11 @@ export function FolderImport({
                   Images stay on this device. Original files are copied without resizing.
                 </Dialog.Description>
               </div>
-              <Dialog.Close aria-label="Close folder import" disabled={busy} className="p-2">
+              <Dialog.Close
+                aria-label="Close folder import"
+                disabled={stage === "checking" || stage === "saving"}
+                className="p-2"
+              >
                 <X size={20} />
               </Dialog.Close>
             </div>
@@ -368,7 +380,7 @@ export function FolderImport({
                 </Button>
               ) : (
                 <Dialog.Close asChild>
-                  <Button tone="quiet" disabled={busy}>
+                  <Button tone="quiet" disabled={stage === "saving"}>
                     {stage === "done" ? "Done" : "Cancel"}
                   </Button>
                 </Dialog.Close>
@@ -395,23 +407,22 @@ function PagePreview({ files }: { files: FolderFile[] }) {
   const [error, setError] = useState("");
   const file = files[index] ?? files[0];
   useEffect(() => {
-    let active = true;
+    const abort = new AbortController();
     let preview = "";
     setUrl("");
     setError("");
     async function load() {
-      if (file.size > MAX_IMAGE) throw Error("Above 32 MiB.");
-      const page = await validatePage(new Uint8Array(await file.arrayBuffer()), file.name);
-      if (active) {
-        preview = URL.createObjectURL(page.blob);
+      const blob = await previewFolderPage(file, abort.signal);
+      if (!abort.signal.aborted) {
+        preview = URL.createObjectURL(blob);
         setUrl(preview);
       }
     }
     void load().catch((error) => {
-      if (active) setError(errorText(error));
+      if (!abort.signal.aborted) setError(errorText(error));
     });
     return () => {
-      active = false;
+      abort.abort();
       if (preview) URL.revokeObjectURL(preview);
     };
   }, [file]);
@@ -450,7 +461,11 @@ function PagePreview({ files }: { files: FolderFile[] }) {
         <small className="break-all text-muted">
           {file.name} · {formatBytes(file.size)}
         </small>
-        {error && <p className="break-all text-sm text-danger">{error}</p>}
+        {error && (
+          <p role="alert" className="break-all text-sm text-danger">
+            {error}
+          </p>
+        )}
       </div>
     </div>
   );

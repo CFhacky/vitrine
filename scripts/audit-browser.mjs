@@ -1,11 +1,11 @@
 // Run from the repository root after npm ci: node scripts/audit-browser.mjs
-// Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+// Set VITRINE_BROWSER to chromium, webkit or firefox for a bundled browser.
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -56,10 +56,7 @@ try {
       },
     },
   });
-  browser = await chromium.launch({
-    channel: process.env.VITRINE_BROWSER || "chrome",
-    headless: true,
-  });
+  browser = await launchFixtureBrowser();
   const errors = [];
   async function freshCabinet(context) {
     context ??= await browser.newContext({
@@ -175,6 +172,9 @@ try {
         return await Promise.all(
           records.map(async ({ blob, ...record }) => ({
             ...record,
+            historyBytes: await Promise.all((record.imageHistory ?? []).map(async (item) =>
+              item.blob ? Array.from(new Uint8Array(await item.blob.arrayBuffer())) : [],
+            )),
             blobType: blob.type,
             content: Array.from(new Uint8Array(await blob.arrayBuffer())),
           })),
@@ -216,7 +216,7 @@ try {
   await review.getByRole("alert").filter({hasText: "Original checksum mismatches (1)"}).waitFor();
   await button(review, "Restore into empty cabinet").waitFor();
   assert.deepEqual(await snapshot(review), []);
-  await review.close();
+  await review.context().close();
   console.log("PASS damaged source flagged despite valid backup file; recovery still available.");
   const fileInput = p.getByLabel("Choose a local replacement");
   const waitMessage = (page, hint) => page.getByRole("dialog").getByRole("status")
@@ -245,7 +245,7 @@ try {
   await replace.click();
   await waitMessage(p, /out of room/i);
   assert.deepEqual(await snapshot(),before);
-  console.log("PASS invalid image and injected Chrome quota failure left the two stored pages untouched.");
+  console.log("PASS invalid image and injected quota failure left the two stored pages untouched.");
 
   const staleTabs = await Promise.all([1,2,3].map(()=>freshCabinet(p.context())));
   // Exercise transaction rollback after the image and history have been queued.
@@ -271,6 +271,7 @@ try {
   assert.equal(changed[0].sourceDigest,before[1].sourceDigest);
   assert.deepEqual(changed[0].content,before[1].content);
   assert.equal(changed[0].imageHistory.length,1);
+  assert.deepEqual(changed[0].historyBytes,[before[0].content]);
   await staleTabs[0].evaluate(()=>window.testEdits.updatePiece("test-page-1",{notes:"new note"}));
   await staleTabs[1].evaluate(()=>window.testEdits.movePieces(["test-page-1"],"s1"));
   await staleTabs[2].evaluate(()=>window.testEdits.tagPieces(["test-page-1"],"kept"));
@@ -278,6 +279,7 @@ try {
   assert.equal(annotated[0].notes,"new note");
   assert.deepEqual(annotated[0].tags,["kept"]);
   assert.equal(annotated[0].imageRevision,changed[0].imageRevision);
+  assert.deepEqual(annotated[0].historyBytes,changed[0].historyBytes);
   assert.deepEqual(annotated[0].content,changed[0].content);
   await staleTabs[0].evaluate(()=>window.testEdits.updatePiece("test-page-1",{notes:"",tags:[]}));
   await Promise.all(staleTabs.map(page=>page.close()));
@@ -400,6 +402,7 @@ try {
     const undone=await snapshot(page);
     assert.deepEqual(undone,before);
   }
+  await restored.context().close();
   console.log("PASS prior image survived reload and a fresh-profile backup restore. Both rollbacks restored bytes, IDs, digests and placement.");
 
   // Restore the same full backup in a separate source profile. A real removal,
@@ -464,6 +467,7 @@ try {
   const full = await readFile(latestPath);
   assert.deepEqual(JSON.parse(JSON.stringify(await snapshot(source))), expected);
   assert.ok(delta.length < full.length, "Expected reuse of the base images");
+  await source.context().close();
   const destination = await freshCabinet();
   const deltaInput = destination.locator("input[accept='.vitrine-delta']");
   async function rejectedDelta(file, reason) {
@@ -514,7 +518,6 @@ try {
   await button(destination, "Undo replacement").click();
   await waitMessage(destination, "Restored previous bytes");
   assert.deepEqual((await snapshot(destination)).find(row => row.id === before[0].id), before[0]);
-  await source.context().close();
   await destination.context().close();
   console.log("PASS incremental backup", delta.length, "vs", full.length,
     "bytes. Wrong base and corrupt payload rejected. Verified independent bytes after changing both files, new and deleted pages, resume and prior versions.");

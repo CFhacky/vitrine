@@ -44,10 +44,12 @@ async function entryCount(file: Blob) {
   );
 }
 
-export async function archiveFiles(file: File): Promise<FolderFile[]> {
+export async function archiveFiles(file: File, signal?: AbortSignal): Promise<FolderFile[]> {
+  signal?.throwIfAborted();
   if (!isBookArchive(file) || file.size > 8 * 1024 * MiB)
     throw Error("Choose a ZIP or CBZ up to 8 GiB.");
   const count = await entryCount(file);
+  signal?.throwIfAborted();
   const { ZipReader, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
   const reader = new ZipReader(new BlobReader(file), {
     useWebWorkers: false,
@@ -57,7 +59,8 @@ export async function archiveFiles(file: File): Promise<FolderFile[]> {
     checkOverlappingEntry: true,
     checkCrc32: true,
   });
-  const entries = await reader.getEntries();
+  const entries = await reader.getEntries({ signal });
+  signal?.throwIfAborted();
   if (entries.length !== count) throw Error("Inconsistent archive directory.");
   const root = file.name.replace(/\.(cbz|zip)$/i, "") || "Archive";
   const files: FolderFile[] = [];
@@ -84,18 +87,21 @@ export async function archiveFiles(file: File): Promise<FolderFile[]> {
       size,
       webkitRelativePath: root + "/" + path,
       archive: true,
-      async arrayBuffer() {
+      async arrayBuffer(readSignal?: AbortSignal) {
+        readSignal?.throwIfAborted();
         if (!size || size > MAX_IMAGE) throw Error("Choose pages up to 32 MiB.");
         const bytes = new Uint8Array(size);
         let cursor = 0;
         const sink = new WritableStream<Uint8Array>({
           write(chunk) {
+            readSignal?.throwIfAborted();
             if (cursor + chunk.length > size) throw Error("Expanded entry exceeds declared size.");
             bytes.set(chunk, cursor);
             cursor += chunk.length;
           },
         });
-        await entry.getData(sink);
+        await entry.getData(sink, { signal: readSignal });
+        readSignal?.throwIfAborted();
         if (cursor !== size) throw Error("Incomplete archive entry.");
         return bytes.buffer;
       },

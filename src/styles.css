@@ -163,6 +163,11 @@
     min-height: 100dvh;
   }
 
+  input::placeholder, textarea::placeholder {
+    color: var(--color-muted);
+    opacity: 1;
+  }
+
   button:not(:disabled),
   [role="button"]:not(:disabled) {
     cursor: pointer;

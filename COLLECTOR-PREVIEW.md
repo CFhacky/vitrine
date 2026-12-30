@@ -151,3 +151,15 @@ If a held page and a visible page share a source address, move the visible page 
 ## Saving large PDFs
 
 If **PDF ready** appears after a long render, choose **Choose where to save** to open the picker. Cancelling discards the prepared PDF without adding an export history entry. If a chosen file fails, check permissions and free space before retrying. Browsers without a picker use a normal download.
+
+### Split a large PDF job
+
+Select chapters and open **PDF**. Choose one PDF per chapter or a split every ten chapters. In a browser with a local save picker, **Stream PDF ZIP64** asks for a file before rendering and writes each completed part in turn. The destination reader must support ZIP64. **Export PDF** still builds a classic ZIP for download. Choose smaller batches when individual chapters are too large to render comfortably.
+
+If a write is interrupted, inspect the destination before retrying. Only a completed direct write appears as saved in export history. A failed write never starts a second download automatically.
+
+### Local launch and browser checks
+
+The normal developer server binds to IPv4 loopback. The existing Windows launcher uses localhost on port 8080 and checks the response before opening a browser. This check can catch an unrelated server or redirect. It does not authenticate the server. The preview stays on its separate address and port. Changing from localhost to 127.0.0.1 changes the browser storage origin even on the same port.
+
+To test isolated samples, run `node --test scripts/start-check.test.mjs` and `VITRINE_BROWSER=chromium node scripts/privacy-browser.mjs` from a disposable checkout. The privacy check starts a temporary loopback server. For ZIP64 offset testing, use `VITRINE_BROWSER=chromium node scripts/book-browser.mjs --sparse` with Python 3 and a sparse filesystem. This checks selection past 4 GiB using zero padding. Use the separate `--large` case for physical writes on a test drive with 6 GiB free.

@@ -3,7 +3,7 @@ import test from "node:test";
 import { crc32 } from "node:zlib";
 import JSZip from "jszip";
 import { archiveFiles } from "./archive-selection.ts";
-import { planFolder, prepareFolder } from "./folder-import.ts";
+import { planFolder, prepareFolder, previewFolderPage } from "./folder-import.ts";
 import { streamZip64 } from "./stream-archive.ts";
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -173,6 +173,85 @@ test("accept Python zipfile streamed ZIP64 Unicode names and data descriptors", 
     "base64",
   );
   const files = await archiveFiles(new File([new Uint8Array(zip)], "Book.cbz"));
-  assert.deepEqual(files.map((file) => file.webkitRelativePath), ["Book/章/é.png"]);
+  assert.deepEqual(
+    files.map((file) => file.webkitRelativePath),
+    ["Book/章/é.png"],
+  );
   assert.deepEqual(Buffer.from(await files[0].arrayBuffer()), png);
+});
+
+test("archive directory and page cancellation avoid stale reads and allow immediate retry", async () => {
+  const data = await sample();
+  const file = new File([new Uint8Array(data)], "reader.cbz");
+  const original = file.slice.bind(file);
+  let reads = 0;
+  const stop = new AbortController();
+  file.slice = (...args) => {
+    reads++;
+    return original(...args);
+  };
+  await assert.rejects(archiveFiles(file, AbortSignal.abort()), { name: "AbortError" });
+  assert.equal(reads, 0);
+  const [first] = await archiveFiles(file);
+  const before = reads;
+  await assert.rejects(first.arrayBuffer(AbortSignal.abort()), { name: "AbortError" });
+  assert.equal(reads, before);
+  file.slice = (...args) => {
+    stop.abort();
+    return original(...args);
+  };
+  await assert.rejects(first.arrayBuffer(stop.signal), { name: "AbortError" });
+  file.slice = original;
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), png);
+});
+
+test("a cancelled selected image cannot report progress or enter decoding", async () => {
+  const stop = new AbortController();
+  const plan = await planFolder(
+    await archiveFiles(new File([new Uint8Array(await sample())], "pages.cbz")),
+  );
+  const entry = plan.series[0].chapters[0].files[0];
+  entry.arrayBuffer = async () => {
+    stop.abort();
+    return new Uint8Array(png).buffer;
+  };
+  await assert.rejects(
+    prepareFolder(plan, stop.signal, () => assert.fail("stale progress")),
+    { name: "AbortError" },
+  );
+});
+
+test("cancelled ComicInfo reads stop planning before the next chapter", async () => {
+  const stop = new AbortController();
+  const zip = new JSZip();
+  for (const n of [1, 2]) {
+    zip.file("Chapter " + n + "/1.png", png);
+    zip.file("Chapter " + n + "/ComicInfo.xml", "<ComicInfo/>");
+  }
+  const files = await archiveFiles(
+    new File([await zip.generateAsync({ type: "blob" })], "book.cbz"),
+  );
+  const [first, second] = files.filter((f) => f.name === "ComicInfo.xml");
+  const read = first.arrayBuffer.bind(first);
+  first.arrayBuffer = async () => {
+    stop.abort();
+    return read();
+  };
+  second.arrayBuffer = async () => assert.fail("stale metadata read");
+  await assert.rejects(planFolder(files, undefined, stop.signal), { name: "AbortError" });
+});
+
+test("preview reports short reads, avoids hashing and recovers on the next page", async (t) => {
+  const [first, next] = await archiveFiles(new File([new Uint8Array(await sample())], "pages.cbz"));
+  const stop = new AbortController();
+  const hash = t.mock.method(crypto.subtle, "digest");
+  first.arrayBuffer = async () => new Uint8Array(png.subarray(0, -1)).buffer;
+  await assert.rejects(previewFolderPage(first, stop.signal), /File changed/);
+  const preview = await previewFolderPage(next, stop.signal);
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), png);
+  assert.equal(hash.mock.callCount(), 0);
+  const plan = await planFolder([next]);
+  const [book] = await prepareFolder(plan);
+  assert.equal(book.pages[0].sourceDigest?.length, 64);
+  assert.equal(hash.mock.callCount(), 2);
 });

@@ -20,6 +20,7 @@ test("verified copies read once and preserve original bytes and MIME type", asyn
   assert.equal(await pageDigest(copy), digest);
   assert.equal(reads, 1);
   await assert.rejects(checkedBlob(source, digest), /checksum/);
+  await assert.rejects(checkedBlob(source, digest, "Page changed."), { message: "Page changed." });
 });
 
 test("verified copies propagate unreadable source errors", async () => {

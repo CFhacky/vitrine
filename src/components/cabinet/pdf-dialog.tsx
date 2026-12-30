@@ -20,6 +20,7 @@ export function PdfExportDialog({
   chapterCount,
   pageCount,
   busy,
+  canStream,
   progress,
   onClose,
   onExport,
@@ -28,11 +29,13 @@ export function PdfExportDialog({
   chapterCount: number;
   pageCount: number;
   busy: boolean;
+  canStream: boolean;
   progress?: PdfProgress;
   onClose: () => void;
-  onExport: (mode: PdfMode, quality: PdfQuality) => void;
+  onExport: (mode: PdfMode, quality: PdfQuality, stream?: boolean) => void;
 }) {
   const handoffFocus = useModalFocus();
+  const streamed = useRef(false);
   const origin = useRef<"studio" | "selection" | null>(null);
   useLayoutEffect(() => {
     if (progress) {
@@ -42,7 +45,7 @@ export function PdfExportDialog({
     if (origin.current === "studio")
       document.querySelector<HTMLButtonElement>('button[aria-label="Studio"]')?.focus();
     else if (origin.current === "selection" && open)
-      document.querySelector<HTMLButtonElement>("[data-pdf-submit]")?.focus();
+      document.querySelector<HTMLButtonElement>(streamed.current ? "[data-pdf-stream]" : "[data-pdf-submit]")?.focus();
     origin.current = null;
   }, [progress, open]);
   const [mode, setMode] = useState<PdfMode>("combined");
@@ -53,7 +56,9 @@ export function PdfExportDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
         <Dialog.Content className="vs-window" style={{width:"min(94vw,26rem)",height:"fit-content",maxHeight:"94dvh"}}>
-          <Dialog.Title className="vt-heading">{progress.ready ? "PDF ready" : "Preparing PDF"}</Dialog.Title>
+          <Dialog.Title className="vt-heading">
+            {progress.ready ? (progress.done ? "PDF ready" : "Choose ZIP64 destination") : "Preparing PDF"}
+          </Dialog.Title>
           <Dialog.Description role="status">
             {progress.ready ? <span className="break-all">{progress.ready.fileName} · {progress.total} pages</span> :
               progress.stopping ? "Cancelling after this operation…" :
@@ -73,7 +78,7 @@ export function PdfExportDialog({
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content {...handoffFocus} className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
+        <Dialog.Content {...handoffFocus} className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-[min(1.5rem,24px)] text-fg shadow-xl wrap-anywhere">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="font-display text-lg font-semibold">Export PDF</Dialog.Title>
             <Dialog.Close asChild>
@@ -92,7 +97,7 @@ export function PdfExportDialog({
             {chapterCount} chapter{chapterCount === 1 ? "" : "s"} · {pageCount} pages selected
           </Dialog.Description>
 
-          <fieldset className="mb-4 flex flex-col gap-2">
+          <fieldset className="mb-4 flex min-w-0 flex-col gap-2">
             <legend className="mb-1 text-sm font-medium">Layout</legend>
             {(
               [
@@ -118,7 +123,7 @@ export function PdfExportDialog({
             ))}
           </fieldset>
 
-          <fieldset className="mb-5 flex flex-col gap-2">
+          <fieldset className="mb-5 flex min-w-0 flex-col gap-2">
             <legend className="mb-1 text-sm font-medium">Image size</legend>
             {(
               [
@@ -144,11 +149,23 @@ export function PdfExportDialog({
             ))}
           </fieldset>
 
-          <div className="flex justify-end gap-2">
-            <Button tone="quiet" disabled={busy} onClick={onClose}>
+          {mode !== "combined" && canStream && (
+            <div className="mb-4 space-y-2">
+              <Button tone="quiet" disabled={busy || chapterCount === 0}
+                data-pdf-stream="" className="h-auto py-2" onClick={() => { streamed.current = true; onExport(mode, quality, true); }}>
+                Stream PDF ZIP64
+              </Button>
+              <p className="text-sm text-muted">
+                Choose a file first and write one PDF at a time. Check that your archive reader supports ZIP64.
+                Export PDF below downloads a classic ZIP.
+              </p>
+            </div>
+          )}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button tone="quiet" className="h-auto min-h-11 py-2" disabled={busy} onClick={onClose}>
               Cancel
             </Button>
-            <Button data-pdf-submit="" disabled={busy || chapterCount === 0} onClick={() => onExport(mode, quality)}>
+            <Button className="h-auto min-h-11 py-2" disabled={busy || chapterCount === 0} data-pdf-submit="" onClick={() => { streamed.current = false; onExport(mode, quality); }}>
               {busy ? <Loader2 className="size-4 motion-safe:animate-spin" /> : null}
               {busy ? "Generating…" : "Export PDF"}
             </Button>

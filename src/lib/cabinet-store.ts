@@ -762,17 +762,20 @@ export async function replaceDamagedImage(guard: ImageGuard, originalHash:string
   if (digest === originalHash) throw Error("The chosen file matches the current image. No changes made.");
   const db = await openDb();
   const latest = await request<StoredPiece>(db.transaction("pieces").objectStore("pieces").get(guard.id));
-  if (!sameImage(latest,guard) || await pageDigest(latest.blob) !== originalHash) {
-    throw Error("Page changed. Verify again before replacing.");
-  }
+  if (!sameImage(latest,guard)) throw Error("Page changed. Verify again before replacing.");
+  // Keep independent bytes before overwriting the image record. WebKit can
+  // lose the previous file backing even when it was moved into history.
+  // The audit measured the actual bytes, not the expected source digest.
+  const original = await checkedBlob(latest.blob, originalHash, "Page changed. Verify again before replacing.");
   const revision = crypto.randomUUID();
   await changeImage(guard,row=>{
-    if (row.blob.size !== latest.blob.size) throw Error("Page changed. Verify again before replacing.");
+    if (row.blob.size !== original.size || row.blob.type !== original.type)
+      throw Error("Page changed. Verify again before replacing.");
     const previous:SavedImage = {
       revision, width:row.width, height:row.height, mime:row.mime, bytes:row.bytes, sourceDigest:row.sourceDigest,
       // The archive's binary section forbids empty payloads. Retain the MIME type
       // so rolling back a zero-byte image still reproduces the exact original.
-      ...(row.blob.size ? {blob:row.blob} : {emptyType:row.blob.type}),
+      ...(original.size ? {blob:original} : {emptyType:original.type}),
     };
     return {...row, blob, mime:type, width, height, bytes:blob.size,
       sourceDigest:digest, imageRevision:revision, imageHistory:[...(row.imageHistory ?? []),previous]};
@@ -780,13 +783,26 @@ export async function replaceDamagedImage(guard: ImageGuard, originalHash:string
 }
 
 export async function undoImageReplacement(guard: ImageGuard) {
+  const db = await openDb();
+  const latest = await request<StoredPiece>(db.transaction("pieces").objectStore("pieces").get(guard.id));
+  if (!sameImage(latest,guard)) throw Error("Page changed. Verify again before editing.");
+  const saved = latest.imageHistory?.at(-1);
+  if (!saved) throw Error("No earlier image available.");
+  // Undo may intentionally restore damaged bytes with a mismatched checksum.
+  const original = saved.blob
+    ? new Blob([await saved.blob.arrayBuffer()], { type: saved.blob.type })
+    : new Blob([], { type: saved.emptyType });
   await changeImage(guard,row=>{
     const history = [...(row.imageHistory ?? [])];
     const previous = history.pop();
     if (!previous) throw Error("No earlier image available.");
     const {blob,emptyType,revision,bytes,width,height,mime,sourceDigest} = previous;
-    if (revision !== row.imageRevision) throw Error("Replacement history changed. Reload first.");
-    const restored = {...row,bytes,width,height,mime,sourceDigest,blob:blob ?? new Blob([], {type:emptyType})};
+    if (revision !== row.imageRevision || revision !== saved.revision ||
+        blob?.size !== saved.blob?.size || blob?.type !== saved.blob?.type ||
+        emptyType !== saved.emptyType || sourceDigest !== saved.sourceDigest ||
+        bytes !== saved.bytes || width !== saved.width || height !== saved.height || mime !== saved.mime)
+      throw Error("Replacement history changed. Reload first.");
+    const restored = {...row,bytes,width,height,mime,sourceDigest,blob:original};
     if (history.length) {
       restored.imageHistory=history;
       restored.imageRevision=history.at(-1)?.revision;

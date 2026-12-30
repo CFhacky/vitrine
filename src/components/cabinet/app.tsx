@@ -50,7 +50,7 @@ import { Inspector } from "@/components/cabinet/inspector";
 import { KeysSheet } from "@/components/cabinet/keys-sheet";
 import { PdfExportDialog, type PdfMode, type PdfQuality, type PdfProgress } from "@/components/cabinet/pdf-dialog";
 import { recordExport } from "@/lib/record-export";
-import type { ArchiveFiles } from "@/lib/stream-archive";
+import { streamZip64, type ArchiveFiles } from "@/lib/stream-archive";
 import { SaveDesk } from "@/components/cabinet/save-desk";
 import { appPath } from "@/lib/app-path";
 import {
@@ -1496,8 +1496,10 @@ function ReadyCabinet() {
     }
     const sources = new Set(pages.map(p => canonicalPage(p.sourcePage)));
     const incomplete = failedChapters.filter(job => sources.has(canonicalPage(job.url)));
-    return !incomplete.length || window.confirm(incomplete.length +
-      " selected chapters have unresolved imports. Export available pages anyway?");
+    if (!incomplete.length) return true;
+    const warning = incomplete.length === 1 ? "One selected chapter has unresolved imports."
+      : incomplete.length + " selected chapters have unresolved imports.";
+    return window.confirm(warning + " Export available pages anyway?");
   }
 
   async function openSave(list: Piece[], label: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter) {
@@ -1555,7 +1557,7 @@ function ReadyCabinet() {
     window.addEventListener("message", onMessage);
   }
 
-  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: StudioChapter[]; title: string; print?: PdfOptions["print"]; matter?: Matter }) {
+  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: StudioChapter[]; title: string; print?: PdfOptions["print"]; matter?: Matter }, stream = false) {
     const chosen = volume ? volume.chapters.map(ch => ({...ch,seriesName:volume.title})) : allChapters
       .filter((item) => chosenKeys.has(item.key))
       .sort((a, b) => {
@@ -1605,6 +1607,18 @@ function ReadyCabinet() {
         setPdfProgress({done:completed,total,cancel});
       }
     }
+    // A long render or an unresolved-import confirmation can outlast
+    // transient activation. Ask for a fresh gesture before opening a picker.
+    function waitForDestination(fileName: string, done: number) {
+      return new Promise<void>((resolve, reject) => {
+        setPdfProgress({
+          done,
+          total,
+          ready: { fileName, choose: resolve },
+          cancel: () => reject(new DOMException("Save cancelled", "AbortError")),
+        });
+      });
+    }
     async function* textPage(text?: string) {
       if (!text?.trim()) return;
       signal.throwIfAborted();
@@ -1652,17 +1666,8 @@ function ReadyCabinet() {
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
         signal.throwIfAborted();
-        // Large renders can outlast the transient activation required by
-        // the picker. Keep this exact PDF in memory until a fresh gesture.
         if (supportsFilePicker && navigator.userActivation?.isActive === false) {
-          await new Promise<void>((resolve, reject) => {
-            setPdfProgress({
-              done: total,
-              total,
-              ready: { fileName, choose: resolve },
-              cancel: () => reject(new DOMException("Save cancelled", "AbortError")),
-            });
-          });
+          await waitForDestination(fileName, total);
         }
         setPdfProgress({done:total,total});
         const outcome = await savePdfBlob(pdf, fileName);
@@ -1672,36 +1677,59 @@ function ReadyCabinet() {
           : `Requested download of ${fileName} (${total} pages).`);
       } else {
         const chunkSize = mode === "per-chapter" ? 1 : 10;
-        const files: NamedFile[] = [];
-        for (let i = 0; i < chosen.length; i += chunkSize) {
-          const slice = chosen.slice(i, i + chunkSize);
-          if (!slice.some(ch => ch.pieces.length)) continue;
-          const pages = loadPages(slice);
-          const mixedPart = slice.some(item => item.shelfId !== slice[0].shelfId);
-          const title = mixedPart ? collectionTitle : slice[0].seriesName;
-          const pdf = await chapterPdf(pages, undefined, {...options, title});
-          const prefix = mixed ? safeSegment(title) : seriesSlug;
-          const first = slice[0]?.number;
-          const last = slice.at(-1)?.number;
-          const name =
-            slice.length === 1 && first != null
-              ? (mixed ? prefix + "-" : "") + safeSegment(chapterFolder(first, slice[0].label)) + ".pdf"
-              : !mixedPart && first != null && last != null
-                ? `${prefix}-ch-${first}-${last}.pdf`
-                : `${prefix}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
-          files.push({ name: String(i + 1).padStart(4, "0") + "-" + name, blob: pdf });
+        const chapters = chosen.filter(item => item.pieces.length);
+        // Both formats consume the same sequence. Opening a ZIP64 file
+        // precedes the first render, so cancellation leaves later PDFs untouched.
+        async function* parts(): AsyncGenerator<NamedFile> {
+          for (let i = 0; i < chapters.length; i += chunkSize) {
+            signal.throwIfAborted();
+            const slice = chapters.slice(i, i + chunkSize);
+            const pages = loadPages(slice);
+            const mixedPart = slice.some(item => item.shelfId !== slice[0].shelfId);
+            const title = mixedPart ? collectionTitle : slice[0].seriesName;
+            const pdf = await chapterPdf(pages, undefined, {...options, title});
+            const prefix = mixed ? safeSegment(title) : seriesSlug;
+            const first = slice[0]?.number;
+            const last = slice.at(-1)?.number;
+            const name =
+              slice.length === 1 && first != null
+                ? (mixed ? prefix + "-" : "") + safeSegment(chapterFolder(first, slice[0].label)) + ".pdf"
+                : !mixedPart && first != null && last != null
+                  ? `${prefix}-ch-${first}-${last}.pdf`
+                  : `${prefix}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
+            yield { name: String(i + 1).padStart(4, "0") + "-" + name, blob: pdf };
+          }
         }
-        if (files.length === 0) {
-          toast.message("Selected chapters have no stored pages.");
-          return;
-        }
-        signal.throwIfAborted();
-        const zipBlob = await zipStored(files, signal);
-        signal.throwIfAborted();
+        const files = { length: Math.ceil(chapters.length / chunkSize), produce: parts };
         const zipName = `${seriesSlug}-pdfs.zip`;
-        triggerBlobDownload(zipBlob, zipName);
-        recordExport({ title:zipName, format:"PDF ZIP", count:files.length, outcome:"requested" });
-        toast.success(`Requested download of ${files.length} PDF${files.length === 1 ? "" : "s"} in ${zipName}.`);
+        if (stream) {
+          const picker = window as unknown as {
+            showSaveFilePicker(options: { suggestedName: string }): Promise<FileSystemFileHandle>;
+          };
+          if (navigator.userActivation?.isActive === false) {
+            await waitForDestination(zipName, 0);
+            setPdfProgress({done:0,total,cancel});
+          }
+          const handle = await picker.showSaveFilePicker({ suggestedName: zipName });
+          try {
+            await streamZip64(files, () => handle.createWritable(), signal, (written, count) => {
+              // Closing the writable commits the file and cannot be interrupted.
+              if (written === count) setPdfProgress({done:total,total});
+            });
+          } catch (error) {
+            if (!signal.aborted && error instanceof DOMException && error.name === "AbortError")
+              throw Error("ZIP64 write interrupted. Check the destination before retrying.");
+            throw error;
+          }
+          recordExport({ title: zipName, format: "ZIP64", count: files.length, outcome: "written" });
+          toast.success(`Saved ${files.length} PDF${files.length === 1 ? "" : "s"} to a ZIP64 archive.`);
+        } else {
+          const zipBlob = await zipStored(files, signal);
+          signal.throwIfAborted();
+          triggerBlobDownload(zipBlob, zipName);
+          recordExport({ title: zipName, format: "PDF ZIP", count: files.length, outcome: "requested" });
+          toast.success(`Requested download of ${files.length} PDF${files.length === 1 ? "" : "s"} in ${zipName}.`);
+        }
       }
       setPdfDialogOpen(false);
     } catch (error) {
@@ -2982,6 +3010,8 @@ function ReadyCabinet() {
 
       <PdfExportDialog
         open={pdfDialogOpen}
+        canStream={!framed && typeof window !== "undefined" &&
+          "showSaveFilePicker" in window && typeof window.showSaveFilePicker === "function"}
         chapterCount={selectedChapters.size}
         pageCount={allChapters
           .filter((item) => selectedChapters.has(item.key))
@@ -2989,7 +3019,7 @@ function ReadyCabinet() {
         busy={makingPdf}
         progress={pdfProgress}
         onClose={() => setPdfDialogOpen(false)}
-        onExport={(mode, quality) => void exportChaptersPdf(selectedChapters, mode, quality)}
+        onExport={(mode, quality, stream) => void exportChaptersPdf(selectedChapters, mode, quality, undefined, stream)}
       />
 
       <Inspector

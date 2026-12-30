@@ -92,7 +92,7 @@ function checkSize(
     throw Error("Invalid or oversized image: " + name);
 }
 
-export async function validatePage(
+export async function previewPage(
   bytes: Uint8Array<ArrayBuffer>,
   name: string,
 ) {
@@ -110,7 +110,20 @@ export async function validatePage(
   }
   if (!size) throw Error("Could not read dimensions: " + name);
   checkSize(size, name);
-  return { mime, blob, size, sourceDigest: await pageDigest(blob) };
+  return { mime, blob, size };
+}
+
+export async function validatePage(
+  bytes: Uint8Array<ArrayBuffer>,
+  name: string,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const page = await previewPage(bytes, name);
+  signal?.throwIfAborted();
+  const sourceDigest = await pageDigest(page.blob);
+  signal?.throwIfAborted();
+  return { ...page, sourceDigest };
 }
 
 export async function readComicInfo(bytes: Uint8Array) {

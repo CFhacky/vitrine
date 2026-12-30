@@ -4,6 +4,7 @@ import {
   MAX_IMAGE,
   natural,
   picture,
+  previewPage,
   readComicInfo,
   validatePage,
   type BookPage,
@@ -12,9 +13,27 @@ import { chapterLabel, seriesTitle } from "./library.ts";
 import { pageDigest } from "./page-digest.ts";
 import type { Piece } from "./cabinet-store.ts";
 
-export type FolderFile = Pick<File, "name" | "size" | "webkitRelativePath" | "arrayBuffer"> & {
+export type FolderFile = Pick<File, "name" | "size" | "webkitRelativePath"> & {
+  arrayBuffer(signal?: AbortSignal): Promise<ArrayBuffer>;
   archive?: boolean;
 };
+
+async function readBytes(file: FolderFile, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const bytes = new Uint8Array(await file.arrayBuffer(signal));
+  signal?.throwIfAborted();
+  if (bytes.length !== file.size) throw Error("File changed during import: " + file.name);
+  return bytes;
+}
+
+// Previews decode the selected image but do not re-read its Blob to hash
+// it. Only the later import can commit pages and needs the source digest.
+export async function previewFolderPage(file: FolderFile, signal: AbortSignal) {
+  if (!file.size || file.size > MAX_IMAGE) throw Error("Empty image or file over 32 MiB.");
+  const page = await previewPage(await readBytes(file, signal), file.name);
+  signal.throwIfAborted();
+  return page.blob;
+}
 
 type ChapterPlan = {
   path: string;
@@ -37,7 +56,9 @@ function compare(a: string, b: string) {
 export async function planFolder(
   files: FolderFile[],
   mode?: FolderPlan["layout"],
+  signal?: AbortSignal,
 ): Promise<FolderPlan> {
+  signal?.throwIfAborted();
   if (files.length > MAX_ENTRIES) throw Error("Select a smaller folder with at most 4,096 files.");
   const byFolder = new Map<string, FolderFile[]>();
   const info = new Map<string, FolderFile>();
@@ -96,9 +117,10 @@ export async function planFolder(
     if (xml && !metaCache.has(xml))
       metaCache.set(
         xml,
-        xml.arrayBuffer().then((data) => readComicInfo(new Uint8Array(data))),
+        readBytes(xml, signal).then((bytes) => readComicInfo(bytes)),
       );
     const meta = xml ? await metaCache.get(xml) : undefined;
+    signal?.throwIfAborted();
     const name = meta?.series || seriesTitle(seriesRoot.split("/").at(-1)!);
     const title = name.toLowerCase() === "unsorted" ? "Unsorted (book)" : name;
     const seriesKey = seriesRoot + "\n" + title;
@@ -171,7 +193,9 @@ type Progress = (done: number, total: number) => void;
 // Browsers can retain the original file handle. Snapshot bytes instead,
 // so future edits to a file on disk cannot alter the archived page.
 export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onProgress?: Progress) {
+  signal?.throwIfAborted();
   const { count } = folderSelection(plan);
+  let archiveKey: string | undefined;
   const books: Prepared[] = [];
   let done = 0;
   for (const group of plan.series) {
@@ -179,7 +203,7 @@ export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onPr
     for (const ch of group.chapters) {
       if (!ch.selected) continue;
       const label = chapterLabel(ch.label)!;
-      const folderKey = await pageDigest(new Blob([ch.path]));
+      signal?.throwIfAborted();
       const archive = ch.files[0]?.archive;
       const position =
         archive &&
@@ -188,8 +212,8 @@ export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onPr
           .at(-1)
           ?.match(/^(\d{4})-/)?.[1];
       const key = archive
-        ? "zip-" + (await pageDigest(new Blob([plan.root])))
-        : "folder-" + folderKey;
+        ? (archiveKey ??= "zip-" + (await pageDigest(new Blob([plan.root]))))
+        : "folder-" + (await pageDigest(new Blob([ch.path])));
       const sourcePage =
         "archive://local/" +
         key +
@@ -197,12 +221,10 @@ export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onPr
         (position ? "position-" + position + "/" : "") +
         encodeURIComponent(label);
       for (const [index, file] of ch.files.entries()) {
-        signal?.throwIfAborted();
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        if (bytes.length !== file.size) throw Error("File changed during import: " + file.name);
         const { mime, blob, size, sourceDigest } = await validatePage(
-          bytes,
+          await readBytes(file, signal),
           file.webkitRelativePath,
+          signal,
         );
         pages.push({
           title: label + " Page " + (index + 1),

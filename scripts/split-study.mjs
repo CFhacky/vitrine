@@ -1,8 +1,17 @@
 // VITRINE_SPLIT_BENCH=100 node scripts/library-browser.mjs
+// Add --stream-pdfs to measure ZIP64 writes to a disposable origin-private file instead.
+// Add --python-reader to verify one PDF at a time with Python 3 and PyMuPDF
+// (tested with 1.26.6). Set PYTHON to override the python3 executable.
+// Add --ten-first to reverse the grouping schedule (ten chapters, one, ten).
+// With --stream-pdfs, --fresh-destinations removes each verified OPFS file
+// before using a new name. --trace-splits logs live PSS, progress and I/O
+// boundaries. Its writable wrapper changes timing, so compare like with like.
 // Add --settle-downloads to observe URL revocation without forcing garbage collection.
 // Each chapter has ten generated JPEGs. Three consecutive exports use one
 // disposable cabinet and the real download flow. No live collection is used.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import JSZip from "jszip";
@@ -79,8 +88,24 @@ async function seed(count) {
   return { hashes, inputBytes };
 }
 
-async function verify(download, hashes, size) {
+async function verify(download, hashes, size, direct) {
+  if (process.argv.includes("--python-reader")) {
+    // Do not materialize the full ZIP in Node for the independent readback.
+    const script = fileURLToPath(new URL("./check-split-pdfs.py", import.meta.url));
+    const result = JSON.parse(
+      execFileSync(
+        process.env.PYTHON || "python3",
+        [script, await download.path(), String(size), direct ? "zip64" : "classic"],
+        { input: JSON.stringify(hashes), encoding: "utf8" },
+      ),
+    );
+    assert.equal(result.files, Math.ceil(hashes.length / size));
+    assert.equal(result.checked, hashes.length);
+    await download.delete();
+    return result;
+  }
   const bytes = await readFile(await download.path());
+  if (direct) assert.equal(bytes.readUInt32LE(bytes.length - 42), 0x07064b50);
   const archive = await JSZip.loadAsync(bytes, { checkCRC32: true });
   const files = archive.file(/\.pdf$/).sort((a, b) => a.name.localeCompare(b.name));
   assert.equal(files.length, Math.ceil(hashes.length / size));
@@ -103,6 +128,77 @@ async function verify(download, hashes, size) {
   return { outputBytes: bytes.length, files: files.length, checked };
 }
 
+// Runs in the disposable browser context. Keep the normal path native.
+async function prepareDestination({ fresh, trace, run }) {
+  const dir = await navigator.storage.getDirectory();
+  const name = fresh ? "part-study-" + run + ".zip" : "part-study.zip";
+  const file = await dir.getFileHandle(name, { create: true });
+  window.readStudy = async () => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await file.getFile());
+    link.download = name;
+    link.click();
+    return link.href;
+  };
+  window.removeStudy = () => dir.removeEntry(name);
+  window.showSaveFilePicker = async () => file;
+  if (!trace) return;
+  let bytes = 0;
+  const report = (stage, details) =>
+    console.info(
+      "split-study " +
+        JSON.stringify({
+          run,
+          stage,
+          bytes,
+          prepared: document.querySelector("[role=dialog] progress")?.value,
+          ...details,
+        }),
+    );
+  async function observe(stage, operation) {
+    report(stage);
+    try {
+      return await operation();
+    } catch (error) {
+      report(stage + " failed", { error: error.name });
+      throw error;
+    }
+  }
+  const { usage, quota } = await navigator.storage.estimate();
+  report("ready", { usage, quota, name });
+  window.showSaveFilePicker = async () => ({
+    async createWritable() {
+      const sink = await observe("opening", () => file.createWritable());
+      report("opened");
+      let boundary = 0;
+      return new WritableStream({
+        async write(chunk) {
+          try {
+            await sink.write(chunk);
+          } catch (error) {
+            report("write failed", { error: error.name });
+            await sink.abort(error).catch(() => {});
+            throw error;
+          }
+          bytes += chunk.byteLength;
+          if (bytes >= boundary) {
+            report("writing");
+            boundary = bytes + 4 * 1024 * 1024;
+          }
+        },
+        async close() {
+          await observe("closing", () => sink.close());
+          report("closed");
+        },
+        async abort(reason) {
+          report("aborting", { error: reason?.name });
+          await sink.abort(reason);
+        },
+      });
+    },
+  });
+}
+
 export async function splitStudy(page, count) {
   assert.ok(Number.isSafeInteger(count) && count >= 1 && count <= 150);
   const browser = page.context().browser();
@@ -115,7 +211,20 @@ export async function splitStudy(page, count) {
   await click("List view");
   await click("Select all");
   const cdp = await browser.newBrowserCDPSession();
-  const settle = process.argv.includes("--settle-downloads");
+  const direct = process.argv.includes("--stream-pdfs");
+  const settle = !direct && process.argv.includes("--settle-downloads");
+  const fresh = process.argv.includes("--fresh-destinations");
+  const trace = process.argv.includes("--trace-splits");
+  const sizes = process.argv.includes("--ten-first") ? [100, 10, 100] : [10, 100, 10];
+  assert.ok(!fresh || direct, "--fresh-destinations requires --stream-pdfs");
+  if (trace) {
+    page.on("console", (msg) => {
+      const prefix = "split-study ";
+      if (msg.text().startsWith(prefix)) console.log(msg.text().slice(prefix.length));
+    });
+    page.on("crash", () => console.error("Split study renderer crashed"));
+    page.on("pageerror", (error) => console.error("Split study page error", error.name));
+  }
   if (settle) {
     await page.evaluate(() => {
       const create = URL.createObjectURL.bind(URL);
@@ -138,33 +247,84 @@ export async function splitStudy(page, count) {
       window.revocationStudy = { pending, delays };
     });
   }
-  for (const [run, size] of [10, 100, 10].entries()) {
+  for (const [run, size] of sizes.entries()) {
+    if (direct && (run === 0 || fresh || trace))
+      await page.evaluate(prepareDestination, { fresh, trace, run: run + 1 });
     await click("PDF (" + count + ")");
     const mode = size === 10 ? "One PDF per chapter (ZIP)" : "Split every 10 chapters (ZIP)";
     await page.getByLabel(mode, { exact: true }).check();
     const samples = [await measure(cdp)];
+    const start = performance.now();
+    const report = (stage) => {
+      if (trace)
+        console.log(
+          JSON.stringify({
+            run: run + 1,
+            size,
+            stage,
+            elapsedMs: Math.round(performance.now() - start),
+            ...(stage === "readback" ? {} : samples.at(-1)),
+          }),
+        );
+    };
+    report("starting");
     let running = true;
     const poll = (async () => {
       while (running) {
         await new Promise((r) => setTimeout(r, 200));
-        if (running) samples.push(await measure(cdp));
+        if (running) {
+          samples.push(await measure(cdp));
+          if (samples.length % 5 === 0) report("sampling");
+        }
       }
     })();
-    const start = performance.now();
     let download, elapsedMs;
     try {
-      [download] = await Promise.all([
-        page.waitForEvent("download", { timeout: 240000 }),
-        click("Export PDF"),
-      ]);
-      await download.path();
+      if (direct) {
+        await click("Stream PDF ZIP64");
+        // A caught failure reopens the layout form. Do not spend four minutes
+        // waiting for a successful dismissal after progress has already ended.
+        await page
+          .getByRole("progressbar", { name: "PDF pages prepared" })
+          .waitFor({ state: "hidden", timeout: 240000 });
+        assert.equal(
+          await page.getByRole("dialog").count(),
+          0,
+          "ZIP64 export returned to the layout form without saving",
+        );
+      } else {
+        [download] = await Promise.all([
+          page.waitForEvent("download", { timeout: 240000 }),
+          click("Export PDF"),
+        ]);
+        await download.path();
+      }
       elapsedMs = Math.round(performance.now() - start);
+      report("saved");
+    } catch (error) {
+      report("failed");
+      throw error;
     } finally {
       running = false;
       await poll;
     }
     const readings = samples.map((s) => s.processPssMiB).filter(Number.isFinite);
-    const result = await verify(download, hashes, size);
+    if (direct) {
+      // Readback happens outside the measured write interval.
+      const [copy, url] = await Promise.all([
+        page.waitForEvent("download", { timeout: 60000 }),
+        page.evaluate(() => window.readStudy()),
+      ]);
+      try {
+        await copy.path();
+      } finally {
+        await page.evaluate((url) => URL.revokeObjectURL(url), url);
+      }
+      report("readback");
+      download = copy;
+    }
+    const result = await verify(download, hashes, size, direct);
+    if (fresh) await page.evaluate(() => window.removeStudy());
     await page.waitForFunction(
       (n) => JSON.parse(localStorage.getItem("vitrine-export-history-v1") ?? "[]").length === n,
       run + 1,
@@ -174,12 +334,13 @@ export async function splitStudy(page, count) {
     );
     assert.deepEqual(
       [latest.format, latest.outcome, latest.count],
-      ["PDF ZIP", "requested", result.files],
+      direct ? ["ZIP64", "written", result.files] : ["PDF ZIP", "requested", result.files],
     );
     console.log(
       JSON.stringify({
         run: run + 1,
         mode,
+        direct,
         elapsedMs,
         ...result,
         before: samples[0],

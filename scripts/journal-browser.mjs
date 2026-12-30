@@ -1,8 +1,8 @@
-// Run with node scripts/journal-browser.mjs. Set VITRINE_BROWSER=chromium
-// to use Playwright's bundled browser instead of the installed Chrome.
+// Run with node scripts/journal-browser.mjs. Set VITRINE_BROWSER to
+// chromium, webkit or firefox to use a Playwright browser.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import ts from "typescript";
 
 const source = await readFile(
@@ -16,10 +16,7 @@ const { outputText } = ts.transpileModule(source, {
   },
 });
 const origin = "https://vitrine.test";
-const browser = await chromium.launch({
-  channel: process.env.VITRINE_BROWSER || "chrome",
-  headless: true,
-});
+const browser = await launchFixtureBrowser();
 
 try {
   const context = await browser.newContext();
