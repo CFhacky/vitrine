@@ -374,3 +374,11 @@ node --experimental-strip-types scripts/electron-reader.mjs /absolute/path/to/el
 The launcher verifies the snapshot, copies the catalog and managed images to a private temporary folder, then verifies the copy. Allow temporary space for the full managed collection. Reading starts at the first current managed page. Linked pages need the original drive. **The session’s reading position is temporary.** Close preview removes the working copy on a normal exit. A host crash may leave a private temporary folder.
 
 For an automated Linux check, substitute `--check-snapshot`. It opens offscreen, checks the first available page reached the canvas and closes. For generated input use `node --experimental-strip-types scripts/reader-session-check.mjs /absolute/path/to/electron`. Windows and the visible window still need hands-on testing.
+
+## Save long chapters and interrupt an export
+
+Studio numbers all images in a chapter to the same width. For example, a 1,001-page chapter starts with 0001.png if the first image is a PNG. Readers sorting names alphabetically should now show page 101 after 100. Existing published archives are unchanged. Export a fresh copy to update the names.
+
+Stop backup cancels a pending original read. Cancelling a folder export can leave completed files and empty folders behind. Let the destination finish cleanup and retry in a new folder. Verify the result before removing originals. Incremental verification refuses a mismatched full backup before scanning the image payload. A matching full backup still gets a complete check.
+
+For a synthetic developer check, use Node 22.16, Playwright Chromium and Python 3.10+ with Pillow available as `python`. Run `VITRINE_BROWSER=chromium node scripts/library-browser.mjs --long-chapter` from a POSIX shell. This checks order, image data, manifest and default address omission in a disposable 1,001-page volume.
