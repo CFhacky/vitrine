@@ -1,5 +1,5 @@
-.vr { position:fixed; inset:0; z-index:30; display:flex; flex-direction:column; background:#101112; color:#faf6ed; color-scheme:dark; }
-body:has(.vr) { overflow:hidden; }
+.vr { position:fixed; inset:0; z-index:30; display:flex; flex-direction:column; background:#101112; color:#faf6ed; color-scheme:dark; overscroll-behavior:none; }
+html:has(.vr), body:has(.vr) { overflow:hidden; overscroll-behavior-x:none; }
 .vr-tools { display:flex; align-items:center; gap:.25rem; background:#1c1e20; padding:0 clamp(4px, 2vw, 28px); }
 .vr header { padding-top:env(safe-area-inset-top); }
 .vr footer { padding-bottom:env(safe-area-inset-bottom); }
@@ -19,7 +19,8 @@ body:has(.vr) { overflow:hidden; }
 .vr-options select { max-width:100%; background:#17181a; padding:.6rem; border:1px solid #878787; }
 .vr-options p { color:#bfbcb6; font-size:.875rem; }
 .vr-options button { margin-left:auto; color:#ffb87f; }
-.vr-stage { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; outline-offset:-2px; }
+.vr-stage { flex:1; min-height:0; overflow:auto; overscroll-behavior:none; outline-offset:-2px; }
+.vr-stage[data-swipe-turn="true"] { touch-action:pan-y pinch-zoom; }
 .vr-pages { height:100%; display:flex; align-items:flex-start; justify-content:safe center; }
 .vr-pages img { display:block; flex:none; max-width:none; margin-block:auto; width:100%; height:auto; }
 .vr-pages[data-pair=true] img { width:50%; }

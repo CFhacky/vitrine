@@ -12,7 +12,11 @@ import { watchFolder, type ScanResult } from "./watch-folder.ts";
 
 async function fixture(t: TestContext, onReport?: () => void) {
   const root = await mkdtemp(join(tmpdir(), "vitrine-watch-"));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  });
   const output = join(root, "out"),
     source = join(root, "input");
   await mkdir(source);
@@ -34,7 +38,7 @@ async function fixture(t: TestContext, onReport?: () => void) {
       },
       (e) => errors.push(e),
     );
-  return { output, source, bytes, reports, errors, open };
+  return { output, source, bytes, reports, errors, open, cleanup: (fn: () => unknown) => closers.push(fn) };
 }
 
 test("watched input reconciles a rename and missed changes across restart, retaining missing originals", async (t) => {
@@ -402,15 +406,15 @@ for (const alias of [true, false]) {
 }
 
 test("rechecking unchanged pages needs no SQLite writer and still detects damaged objects", async (t) => {
-  const { source, output, bytes } = await fixture(t);
+  const { source, output, bytes, cleanup } = await fixture(t);
   await mkdir(join(source, "chapter"));
   const name = "chapter/one.png";
   await writeFile(join(source, name), bytes);
   const writer = await openLocalLibrary(output, source);
-  t.after(() => writer.close());
+  cleanup(() => writer.close());
   await writer.ingest([name], "copy");
   const watch = await openLocalLibrary(output, source, "resume");
-  t.after(() => watch.close());
+  cleanup(() => watch.close());
   const signal = new AbortController().signal;
   const gate = new DatabaseSync(join(output, "catalog.sqlite"));
   const original = writer.list();
@@ -432,11 +436,11 @@ test("rechecking unchanged pages needs no SQLite writer and still detects damage
 });
 
 test("a reference scan repairs a missing unchanged copy but preserves a damaged object", async (t) => {
-  const { output, source, bytes, errors, reports } = await fixture(t);
+  const { output, source, bytes, errors, reports, cleanup } = await fixture(t);
   const file = join(source, "page.png");
   await writeFile(file, bytes);
   const catalog = await openLocalLibrary(output, source);
-  t.after(() => catalog.close());
+  cleanup(() => catalog.close());
   await catalog.ingest(["page.png"], "copy");
   const original = catalog.list();
   const object = join(output, "objects", String(original[0].digest));

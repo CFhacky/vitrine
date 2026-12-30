@@ -13,7 +13,11 @@ const png = Buffer.from(
 const changed = Buffer.concat([png, Buffer.from("second")]);
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "catalog-schema-"));
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
   const root = join(dir, "managed"),
     source = join(dir, "source");
   await mkdir(root);
@@ -36,14 +40,14 @@ async function fixture(t: TestContext) {
       edit.close();
     }
   }
-  return { root, source, dir, alter };
+  return { root, source, dir, alter, cleanup: (fn: () => unknown) => closers.push(fn) };
 }
 
 test("a failed snapshot upgrade rolls back v1 binding and preserves all same-name revisions for retry", async (t) => {
-  const { root, source, dir, alter } = await fixture(t);
+  const { root, source, dir, alter, cleanup } = await fixture(t);
   alter("DROP TABLE source_binding; PRAGMA user_version=1");
   const offline = await openLocalLibrary(root);
-  t.after(() => offline.close());
+  cleanup(() => offline.close());
   const { directory } = await offline.snapshot(dir);
   const exec = DatabaseSync.prototype.exec;
   const fault = t.mock.method(
@@ -67,7 +71,7 @@ test("a failed snapshot upgrade rolls back v1 binding and preserves all same-nam
     view.close();
   }
   const retry = await openLocalLibrary(directory, source);
-  t.after(() => retry.close());
+  cleanup(() => retry.close());
   for (const db of [offline, retry]) {
     assert.deepEqual(
       db.list().map((r) => [r.name, r.revision]),
@@ -97,7 +101,7 @@ test("a history lookalike with ambiguous revision IDs cannot be read or migrated
 });
 
 test("historical duplicate names select the latest exact path even under a case-folding column", async (t) => {
-  const { root, alter } = await fixture(t);
+  const { root, alter, cleanup } = await fixture(t);
   alter(`ALTER TABLE history RENAME TO records;
     CREATE TABLE history (
       revision INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE NOT NULL,
@@ -107,7 +111,7 @@ test("historical duplicate names select the latest exact path even under a case-
     INSERT INTO history
     SELECT revision, CASE name WHEN 'b.png' THEN 'A.png' ELSE name END, digest,mode,bytes,width,height FROM records;`);
   const db = await openLocalLibrary(root);
-  t.after(() => db.close());
+  cleanup(() => db.close());
   const list = db.list();
   assert.deepEqual(
     list.map((r) => [r.name, r.revision]),
@@ -125,9 +129,9 @@ for (const variant of ["missing key", "folded IDs", "view"]) {
   test(
     "queue with " + variant + " allows managed reads but refuses queue operations and snapshots",
     async (t) => {
-      const { root, dir, source, alter } = await fixture(t);
+      const { root, dir, source, alter, cleanup } = await fixture(t);
       const connected = await openLocalLibrary(root, source);
-      t.after(() => connected.close());
+      cleanup(() => connected.close());
       alter(
         variant === "view"
           ? "CREATE VIEW copy_queue AS SELECT 'x' AS id, name,digest,revision AS prior FROM history"
@@ -137,7 +141,7 @@ for (const variant of ["missing key", "folded IDs", "view"]) {
  INSERT INTO copy_queue SELECT 'X',name,digest,revision FROM history WHERE revision=2;`,
       );
       const offline = await openLocalLibrary(root);
-      t.after(() => offline.close());
+      cleanup(() => offline.close());
       assert.deepEqual(await offline.read(1), png);
       assert.throws(() => offline.pendingCopies(), /queue schema/i);
       assert.throws(() => connected.cancelCopy("x"), /queue schema/i);

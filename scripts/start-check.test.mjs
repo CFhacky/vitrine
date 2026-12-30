@@ -64,9 +64,11 @@ test("preview launcher refuses an occupied port instead of opening another cabin
   // Exercise the actual Vite CLI without touching the preview port,
   // launching a browser or loading the application and its plugins.
   const root = await mkdtemp(join(tmpdir(), "vitrine-launch-"));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const server = createServer();
-  t.after(() => server.close());
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = String(server.address().port);
   args[args.indexOf("--port") + 1] = port;

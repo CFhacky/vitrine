@@ -9,7 +9,11 @@ import { openLocalLibrary } from "./local-library.ts";
 
 async function fixture(t: TestContext) {
   const base = await mkdtemp(join(tmpdir(), "vitrine-copy-audit-"));
-  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 3 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(base, { recursive: true, force: true, maxRetries: 3 });
+  });
   const source = join(base, "source"),
     library = join(base, "library"),
     backup = join(base, "backup");
@@ -20,6 +24,13 @@ async function fixture(t: TestContext) {
   );
   const image = (id: number) => Buffer.concat([png, Buffer.from([id])]);
   const db = await openLocalLibrary(library, source);
+  closers.push(() => {
+    try {
+      db.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ERR_INVALID_STATE") throw error;
+    }
+  });
   return { source, library, backup, db, image };
 }
 
@@ -93,7 +104,6 @@ for (const mode of ["reference", "copy"] as const) {
     "snapshot cancellation reaches long runs of " + mode + " revisions before a damaged tail",
     async (t) => {
       const { source, library, backup, db, image } = await fixture(t);
-      t.after(() => db.close());
       await writeFile(join(source, "a.png"), image(0));
       await db.ingest(["a.png"], "copy");
       const writer = new DatabaseSync(join(library, "catalog.sqlite"));

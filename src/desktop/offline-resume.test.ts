@@ -386,3 +386,22 @@ test("the last saved ordinal cannot validate a superseded bookmark", async (t) =
   assert.throws(() => reader.remember(1), /Could not save/);
   assert.deepEqual(await readFile(marker), prior);
 });
+
+test("replacing a deleted marker preserves progress updates under NTFS timestamp tunneling", async (t) => {
+  const { open, marker } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  book.remember(1);
+  assert.deepEqual(book.resume(), { status: "ready", ordinal: 1 });
+  // Removing and immediately recreating the same marker name triggers NTFS
+  // CreationTime tunneling on Windows; the next save must still succeed.
+  await rm(marker);
+  assert.deepEqual(book.resume(), { status: "none" });
+  await book.read(2);
+  book.remember(2);
+  assert.deepEqual(book.resume(), { status: "ready", ordinal: 2 });
+  await book.read(1);
+  book.remember(1);
+  assert.deepEqual(book.resume(), { status: "ready", ordinal: 1 });
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 1 });
+});

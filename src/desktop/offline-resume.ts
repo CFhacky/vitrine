@@ -205,8 +205,15 @@ export async function openResumableBook(directory: string) {
               !ownsStage()
             )
               throw Error("Progress changed.");
-            const replacement = markerState(marker, fstatSync(fd, { bigint: true }));
+            const before = fstatSync(fd, { bigint: true });
             renameSync(temp, path);
+            // Windows NTFS tunneling can inherit a recently deleted file's CreationTime
+            // onto the renamed marker. Capture the published stats while holding the lock.
+            const pathStat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+            const replacement =
+              pathStat?.isFile() && pathStat.dev === before.dev && pathStat.ino === before.ino
+                ? markerState(marker, pathStat)
+                : markerState(marker, fstatSync(fd, { bigint: true }));
             observed = replacement;
             position = { value: marker, ordinal };
             published = true;

@@ -324,6 +324,7 @@ export function ReadView({
       </Dialog.Content>
       </Dialog.Root>
       <div ref={stage} className="vr-stage" role="region" tabIndex={0}
+        data-swipe-turn={!settings && !scrolling && zoom === 100 && prefs.fit === "page" ? "true" : undefined}
         aria-label={hidden ? "Reading area. Press Enter to show controls." : "Reading area"}
         aria-keyshortcuts="Enter H" onScroll={trackScroll}
         onTouchCancel={() => { touch.current = null; }}
@@ -335,10 +336,19 @@ export function ReadView({
           const start = touch.current;
           touch.current = null;
           if (!start || e.touches.length || !e.changedTouches.length || !canTurnByTouch(e.currentTarget)) return;
-          const dx = e.changedTouches[0].clientX - start.x;
-          const dy = e.changedTouches[0].clientY - start.y;
+          const end = e.changedTouches[0];
+          const dx = end.clientX - start.x;
+          const dy = end.clientY - start.y;
           if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.6) {
             advance((dx > 0) === prefs.rtl ? 1 : -1);
+          } else if (Math.abs(dx) < 10 && Math.abs(dy) < 10) {
+            // Handle single-finger taps directly when touch-action blocks horizontal
+            // swipe-back navigation (Chrome 159 omits synthetic click after a drag).
+            if (e.cancelable) e.preventDefault();
+            const bounds = e.currentTarget.getBoundingClientRect();
+            const x = (end.clientX - bounds.left) / bounds.width;
+            if (x < .24 || x > .76) advance((x < .24) === prefs.rtl ? 1 : -1);
+            else toggle();
           }
         }}
         onClick={event => {

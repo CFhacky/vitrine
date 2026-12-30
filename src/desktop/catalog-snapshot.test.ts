@@ -31,7 +31,11 @@ const png = Buffer.from(
 const other = Buffer.concat([png, Buffer.from("second")]);
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "vitrine-checkpoint-"));
-  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+  });
   const input = join(dir, "source"),
     root = join(dir, "managed"),
     dest = join(dir, "offline");
@@ -39,14 +43,14 @@ async function fixture(t: TestContext) {
   for (const name of ["a.png", "b.png", "link.png", "queued.png"])
     await writeFile(join(input, name), png);
   const db = await openLocalLibrary(root, input);
-  t.after(() => db.close());
+  closers.push(() => db.close());
   await db.ingest(["a.png", "b.png"], "copy");
   const revision = Number(db.list()[0].revision);
   await writeFile(join(input, "a.png"), other);
   await db.ingest(["a.png"], "copy");
   await db.ingest(["link.png"], "reference");
   const pending = await db.queueCopy(["queued.png"]);
-  return { db, input, root, dest, revision, pending };
+  return { db, input, root, dest, revision, pending, cleanup: (fn: () => unknown) => closers.push(fn) };
 }
 test("independent offline snapshot includes history, committed WAL, references and resumable queue", async (t) => {
   const { db, root, input, dest, revision, pending } = await fixture(t);
@@ -154,9 +158,9 @@ test("a cancelled snapshot keeps its staged files separate from a retry", async 
 });
 
 test("a disconnected v2 snapshot still excludes its bound source and subfolders", async (t) => {
-  const { root, input, dest } = await fixture(t);
+  const { root, input, dest, cleanup } = await fixture(t);
   const offline = await openLocalLibrary(root);
-  t.after(() => offline.close());
+  cleanup(() => offline.close());
   const nested = join(input, "albums");
   await mkdir(nested);
   await assert.rejects(offline.snapshot(nested), /outside/);

@@ -9,7 +9,11 @@ import { storageFailure } from "./storage-failure.ts";
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "vitrine-full-"));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  });
   const source = join(root, "input"),
     store = join(root, "store"),
     backups = join(root, "recovery");
@@ -26,6 +30,13 @@ async function fixture(t: TestContext) {
   // handle. SQLite performs all actual writes, including the failing one.
   const hook = t.mock.method(DatabaseSync.prototype, "exec", { times: 1 });
   const writer = await openLocalLibrary(store, source);
+  closers.push(() => {
+    try {
+      writer.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ERR_INVALID_STATE") throw error;
+    }
+  });
   const handle = hook.mock.calls[0].this as DatabaseSync;
   hook.mock.restore();
   await writer.ingest(["a.png"], "copy");
@@ -41,7 +52,6 @@ function capAtCurrentSize(handle: DatabaseSync) {
 
 test("queue admission reports SQLite capacity and can retry without partial entries", async (t) => {
   const { writer, handle } = await fixture(t);
-  t.after(() => writer.close());
   const { restore } = capAtCurrentSize(handle);
   await assert.rejects(
     writer.queueCopy(["b.png"]),
@@ -55,7 +65,6 @@ test("queue admission reports SQLite capacity and can retry without partial entr
 
 test("inserting into an existing full queue preserves earlier requests", async (t) => {
   const { writer, handle } = await fixture(t);
-  t.after(() => writer.close());
   const first = await writer.queueCopy(["a.png"]);
   const { restore } = capAtCurrentSize(handle);
   const accepted = [first];
@@ -113,7 +122,6 @@ test("full SQLite storage during source binding preserves a readable v1 catalog 
 
 test("SQLite capacity failure after consuming a queue entry retains the request and earlier recovery copy", async (t) => {
   const { writer, handle, backups, a, b } = await fixture(t);
-  t.after(() => writer.close());
   const job = await writer.queueCopy(["b.png"]);
   const prior = await writer.snapshot(backups);
 

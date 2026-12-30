@@ -27,24 +27,34 @@ const png = Buffer.from(
 
 async function setup(t: TestContext) {
   const base = await mkdtemp(join(tmpdir(), "vitrine-stage-"));
-  t.after(() => rm(base, { recursive: true, force: true, maxRetries: 3 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(base, { recursive: true, force: true, maxRetries: 3 });
+  });
   const source = join(base, "source"),
     root = join(base, "root"),
     dest = join(base, "snapshot # 25%");
   for (const path of [source, root, dest]) await mkdir(path);
   for (const name of ["a.png", "b.png"]) await writeFile(join(source, name), png);
-  return { source, root, dest, writer: await openLocalLibrary(root, source) };
+  return {
+    source,
+    root,
+    dest,
+    writer: await openLocalLibrary(root, source),
+    cleanup: (fn: () => unknown) => closers.push(fn),
+  };
 }
 
 test("disconnected v1 snapshot is complete without binding, migration or staging sidecars", async (t) => {
-  const { root, source, dest, writer } = await setup(t);
+  const { root, source, dest, writer, cleanup } = await setup(t);
   await writer.ingest(["a.png"], "copy");
   writer.close();
   const old = new DatabaseSync(join(root, "catalog.sqlite"));
   old.exec("DROP TABLE source_binding; PRAGMA user_version=1");
   old.close();
   const offline = await openLocalLibrary(root);
-  t.after(() => offline.close());
+  cleanup(() => offline.close());
   const { directory } = await offline.snapshot(dest);
   assert.deepEqual((await readdir(directory)).sort(), ["catalog.sqlite", "objects"]);
   // A failed reattachment must leave both catalogs unbound and readable.
@@ -76,8 +86,8 @@ test(
   "a queue-only backup honours cancellation at the final directory flush and retries intact",
   { skip: process.platform !== "linux" },
   async (t) => {
-    const { dest, writer, source } = await setup(t);
-    t.after(() => writer.close());
+    const { dest, writer, source, cleanup } = await setup(t);
+    cleanup(() => writer.close());
     const job = await writer.queueCopy(["a.png", "b.png"]);
     const stop = new AbortController();
     const handle = await open(dest, "r");
@@ -107,8 +117,8 @@ test(
 );
 
 test("a replaced staging index or existing recovery sidecar prevents publication and survives cleanup", async (t) => {
-  const { writer, dest } = await setup(t);
-  t.after(() => writer.close());
+  const { writer, dest, cleanup } = await setup(t);
+  cleanup(() => writer.close());
   await writer.ingest(["a.png"], "copy");
   for (const name of [
     ".pending.sqlite",
@@ -119,20 +129,43 @@ test("a replaced staging index or existing recovery sidecar prevents publication
   ]) {
     const earlier = await readdir(dest);
     let folder = "";
-    await assert.rejects(
-      writer.snapshot(dest, {
-        onCopy() {
-          folder = join(
-            dest,
-            readdirSync(dest).find((n) => !earlier.includes(n))!,
-          );
-          const file = join(folder, name);
-          if (name === ".pending.sqlite") renameSync(file, file + ".moved");
-          writeFileSync(file, "other writer", { flag: "wx" });
+    const replace = () => {
+      folder = join(
+        dest,
+        readdirSync(dest).find((n) => !earlier.includes(n))!,
+      );
+      const file = join(folder, name);
+      if (name === ".pending.sqlite") renameSync(file, file + ".moved");
+      writeFileSync(file, "other writer", { flag: "wx" });
+    };
+    let opendirHook: ReturnType<typeof t.mock.method> | undefined;
+    if (name === ".pending.sqlite") {
+      // On Windows NTFS, renameSync cannot move .pending.sqlite while the read-only
+      // inspection handle is still open inside onCopy. Intercept opendir, which runs
+      // immediately after copied.close() and before the final publication check.
+      const realOpendir = promises.opendir;
+      opendirHook = t.mock.method(
+        promises,
+        "opendir",
+        async (...args: Parameters<typeof realOpendir>) => {
+          const dir = await realOpendir(...args);
+          if (String(args[0]).startsWith(dest)) replace();
+          return dir;
         },
-      }),
-      /catalog changed|recovery file/i,
-    );
+      );
+      syncBuiltinESMExports();
+    }
+    try {
+      await assert.rejects(
+        writer.snapshot(dest, name === ".pending.sqlite" ? undefined : { onCopy: replace }),
+        /catalog changed|recovery file/i,
+      );
+    } finally {
+      if (opendirHook) {
+        opendirHook.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
     assert.equal(await readFile(join(folder, name), "utf8"), "other writer");
     assert.ok(!(await readdir(folder)).includes("catalog.sqlite"));
   }
@@ -205,7 +238,7 @@ test("an exit immediately after linking the catalog leaves a complete offline co
 });
 
 test("a killed snapshot process leaves no usable partial catalog and a separate retry restores all managed bytes", async (t) => {
-  const { source, root, dest, writer } = await setup(t);
+  const { source, root, dest, writer, cleanup } = await setup(t);
   const other = Buffer.concat([png, Buffer.from("second")]);
   await writeFile(join(source, "b.png"), other);
   await writer.ingest(["a.png", "b.png"], "copy");
@@ -223,7 +256,7 @@ test("a killed snapshot process leaves no usable partial catalog and a separate 
   await assert.rejects(openLocalLibrary(partial), /unavailable/);
 
   const live = await openLocalLibrary(root);
-  t.after(() => live.close());
+  cleanup(() => live.close());
   assert.deepEqual(live.list(), original);
   assert.ok(live.hasPendingCopy(job));
   assert.deepEqual(await live.read(1), png);
@@ -233,7 +266,7 @@ test("a killed snapshot process leaves no usable partial catalog and a separate 
   const { directory, objects } = await live.snapshot(destination);
   assert.equal(objects, 2);
   const recovered = await openLocalLibrary(directory);
-  t.after(() => recovered.close());
+  cleanup(() => recovered.close());
   assert.deepEqual(recovered.list(), original);
   assert.ok(recovered.hasPendingCopy(job));
   assert.deepEqual(await recovered.read(1), png);
@@ -243,8 +276,8 @@ test("a killed snapshot process leaves no usable partial catalog and a separate 
 
 for (const change of ["append", "prune history", "remove object"]) {
   test("snapshot pins managed bytes through a concurrent catalog change: " + change, async (t) => {
-    const { writer, root, source, dest } = await setup(t);
-    t.after(() => writer.close());
+    const { writer, root, source, dest, cleanup } = await setup(t);
+    cleanup(() => writer.close());
     const second = Buffer.concat([png, Buffer.from("second")]);
     await writeFile(join(source, "b.png"), second);
     await writer.ingest(["a.png", "b.png"], "copy");
@@ -278,7 +311,7 @@ for (const change of ["append", "prune history", "remove object"]) {
     } else {
       const { directory } = await backup;
       const frozen = await openLocalLibrary(directory);
-      t.after(() => frozen.close());
+      cleanup(() => frozen.close());
       assert.deepEqual(frozen.list(), before);
       assert.deepEqual(await frozen.read(2), second);
     }
@@ -287,8 +320,8 @@ for (const change of ["append", "prune history", "remove object"]) {
 }
 
 test("a second writer's replacement staging file survives final snapshot publication", async (t) => {
-  const { writer, dest } = await setup(t);
-  t.after(() => writer.close());
+  const { writer, dest, cleanup } = await setup(t);
+  cleanup(() => writer.close());
   await writer.ingest(["a.png"], "copy");
   // Pause at the asynchronous hard-link completion boundary.
   const link = promises.link;
@@ -319,8 +352,8 @@ for (const fault of ["ENOSPC", "EDQUOT", "abort"]) {
   test(
     "a partial snapshot write with " + fault + " retires only its own stage and can retry",
     async (t) => {
-      const { source, writer, dest } = await setup(t);
-      t.after(() => writer.close());
+      const { source, writer, dest, cleanup } = await setup(t);
+      cleanup(() => writer.close());
       await writer.ingest(["a.png"], "copy");
       const id = await writer.queueCopy(["b.png"]);
       const file = await open(join(source, "a.png"), "r");

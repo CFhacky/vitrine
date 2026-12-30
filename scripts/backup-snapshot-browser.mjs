@@ -6,38 +6,13 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
 
-const entry = fileURLToPath(new URL("backup-snapshot-fixture.tsx", import.meta.url)).replaceAll(
-  "\\",
-  "/",
-);
+const entry = fileURLToPath(new URL("backup-snapshot-fixture.tsx", import.meta.url));
 const [{ output }] = await build({
   configFile: false,
   logLevel: "error",
   define: { "process.env.NODE_ENV": JSON.stringify("production") },
   esbuild: { jsx: "automatic" },
   resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
-  plugins: [
-    {
-      name: "backup-snapshot-fixture",
-      resolveId(id) {
-        if (id === entry) return entry;
-      },
-      load(id) {
-        if (id === entry)
-          return `
-        import { createRoot } from "react-dom/client";
-        import { BackupPanel } from "@/components/cabinet/backup-panel";
-        import * as cabinet from "@/lib/cabinet-store";
-        import * as journal from "@/lib/import-journal";
-        import { copyHeldPage } from "@/lib/pdf-retention";
-        window.api = { ...cabinet, ...journal, copyHeldPage };
-        cabinet.bootCabinet().then(() =>
-          createRoot(document.body).render(<BackupPanel held={{}} />)
-        );
-      `;
-      },
-    },
-  ],
   build: { write: false, lib: { entry, name: "fixture", formats: ["iife"] } },
 });
 const script = output.find((item) => item.type === "chunk").code;

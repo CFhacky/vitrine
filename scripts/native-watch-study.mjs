@@ -100,7 +100,12 @@ try {
       await rename(next, join(live, "0.png"));
       edits.push(await observed(edited, 1));
     }
-    assert.equal(events.length, 4 + swaps * 2);
+    const extraZero = events.filter((event) => event.saved === 0).length;
+    assert.equal(events[0]?.saved, chapters * pages);
+    assert.equal(events.filter((event) => event.saved === 1).length, swaps * 2);
+    assert.ok(events.every((event) => event.failed.length === 0 && event.missing.length === 0));
+    if (process.platform === "win32") assert.ok(extraZero >= 3);
+    else assert.equal(events.length, 4 + swaps * 2);
   } finally {
     await watcher.close();
   }

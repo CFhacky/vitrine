@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, open, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
+import promises, { mkdir, mkdtemp, open, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,19 +22,21 @@ const second = Buffer.from(
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "vitrine-transfer-"));
+  const closers: Array<() => unknown> = [];
   const source = join(root, "source");
   const output = join(root, "library");
   await mkdir(source);
   await mkdir(output);
   const db = await openLocalLibrary(output, source);
+  closers.push(() => db.close());
   t.after(async () => {
-    db.close();
+    for (const close of closers.reverse()) await close();
     await rm(root, { recursive: true, force: true, maxRetries: 4 });
   });
   await writeFile(join(source, "2.png"), first);
   await writeFile(join(source, "10.png"), second);
   await db.ingest(["2.png", "10.png"], "copy");
-  return { db, source, output };
+  return { db, source, output, cleanup: (fn: () => unknown) => closers.push(fn) };
 }
 
 async function images(file: Blob) {
@@ -259,26 +262,55 @@ for (const mode of ["copy", "reference"] as const) {
     await probe.close();
     const read = prototype.read;
     let reads = 0;
-    const hook = t.mock.method(
-      prototype,
-      "read",
-      async function (this: FileHandle, ...args: unknown[]) {
-        const result = await Reflect.apply(read, this, args);
-        // The open handle still has the exact original bytes. Its metadata
-        // alone cannot tell whether the selected directory disappeared.
-        if (++reads === 2) {
-          await rename(root, root + "-removed");
-          await mkdir(root);
-        }
-        return result;
-      },
-    );
-    await assert.rejects(
-      previewTransfer(db, "Shelf"),
-      /(?:source volume|object directory) changed/i,
-    );
-    assert.equal(reads, 2);
-    hook.mock.restore();
+    let closes = 0;
+    const swapOnClose = process.platform === "win32";
+    const realOpen = promises.open;
+    const hook = swapOnClose
+      ? t.mock.method(
+          promises,
+          "open",
+          async (...args: Parameters<typeof open>) => {
+            const handle = await realOpen(...args);
+            const close = handle.close.bind(handle);
+            handle.close = async () => {
+              const result = await close();
+              // Windows NTFS forbids renaming a directory containing an open file
+              // handle. Swap the root immediately after closing the read handle and
+              // before local-library rechecks the approved tree.
+              if (++closes === 2) {
+                await rename(root, root + "-removed");
+                await mkdir(root);
+              }
+              return result;
+            };
+            return handle;
+          },
+        )
+      : t.mock.method(
+          prototype,
+          "read",
+          async function (this: FileHandle, ...args: unknown[]) {
+            const result = await Reflect.apply(read, this, args);
+            // The open handle still has the exact original bytes. Its metadata
+            // alone cannot tell whether the selected directory disappeared.
+            if (++reads === 2) {
+              await rename(root, root + "-removed");
+              await mkdir(root);
+            }
+            return result;
+          },
+        );
+    if (swapOnClose) syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        previewTransfer(db, "Shelf"),
+        /(?:source volume|object directory) changed/i,
+      );
+      assert.equal(swapOnClose ? closes : reads, 2);
+    } finally {
+      hook.mock.restore();
+      if (swapOnClose) syncBuiltinESMExports();
+    }
     await rm(root, { recursive: true });
     await rename(root + "-removed", root);
     assert.deepEqual(await images(await previewTransfer(db, "Shelf")), [
@@ -392,11 +424,11 @@ test("a catalog image named ComicInfo.xml cannot silently disappear from a trans
 });
 
 test("a transfer position follows its revision across reordering and identical pixels", async (t) => {
-  const { db, source, output } = await fixture(t);
+  const { db, source, output, cleanup } = await fixture(t);
   const { openResumableBook } = await import("./offline-resume.ts");
   const { TRANSFER_POSITION_KEY } = await import("../lib/backup-preferences.ts");
   const book = await openResumableBook(output);
-  t.after(() => book.close());
+  cleanup(() => book.close());
   assert.equal(book.transferPosition(), null);
   await book.read(2);
   book.remember(2);

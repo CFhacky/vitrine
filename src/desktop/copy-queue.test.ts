@@ -39,7 +39,11 @@ const names = ["a.png", "b.png"];
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "vitrine-queue-"));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const closers: Array<() => unknown> = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) await close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4 });
+  });
   const source = join(root, "input");
   const output = join(root, "catalog");
   await mkdir(source);
@@ -48,7 +52,7 @@ async function fixture(t: TestContext) {
   await writeFile(join(source, names[1]), b);
   const open = () => openLocalLibrary(output, source);
   const db = await open();
-  return { source, output, open, db };
+  return { source, output, open, db, cleanup: (fn: () => unknown) => closers.push(fn) };
 }
 
 test("a queued copy survives process exit and publishes exactly once on restart", async (t) => {
@@ -967,12 +971,12 @@ test("a missing chapter pauses its job, but losing the volume pauses the whole d
 });
 
 test("resuming rejects an invalid plan before staging the first image and permits a repaired retry", async (t) => {
-  const { output, source, db } = await fixture(t);
-  t.after(() => db.close());
+  const { output, source, db, cleanup } = await fixture(t);
+  cleanup(() => db.close());
   await db.ingest(names, "reference");
   const id = await db.queueCopy(names);
   const edit = new DatabaseSync(join(output, "catalog.sqlite"));
-  t.after(() => edit.close());
+  cleanup(() => edit.close());
   // A rejected SQL value must never be coerced into this real filename.
   await writeFile(join(source, "null"), b);
   edit.exec("CREATE TEMP TABLE original AS SELECT * FROM copy_queue");
@@ -1003,12 +1007,12 @@ test("resuming rejects an invalid plan before staging the first image and permit
 });
 
 test("queue summaries and resume reject broken job keys without consuming a valid prefix", async (t) => {
-  const { output, db } = await fixture(t);
-  t.after(() => db.close());
+  const { output, db, cleanup } = await fixture(t);
+  cleanup(() => db.close());
   await db.queueCopy([names[0]]);
   await db.queueCopy([names[1]]);
   const edit = new DatabaseSync(join(output, "catalog.sqlite"));
-  t.after(() => edit.close());
+  cleanup(() => edit.close());
   const rename = edit.prepare("UPDATE copy_queue SET id=? WHERE name=?");
   rename.run("Batch", names[0]);
   for (const id of ["", "Batch\0suffix", "x".repeat(131073)]) {
@@ -1032,12 +1036,12 @@ test("queue summaries and resume reject broken job keys without consuming a vali
 });
 
 test("a same-size job replaced during staging survives without publishing the stale plan", async (t) => {
-  const { output, db } = await fixture(t);
-  t.after(() => db.close());
+  const { output, db, cleanup } = await fixture(t);
+  cleanup(() => db.close());
   await db.ingest(names, "reference");
   const id = await db.queueCopy(names);
   const edit = new DatabaseSync(join(output, "catalog.sqlite"));
-  t.after(() => edit.close());
+  cleanup(() => edit.close());
   edit.exec("CREATE TEMP TABLE original AS SELECT rowid AS position, * FROM copy_queue");
   const plan = () =>
     edit.prepare("SELECT id,name,digest,prior FROM copy_queue ORDER BY rowid").all();
