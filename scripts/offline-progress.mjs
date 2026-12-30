@@ -81,10 +81,17 @@ export async function checkProgress(page, fixture, mountPreview) {
   assert.equal(await warning.count(), 0);
 
   await page.evaluate(() => (window.fixtureReadOnly = true));
+  await page.setViewportSize({ width: 320, height: 240 });
   await mount();
-  await region.press("End");
+  await page.waitForFunction(() => {
+    const alert = document.querySelector('[role="alert"]');
+    const box = alert?.getBoundingClientRect();
+    return alert === document.activeElement && box.top >= 0 && box.bottom <= innerHeight;
+  });
+  await page.keyboard.press("End");
   await page.getByRole("img", { name: "Chapter 2 · Page 2" }).waitFor();
   assert.match(await warning.innerText(), /without saving progress/);
+  assert(await region.evaluate((el) => el === document.activeElement));
   await close();
   assert.deepEqual(await page.evaluate(() => window.calls), [[1], [4], [1], [3], [4], [1]]);
   assert.deepEqual(errors, []);

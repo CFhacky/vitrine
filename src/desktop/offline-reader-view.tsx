@@ -8,6 +8,7 @@ type Props = {
   read: Parameters<typeof createOfflineRenderer>[1];
   initialOrdinal?: number;
   progressUnavailable?: boolean;
+  trial?: boolean;
   onShown?: (ordinal: number) => Promise<boolean>;
   onClose: () => void;
 };
@@ -44,6 +45,7 @@ export function OfflineReaderView({
   read,
   initialOrdinal = 1,
   progressUnavailable = false,
+  trial = false,
   onShown,
   onClose,
 }: Props) {
@@ -52,6 +54,7 @@ export function OfflineReaderView({
   const fitButton = useRef<HTMLButtonElement>(null);
   const [fitWidth, setFitWidth] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const warning = useRef<HTMLParagraphElement>(null);
   const region = useRef<HTMLElement>(null);
   const active = useRef<Reader | null>(null);
   // Keep requested position independent of the editable page-number field.
@@ -74,6 +77,8 @@ export function OfflineReaderView({
     async (action: number | "next" | "previous" | "retry") => {
       const reader = active.current;
       if (!reader) return;
+      if (warning.current && document.activeElement === warning.current)
+        region.current?.focus({ preventScroll: true });
       const atRequest = fieldRevision.current;
       if (typeof action === "number") cursor.current = action;
       const result = await (typeof action === "number"
@@ -187,6 +192,12 @@ export function OfflineReaderView({
         ? initialOrdinal
         : 1,
     );
+    // The standalone window opens on the document body. Give the first
+    // keystroke to the reader, with the recovery notice first when present.
+    if (document.activeElement === document.body) {
+      (warning.current ?? region.current)?.focus({ preventScroll: true });
+      warning.current?.scrollIntoView({ block: "start" });
+    }
     return () => {
       active.current = null;
       reader.close();
@@ -257,7 +268,9 @@ export function OfflineReaderView({
       }}
     >
       <div style={controls}>
-        <strong style={{ marginRight: "auto" }}>Offline preview</strong>
+        <strong style={{ marginRight: "auto" }}>
+          {trial ? "Local reading trial" : "Temporary preview"}
+        </strong>
         <button style={control} type="button" onClick={close} aria-keyshortcuts="Escape">
           Close preview
         </button>
@@ -278,8 +291,8 @@ export function OfflineReaderView({
       ) : (
         <>
           {progressUnavailable ? (
-            <p role="alert">
-              Saved position unavailable. Starting at the beginning without saving progress.
+            <p role="alert" ref={warning} tabIndex={-1} style={{ scrollMarginBlock: 8 }}>
+              Saved position unavailable. Reading without saving progress.
             </p>
           ) : saveFailed ? (
             <p role="alert">
@@ -332,6 +345,15 @@ export function OfflineReaderView({
               </button>
             </div>
             <ul style={{ paddingInlineStart: "1em" }}>
+              <li>
+                {!trial
+                  ? "Closing this temporary preview discards your position."
+                  : progressUnavailable
+                    ? "Keep this trial. To save progress again, try a fresh trial from your verified backup."
+                    : saveFailed
+                      ? "Close any other readers and reopen this trial to check your last saved position."
+                      : "This device saves your position in this trial. Reopen the same trial to continue."}
+              </li>
               <li>Use Up or Page Up for the previous page and Down or Page Down for the next.</li>
               <li>Left and Right turn pages in the reading direction.</li>
               <li>Use [ and ] for the previous and next chapters.</li>

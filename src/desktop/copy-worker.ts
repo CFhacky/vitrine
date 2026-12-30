@@ -1,7 +1,8 @@
 // One snapshot per host invocation. Only the desktop host supplies roots.
+import { lstatSync, realpathSync } from "node:fs";
 import { Worker, parentPort, workerData, isMainThread } from "node:worker_threads";
 import { checkCatalogPin, openLocalLibrary, pinCatalog, type CatalogPin } from "./local-library.ts";
-import { storageFailure } from "./storage-failure.ts";
+import { storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 
 type Result = {
   id: string;
@@ -9,7 +10,13 @@ type Result = {
   pages: number;
   blockedBy?: ReturnType<typeof storageFailure>;
 };
-type Task = { directory: string; source: string; pin?: CatalogPin };
+type Task = {
+  directory: string;
+  source: string;
+  sourcePin?: { root: string; dev: bigint; ino: bigint };
+  pin?: CatalogPin;
+  expectedIds?: readonly string[];
+};
 
 // Host-facing notifications contain counts and bounded status codes only.
 // Report a save only after the object and catalog transactions finish.
@@ -23,12 +30,42 @@ export type CopyStatus = {
 };
 type Message = { status: CopyStatus; result?: Result };
 
-async function drain({ directory, source, pin }: Required<Task>, signal: AbortSignal, reporting: boolean, pollStop: () => void) {
-  const catalog = await openLocalLibrary(directory, source, "resume", undefined, pin);
+async function drain(
+  { directory, source, sourcePin, pin, expectedIds }: Task & { pin: CatalogPin },
+  signal: AbortSignal,
+  reporting: boolean,
+  pollStop: () => void,
+) {
+  // Open only the pinned directory. The picker may be a junction, so
+  // recheck its target after SQLite waits and immediately before commit.
+  function checkSelection() {
+    pollStop();
+    if (!sourcePin || signal.aborted) return;
+    try {
+      if (realpathSync.native(source) === sourcePin.root) {
+        const info = lstatSync(sourcePin.root, { bigint: true });
+        if (info.isDirectory() && info.dev === sourcePin.dev && info.ino === sourcePin.ino) return;
+      }
+    } catch {
+      // Keep picker paths out of worker diagnostics.
+    }
+    throwSourceUnavailable();
+  }
+  checkSelection();
+  const catalog = await openLocalLibrary(directory, sourcePin?.root ?? source, "resume", sourcePin, pin);
   try {
     const snapshot = catalog.pendingCopies();
+    // Check the full queue before staging even the first page. A host
+    // may have inspected it before a cancellation and replacement.
+    if (
+      expectedIds !== undefined &&
+      (!Array.isArray(expectedIds) ||
+        expectedIds.length !== snapshot.length ||
+        snapshot.some((row, index) => row.id !== expectedIds[index]))
+    )
+      throw Error("Copy queue changed. Check pending jobs before retrying.");
     for (const [index, row] of snapshot.entries()) {
-      pollStop();
+      checkSelection();
       if (signal.aborted) break;
       const id = String(row.id);
       const counts = { job: index + 1, jobs: snapshot.length, total: Number(row.pages) };
@@ -39,7 +76,7 @@ async function drain({ directory, source, pin }: Required<Task>, signal: AbortSi
         : undefined;
       let result: Result;
       try {
-        const pages = await catalog.resumeCopy(id, signal, progress, pollStop);
+        const pages = await catalog.resumeCopy(id, signal, progress, checkSelection);
         result = { id, state: "saved", pages };
       } catch (error) {
         // Never retry a failed item in a tight loop. A competing worker

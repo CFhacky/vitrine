@@ -1,28 +1,48 @@
 // createImageBitmap cannot be interrupted. Let a cancelled caller leave
 // immediately while retaining the physical slot until its bitmap settles.
-// Keep at most one retry. The caller supplies the OCR timeout signal.
-export function createOcrDecoder(read: (blob: Blob) => Promise<ImageBitmap>) {
+// Keep one retry per decoder. OCR and comparison own separate slots and
+// timeouts. Clear each timer promptly during large comparison runs.
+export function createBitmapDecoder(
+  read: (blob: Blob) => Promise<ImageBitmap>,
+  timeoutMs?: number,
+) {
   let active = false;
   let waiting: (() => void) | undefined;
 
   return function decode(blob: Blob, signal: AbortSignal) {
     return new Promise<ImageBitmap>((resolve, reject) => {
       signal.throwIfAborted();
-      if (waiting) throw Error("An OCR image is already waiting to decode.");
-      function cancel() {
+      if (waiting) throw Error("An image is already waiting to decode.");
+      let stopped = false;
+      const timer = timeoutMs
+        ? setTimeout(
+            () => stop(new DOMException("Image decode timed out.", "TimeoutError")),
+            timeoutMs,
+          )
+        : undefined;
+      function cleanup() {
+        signal.removeEventListener("abort", cancel);
+        clearTimeout(timer);
+      }
+      function stop(reason: unknown) {
+        stopped = true;
         if (waiting === start) waiting = undefined;
-        reject(signal.reason);
+        cleanup();
+        reject(reason);
+      }
+      function cancel() {
+        stop(signal.reason);
       }
       async function start() {
         active = true;
         try {
           const image = await read(blob);
-          if (signal.aborted) image.close();
+          if (stopped) image.close();
           else resolve(image);
         } catch (error) {
           reject(error);
         } finally {
-          signal.removeEventListener("abort", cancel);
+          cleanup();
           const retry = waiting;
           waiting = undefined;
           active = false;
@@ -35,3 +55,5 @@ export function createOcrDecoder(read: (blob: Blob) => Promise<ImageBitmap>) {
     });
   };
 }
+
+export { createBitmapDecoder as createOcrDecoder };

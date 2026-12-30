@@ -33,6 +33,8 @@ function requireOutside(parent, target) {
 // Selection and verification can take minutes. Pin the parent before
 // either pass and check it before creating, publishing or removing files.
 async function destinationParent(path) {
+  // Follow links before interpreting "..". Normalizing the full path first
+  // can direct the new catalog or private backup into a different folder.
   const parent = await realpath(dirname(path));
   checkCatalogDestination(parent);
   const before = await lstat(parent, { bigint: true });
@@ -85,9 +87,8 @@ async function select(root) {
 async function stage(input, destination) {
   const source = await realpath(input);
   const identity = await lstat(source, { bigint: true });
-  const root = resolve(destination);
-  const { parent, check } = await destinationParent(root);
-  const directory = join(parent, basename(root));
+  const { parent, check } = await destinationParent(destination);
+  const directory = join(parent, basename(destination));
   requireOutside(source, directory);
   const { names, ignored } = await select(source);
   selectionPaths(names);
@@ -147,18 +148,17 @@ async function resume(input, directory) {
 }
 
 async function transfer(db, directory, name, title, pin) {
-  const path = resolve(name);
-  if (!/\.vitrine$/i.test(path)) throw new Guidance("Use a new .vitrine filename.");
-  const { parent, check } = await destinationParent(path);
+  if (!/\.vitrine$/i.test(basename(name))) throw new Guidance("Use a new .vitrine filename.");
+  const { parent, check } = await destinationParent(name);
   // Keep the requested location and the original catalog pinned across
   // the separate bookmark read. Two books can share a revision and page.
   checkCatalogPin(directory, pin);
   requireOutside(pin.root, parent);
-  const file = join(parent, basename(path));
+  const file = join(parent, basename(name));
   let position;
   if (action === "transfer-position") {
     const { openResumableBook } = await import("../src/desktop/offline-resume.ts");
-    const book = await openResumableBook(pin.root);
+    const book = await openResumableBook(pin.root, pin.file);
     try {
       position = book.transferPosition();
       if (!position)

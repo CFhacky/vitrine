@@ -263,6 +263,29 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     }
     await window.loadURL(entry);
     const inspect = (code) => web.executeJavaScript(code);
+    // Send input to the window without first targeting a DOM element.
+    function key(keyCode, modifiers = []) {
+      for (const type of ["keyDown", "keyUp"])
+        web.sendInputEvent({ type, keyCode, modifiers });
+    }
+    async function keyboardHelp() {
+      web.focus();
+      const dialog = 'document.querySelector("dialog")';
+      async function expectOpen(open) {
+        const end = Date.now() + 5000;
+        while (Date.now() < end) {
+          if ((await inspect(dialog + ".open")) === open) return;
+          await delay(20);
+        }
+        throw Error("Keyboard help did not respond.");
+      }
+      key("/", ["shift"]);
+      await expectOpen(true);
+      assert.match(await inspect(dialog + ".innerText"), trial ? /same trial/ : /discards your position/);
+      key("Escape");
+      await expectOpen(false);
+      assert(await inspect('document.activeElement === document.querySelector("section")'));
+    }
     assert.equal(
       await inspect('typeof require === "undefined" && typeof process === "undefined"'),
       true,
@@ -290,22 +313,13 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
           assert.equal(book.resume().ordinal, initial);
         }
         assert.deepEqual(reads, [initial]);
+        await keyboardHelp();
         if (phase === "trial-first") {
-          await inspect(
-            'Array.from(document.querySelectorAll("button")).find(button => button.textContent.trim() === "Next page").click()',
-          );
+          key("PageDown");
           await painted(next);
           assert.deepEqual(reads, [first, next]);
         }
-        assert.equal(
-          await inspect(`(() => {
-          const close = Array.from(document.querySelectorAll("button")).find(b=>b.textContent.trim()==="Close preview");
-          if (!close) return false;
-          setTimeout(() => close.click(), 20);
-          return true;
-        })()`),
-          true,
-        );
+        key("Escape");
       }
       await closed;
       assert.equal(denied, 0);
@@ -344,7 +358,10 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       return;
     }
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
-    await click("Next page");
+    if (phase === "initial") {
+      await keyboardHelp();
+      key("PageDown");
+    } else await click("Next page");
     await expectPage("Chapter 2 · Page 1 Skipped 1", [0, 0, 255, 255]);
     async function expectBookmark(ordinal) {
       const end = Date.now() + 2000;
@@ -398,6 +415,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       await inspect('document.querySelector("[role=alert]").textContent'),
       /without saving/,
     );
+    assert(await inspect('document.activeElement === document.querySelector("[role=alert]")'));
     assert.equal(await inspect("fixtureShown(1)"), false);
     assert.equal(await readFile(marker, "utf8"), "broken");
     assert.equal(snapshots, 3);
@@ -448,7 +466,8 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
           settled.resolve();
         }
       };
-      await click("Next page");
+      if (action === "Previous page") key("PageDown");
+      else await click("Next page");
       const signal = await Promise.race([started.promise, settled.promise]);
       try {
         assert.ok(signal, "No native read observed");
@@ -483,7 +502,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     }
     assert.equal(denied, 0);
     console.log(
-      "PASS Electron interrupted worker, object inventory and checksums, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and native read cancellation and handle release.",
+      "PASS Electron interrupted worker, object inventory and checksums, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, keyboard help and turns, unreadable progress preserved, isolated renderer, ordinal IPC and native read cancellation and handle release.",
     );
   } finally {
     ipcMain.removeAllListeners("closeReader");

@@ -545,7 +545,7 @@ export async function openLocalLibrary(
   directory: string,
   source?: string,
   intent: "open" | "resume" = "open",
-  watchedRoot?: BigIntStats,
+  expectedRoot?: Pick<BigIntStats, "dev" | "ino">,
   expectedCatalog?: CatalogPin,
 ) {
   const root = await realpath(directory);
@@ -559,10 +559,10 @@ export async function openLocalLibrary(
           return undefined;
         });
   const sourceRoot = input ? await lstat(input, { bigint: true }) : undefined;
-  // Reject a substituted watch root before a fresh catalog can be bound
+  // Reject a substituted source root before a fresh catalog can be bound
   // to the wrong source, even when every relative filename matches.
-  if (watchedRoot && (!sourceRoot || input !== source || !sameIdentity(watchedRoot, sourceRoot)))
-    throw new SourceUnavailable("Watched source changed. Reconnect the original folder.");
+  if (expectedRoot && (!sourceRoot || input !== source || !sameIdentity(expectedRoot, sourceRoot)))
+    throw new SourceUnavailable("Selected source changed. Reconnect the original folder.");
   if (sourceRoot && !sourceRoot.isDirectory()) throw Error("Choose a source directory.");
   // Keep the absolute path out of the catalog. A replacement drive or a
   // different directory mounted at the same path must not retarget references.

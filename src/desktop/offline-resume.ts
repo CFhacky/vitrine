@@ -78,8 +78,15 @@ function publishUnderLock(lock: string, publish: () => void) {
   }
 }
 
-export async function openResumableBook(directory: string) {
+export async function openResumableBook(
+  directory: string,
+  expectedFile?: Pick<BigIntStats, "dev" | "ino">,
+) {
   const id = catalogId(directory);
+  // The original volume can reconnect before the caller's next path check.
+  // Bind the marker's own catalog identity to the transfer's first open.
+  if (expectedFile && (id[0] !== String(expectedFile.dev) || id[1] !== String(expectedFile.ino)))
+    throw Error("Catalog changed. Reopen the selected book before transferring.");
   const book = await openOfflineBook(directory);
   const path = join(directory, ".vitrine-resume-v1");
   let closed = false;

@@ -66,6 +66,8 @@ Use the folder picker for local image trees. Review names, layout and selected c
 
 ## Organize and repair
 
+To edit one picture, press `I` in the reader. Move out of an edited field to save it. Tabbing through unchanged fields leaves existing titles and tags intact. If another tab saved a different value in that field, copy your draft before closing the picture or reloading. Review the other tab’s version and reapply the changes you want.
+
 Open a series to enter alternate title, author, artist, status, tags and notes. Name an arc by selecting chapters or a range. The same chapter can appear in multiple arcs without copying its pages. Search for an author or arc from the library. Series details are included in new backups.
 
 When opening a backup, Vitrine checks saved reading settings, notes, story arcs, volumes and import queue entries before enabling restore. A rejected backup leaves the destination unchanged.
@@ -116,6 +118,10 @@ The stitch suite aborts an IndexedDB write and compares original hashes, then ch
 
 For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 compact`. Choose 50, 1000 or 5000 pages, and compact (240×360 JPEGs), scan (1600×2400 synthetic pages with repeated panel patterns) or mixed (varied aspect ratios). Allow several GiB of free disk space for 5000 scans. A temporary profile restarts three times for smaller fixtures and five times at 5000 pages. The gallery and reader timings include image decoding and two frame callbacks. The reader opens automatically after the first cover is ready. Heap measures JavaScript only. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
+To measure a library with saved text, run `node scripts/startup-browser.mjs 1000 compact full --text`. Each generated image has 24 synthetic word boxes. After every restart the check opens search, finds a unique token on the last page, decodes that page and verifies its reading history ID. Replace `full` with `compare` for alternating runs with the experimental metadata index. That index excludes migration and update costs. Add `--tmp-profile` to keep the disposable profile on the system temporary volume. If that volume uses RAM, its results do not measure drive performance.
+
+For correction and conflict recovery, run `node scripts/text-search-browser.mjs --large-chapter`. This uses 20 active images and 4,980 additional records that share an image. It checks cancellation and a competing text edit, then reopens the library to finish the chapter. Add `--close-search` to test closing during recognition instead.
+
 For 100 synthetic titles and five restarts use `node scripts/startup-browser.mjs 5000 compact`. An explicit page count takes priority over `VITRINE_PAGES`.
 
 ## Arrange and print a volume
@@ -154,7 +160,7 @@ In **Studio**, use **Front and back** to enter a title page and closing note. Le
 
 In the reader choose **Search page text**. New PDF imports can supply searchable text automatically. For a verified image without text, choose **Recognize this page** to run the bundled English model locally. Recognition can be cancelled. Search across saved pages and preview highlighted lines or words before jumping. A new image checksum hides old results.
 
-For more than one image, open **Recognize chapter text**. Check the number of pages and language, then choose **Start chapter recognition**. Vitrine works through the current chapter in reading order, one image at a time. **Only pages read in this series through here** limits this operation as well as search. Pages with a saved text layer or no checksum are skipped. If only the current page qualifies, use **Recognize this page**.
+For more than one image, open **Recognize chapter text**. Check the number of pages and language, then choose **Start chapter recognition**. Vitrine works through the current chapter in reading order, one image at a time. It reuses the local recognition engine for up to eight pages, then starts a fresh one. **Only pages read in this series through here** limits this operation as well as search. Pages with a saved text layer or no checksum are skipped. If only the current page qualifies, use **Recognize this page**.
 
 Keep search open during recognition. **Cancel recognition** or closing search stops remaining work. Completed pages stay searchable. Start again to process pages still missing text. An image with no recognized words remains eligible. If another tab changes a page, reload and review it before trying again. This operation runs locally. OCR text travels with your cabinet backups.
 
@@ -294,6 +300,22 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.
 
+### Resume a staged transfer in a Linux window
+
+After **Stage**, you can use an existing Linux Electron executable for the **Resume** step. Keep the input and catalog connected and leave the launching terminal open. Run only one copy worker for this trial.
+
+```sh
+node --experimental-strip-types scripts/desktop-transfer.mjs /absolute/path/to/electron Scans Trial
+```
+
+The window shows counts without filenames. Closing it during a transfer leaves the worker running. Read the final result in the terminal. **Stop transfer** or Ctrl+C requests a stop. Already saved jobs stay in the trial. Run **Check** and review the pending totals before resuming. If the result is unconfirmed, reconnect the same folders and check for changes or damaged files. Keep your originals.
+
+Add `--notify` to request a silent system notification after a successful transfer and verification. Desktop support and permissions vary. The default is off. Rechecking an empty queue does not trigger a notification. Linked pages still need their original input. This development tool installs no service and does not restart automatically after logout.
+
+Run `node --experimental-strip-types scripts/desktop-transfer-check.mjs /absolute/path/to/electron` for a disposable Linux check. It uses offscreen windows with system notifications disabled and checks Stop, switched folders, changed input, retry, duplicate bytes, an empty queue and a damaged image.
+
+### Include a saved reading position
+
 To include the last confirmed page from a managed reading trial, use the separate command below. For the Linux trial below, close the reader and supply the recovered subdirectory of ReaderTrial. Use managed images only. The ordinary transfer omits progress.
 
 ```
@@ -379,6 +401,8 @@ Keep an untouched, verified snapshot on another drive. Copy its entire directory
 
 To test an isolated Playwright profile across 25 launches, run `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --cycles=24`. The first 12 edits add tags to 24 sample pages. The next 12 change individual notes. Every restart checks the original images and the edits, then verifies a full and incremental backup together. For a separate repair test use `--repair-cycles=12`. Both commands use temporary profiles and remove them afterward.
 
+To measure WebKit storage, use `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --repair-cycles=48 --round-trip --measure-storage`. Each sample counts logical bytes in a closed test profile, including browser journals. Use `--clear-storage` on its own to add 513 pages and 513 held images, clear them and check a fresh launch. WebKit can leave image files behind after clearing a whole database store, so Vitrine removes records by key in batches of 256 within the same transaction on affected engines. This prevents accumulation in the tested profile. It cannot remove files already orphaned by older versions or guarantee secure erasure.
+
 ## Check that a restored copy is independent
 
 In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
@@ -425,6 +449,10 @@ node --experimental-strip-types scripts/reader-trial.mjs "Backups/vitrine-snapsh
 node --experimental-strip-types scripts/electron-reader.mjs /absolute/path/to/electron --trial "ReaderTrial"
 ```
 
+Check the heading when the reader opens. **Local reading trial** keeps your place on this device. **Temporary preview** discards your position when you close it. Press **?** for help, then **Escape** to return to reading. You can press **Page Down** as soon as the reader opens.
+
+If **Saved position unavailable** appears, reading starts at the first managed page. You can still turn pages, but the reader leaves the old marker untouched. Keep the trial and create a fresh one from the verified backup if you need to save progress again.
+
 Each launch verifies the trial’s catalog and managed images. The reader opens the catalog read-only and keeps a progress marker and lock beside it. The Electron profile stays temporary. The launcher accepts only the initialized working folder. A copied folder or a newly mounted filesystem may fail the identity check. Keep the original backup and its digest. If setup stops, preserve the partial folder and retry with a fresh destination. Do not edit the receipts.
 
 For a disposable two-launch check, run `node --experimental-strip-types scripts/reader-trial-check.mjs /absolute/path/to/electron`. It generates three images, disconnects the source and verifies that the next launch paints the saved page after a linked gap.
@@ -447,6 +475,10 @@ Keep the verified snapshot separate. The first native version can change SQLite'
 On Linux, run `node scripts/electron-background.mjs /absolute/path/to/electron` from the checkout with a local Electron executable. This test uses two generated images and a temporary catalog. It interrupts the transfer before publication, starts a fresh worker and closes the window. When the window reopens, it announces completion only if both the transfer and a separate offline check succeeded. A missing image or interrupted job must never produce that message.
 
 This test does not install a background service, send system notifications or certify recovery after power loss. Continue to keep the command window open for normal preview transfers.
+
+### Checking ZIP64 reader compatibility
+
+For synthetic data, run `node --experimental-strip-types scripts/zip64-check.mjs --java` with Node 22.16 and Python 3. The optional mode prepares sizes and CRCs before each file header for Java ZipInputStream. It reads each file twice and checks for accidental changes before closing the staged output. Normal streaming still reads each file once. With a JDK installed, `node --experimental-strip-types scripts/zip-stream-study.mjs` compares sequential and random-access Java readers. The test reports the known sequential-reader limitation of the default STORED descriptors. These commands use their own temporary directories.
 
 ## Check a large illustrated restore
 

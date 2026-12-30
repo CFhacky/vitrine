@@ -64,6 +64,9 @@ try {
     });
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
+    // Cold profile navigation can outlast an interaction under parallel builds.
+    // Keep the ten-second interaction and assertion limit.
+    page.setDefaultNavigationTimeout(30000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());

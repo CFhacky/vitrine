@@ -148,6 +148,18 @@ test("native transfers verify the published handle and preserve foreign replacem
       assert.match(message, mode === "stop" ? /stopped/i : /changed during publication/i);
     }
   }
+  if (process.platform !== "win32") {
+    const destination = join(root, "exports");
+    await mkdir(join(destination, "nested"), { recursive: true });
+    const link = join(root, "alias");
+    await symlink(join(destination, "nested"), link);
+    const raw = link + "/../";
+    run("", 0, "transfer-position", catalog, raw + "chosen.vitrine", "Book");
+    assert.deepEqual((await readdir(destination)).sort(), ["chosen.vitrine", "nested"]);
+    run("", 0, "stage", input, raw + "chosen-catalog");
+    assert.ok((await readdir(destination)).includes("chosen-catalog"));
+    assert.ok(!(await readdir(root)).some((name) => name.startsWith("chosen")));
+  }
   const retry = join(root, "retry.vitrine");
   run("", 0, "transfer", catalog, retry, "Book");
   const restored = await decodeBackup(new Blob([await readFile(retry)]));
@@ -158,11 +170,11 @@ test("native transfers verify the published handle and preserve foreign replacem
 // Keep the first catalog reachable at its canonical path while a picker
 // junction switches between the data and bookmark opens.
 const switchChoice = `
-import { unlinkSync, symlinkSync } from "node:fs";
+import { renameSync, unlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { DatabaseSync } from "node:sqlite";
-const { selected, other, output, phase } = process.env;
+const { selected, original, other, output, phase } = process.env;
 let switched = false;
 function replace() {
   if (switched) return;
@@ -175,10 +187,34 @@ fs.realpath = async (path, ...args) => {
   if (phase === "before" && path === output) replace();
   return realpath(path, ...args);
 };
+// Model a second mount temporarily occupying the same canonical path for
+// the independent bookmark read, with the original reconnected on close.
+if (phase === "reconnected") {
+  const { registerHooks } = await import("node:module");
+  registerHooks({ resolve(specifier, context, next) {
+    if (specifier.endsWith("/offline-resume.ts")) {
+      renameSync(original, original + "-held");
+      renameSync(other, original);
+      switched = true;
+    }
+    return next(specifier, context);
+  }});
+}
+const { link } = fs;
+fs.link = async (...args) => {
+  await link(...args);
+  if (phase === "publication") replace();
+};
 const close = DatabaseSync.prototype.close;
 DatabaseSync.prototype.close = function (...args) {
   const value = close.call(this, ...args);
   if (phase === "after") replace();
+  if (phase === "reconnected" && switched) {
+    renameSync(original, other);
+    renameSync(original + "-held", original);
+    writeFileSync(selected + "-restored", "restored");
+    switched = false;
+  }
   return value;
 };
 syncBuiltinESMExports();
@@ -217,7 +253,12 @@ test("transfer-position keeps the catalog and confirmed page on the same selecte
   }
   const original = await seed(1);
   const other = await seed(2);
-  for (const phase of ["unchanged", "before", "after"]) {
+  const phases = ["unchanged", "before", "after", "publication"];
+  if (process.platform !== "win32") phases.push("reconnected");
+  const bookmarks = () =>
+    Promise.all([original, other].map((dir) => readFile(join(dir, ".vitrine-resume-v1"))));
+  const expectedMarkers = await bookmarks();
+  for (const phase of phases) {
     await t.test(phase + " bookmark read", async () => {
       const selected = join(root, "private-selection-" + phase);
       await symlink(original, selected, "junction");
@@ -240,11 +281,12 @@ test("transfer-position keeps the catalog and confirmed page on the same selecte
         {
           timeout: 30000,
           encoding: "utf8",
-          env: { ...process.env, NODE_NO_WARNINGS: "1", selected, other, output, phase },
+          env: { ...process.env, NODE_NO_WARNINGS: "1", selected, original, other, output, phase },
         },
       );
       assert.ifError(child.error);
       assert.doesNotMatch(child.stdout + child.stderr, /private-|\.png|\.sqlite/);
+      assert.deepEqual(await bookmarks(), expectedMarkers);
       if (phase === "unchanged") {
         assert.equal(child.status, 0, child.stderr);
         const bytes = await readFile(file);
@@ -253,7 +295,10 @@ test("transfer-position keeps the catalog and confirmed page on the same selecte
         const progress = JSON.parse(copy.preferences[TRANSFER_POSITION_KEY]);
         assert.deepEqual(progress.seen, [copy.pages[0].id]);
       } else {
-        assert.equal(await realpath(selected), other);
+        if (phase === "reconnected") {
+          assert.equal(await readFile(selected + "-restored", "utf8"), "restored");
+          assert.equal(await realpath(selected), original);
+        } else assert.equal(await realpath(selected), other);
         assert.equal(child.status, 1, child.stdout);
         assert.deepEqual(await readdir(output), []);
       }

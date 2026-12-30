@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { ZipWriter, BlobReader } from "@zip.js/zip.js/lib/zip-core-custom.js";
 import crc32 from "jszip/lib/crc32.js";
 import JSZip from "jszip";
+import { archiveFiles } from "../src/lib/archive-selection.ts";
 import { streamZip64 } from "../src/lib/stream-archive.ts";
 import { zipStored } from "../src/lib/export-set.ts";
 
@@ -20,7 +21,8 @@ const rows = [1, 2, 3].map((i) => ({
   bytes: Buffer.alloc(size, i),
 }));
 
-async function exercise(mode, interrupt, changed = false) {
+async function exercise(mode, interrupt, fault) {
+  const twoPass = mode === "preflight" || mode === "guarded";
   const stop = new AbortController();
   const { signal } = stop;
   let preflight = 0,
@@ -31,7 +33,7 @@ async function exercise(mode, interrupt, changed = false) {
   const chunks = [];
   const sink = new WritableStream({
     write(bytes) {
-      firstWrite ??= streamed;
+      firstWrite ??= { preflight, streamed };
       chunks.push(bytes.slice());
       if (interrupt === "output" && chunks.length === 2) stop.abort();
     },
@@ -43,12 +45,21 @@ async function exercise(mode, interrupt, changed = false) {
     },
   });
   class Probe extends Blob {
+    slice(...args) {
+      const part = super.slice(...args);
+      if (twoPass) {
+        preflight += part.size;
+        if (interrupt === "preflight") stop.abort();
+      }
+      return part;
+    }
     stream() {
       return super.stream().pipeThrough(
         new TransformStream({
           transform(bytes, controller) {
             // Simulate a file-backed source becoming different after preflight.
-            if (changed && !streamed) {
+            if (fault === "short" && !streamed) bytes = bytes.subarray(1);
+            if (fault === "changed" && !streamed) {
               bytes = bytes.slice();
               bytes[0] ^= 1;
             }
@@ -61,7 +72,14 @@ async function exercise(mode, interrupt, changed = false) {
   }
   const files = rows.map(({ name, bytes }) => ({ name, blob: new Probe([bytes]) }));
   async function write() {
-    if (mode === "descriptor") return streamZip64(files, async () => sink, signal);
+    if (mode === "descriptor" || mode === "guarded")
+      return streamZip64(
+        files,
+        async () => sink,
+        signal,
+        undefined,
+        mode === "guarded" ? "java" : "descriptor",
+      );
     const writer = new ZipWriter(sink, {
       level: 0,
       zip64: true,
@@ -79,8 +97,6 @@ async function exercise(mode, interrupt, changed = false) {
             const bytes = new Uint8Array(await blob.slice(start, start + step).arrayBuffer());
             assert.equal(bytes.length, Math.min(step, blob.size - start));
             crc = crc32(bytes, crc);
-            preflight += bytes.length;
-            if (interrupt === "preflight") stop.abort();
           }
           Object.assign(options, {
             passThrough: true,
@@ -111,16 +127,27 @@ async function exercise(mode, interrupt, changed = false) {
     console.log("PASS cancelled", mode, interrupt, { preflight, streamed });
     return;
   }
+  if (mode === "guarded" && fault) {
+    await assert.rejects(write(), /Source changed after preflight/);
+    assert.ok(aborted && !closed);
+    assert.equal(preflight, size);
+    assert.equal(streamed, fault === "short" ? size - 1 : size);
+    console.log("PASS guarded stopped before the next file on a", fault, "second read.");
+    return;
+  }
   await write();
   assert.ok(closed && !aborted);
-  assert.equal(firstWrite, mode === "buffered" ? size : 0);
+  assert.deepEqual(firstWrite, {
+    preflight: twoPass ? size : 0,
+    streamed: mode === "buffered" ? size : 0,
+  });
   assert.equal(streamed, size * rows.length);
-  assert.equal(preflight, mode === "preflight" ? size * rows.length : 0);
+  assert.equal(preflight, twoPass ? size * rows.length : 0);
   const data = Buffer.concat(chunks);
   assert.equal(Boolean(data.readUInt16LE(6) & 8), mode === "descriptor");
   assert.equal(data.readUInt16LE(8), 0);
   assert.ok(data.includes(Buffer.from("504b0606", "hex")));
-  if (changed) {
+  if (fault) {
     await assert.rejects(JSZip.loadAsync(data, { checkCRC32: true }), /CRC32 mismatch/);
     console.log(
       "LIMIT preflight accepted a changed second read. Independent CRC check rejected the output.",
@@ -128,18 +155,28 @@ async function exercise(mode, interrupt, changed = false) {
     return;
   }
   await JSZip.loadAsync(data, { checkCRC32: true });
+  const entries = await archiveFiles(new File([data], "Synthetic.zip"));
+  assert.deepEqual(
+    entries.map((entry) => entry.webkitRelativePath),
+    rows.map((row) => "Synthetic/" + row.name),
+  );
+  for (const [i, entry] of entries.entries())
+    assert.deepEqual(Buffer.from(await entry.arrayBuffer()), rows[i].bytes);
   console.log("PASS", mode, { preflight, streamed, firstWrite, bytes: data.length });
   return data;
 }
 
 const root = await mkdtemp(join(tmpdir(), "vitrine-stream-"));
 try {
-  for (const mode of ["descriptor", "buffered", "preflight"]) {
+  for (const mode of ["descriptor", "buffered", "preflight", "guarded"]) {
     await writeFile(join(root, mode + ".zip"), await exercise(mode));
     await exercise(mode, "output");
   }
-  await exercise("preflight", "preflight");
-  await exercise("preflight", undefined, true);
+  for (const mode of ["preflight", "guarded"]) {
+    await exercise(mode, "preflight");
+    await exercise(mode, undefined, "changed");
+  }
+  await exercise("guarded", undefined, "short");
   const classic = await zipStored(
     rows.map(({ name, bytes }) => ({ name, blob: new Blob([bytes]) })),
   );
@@ -162,7 +199,7 @@ class Readers {
   }
   public static void main(String[] args) throws Exception {
     var expected = Arrays.asList(args);
-    for(String mode : List.of("descriptor","buffered","preflight","classic")) {
+    for(String mode : List.of("descriptor","buffered","preflight","guarded","classic")) {
       var file = mode+".zip";
       var got = new ArrayList<String>();
       try(var zip = new ZipFile(file)) {

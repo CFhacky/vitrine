@@ -1,23 +1,23 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import test from "node:test";
-import { createOcrDecoder } from "./ocr-decode.ts";
+import { createBitmapDecoder } from "./ocr-decode.ts";
 
 const page = new Blob(["synthetic"]);
 
-function fixture() {
+function fixture(timeoutMs?: number) {
   const events: string[] = [];
   let release!: () => void;
   let fail!: () => void;
   let id = 0;
-  const decode = createOcrDecoder(() => {
+  const decode = createBitmapDecoder(() => {
     const n = ++id;
     events.push("start " + n);
     return new Promise<ImageBitmap>((resolve, reject) => {
       release = () => resolve({ width: 1, height: 1, close: () => events.push("close " + n) });
       fail = () => reject(new DOMException("unreadable", "InvalidStateError"));
     });
-  });
+  }, timeoutMs);
   return { decode, events, release: () => release(), fail: () => fail() };
 }
 
@@ -76,5 +76,24 @@ test("a late decode failure cannot replace cancellation or strand a waiter", asy
   assert.deepEqual(events, ["start 1", "start 2"]);
   release();
   (await retry).close();
+  assert.equal(events.at(-1), "close 2");
+});
+
+test("visual timeouts release both callers but reserve the physical decode until it settles", async () => {
+  const { decode, release, events } = fixture(1);
+  const { signal } = new AbortController();
+  await Promise.all([
+    assert.rejects(decode(page, signal), { name: "TimeoutError" }),
+    assert.rejects(decode(page, signal), { name: "TimeoutError" }),
+  ]);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+  assert.deepEqual(events, ["start 1"]);
+  const retry = decode(page, signal);
+  release();
+  await Promise.resolve();
+  assert.deepEqual(events, ["start 1", "close 1", "start 2"]);
+  release();
+  (await retry).close();
+  assert.equal(getEventListeners(signal, "abort").length, 0);
   assert.equal(events.at(-1), "close 2");
 });

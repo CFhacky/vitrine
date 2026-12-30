@@ -1,10 +1,12 @@
 import { createRoot } from "react-dom/client";
 import { OfflineReaderView } from "../src/desktop/offline-reader-view.tsx";
 
-const root = createRoot(document.getElementById("app"));
+const mount = document.getElementById("app");
+const root = createRoot(mount);
 root.render(
   <OfflineReaderView
     pages={window.fixturePages}
+    trial={mount.hasAttribute("data-trial")}
     initialOrdinal={window.fixtureStart}
     progressUnavailable={window.fixtureReadOnly}
     onShown={window.fixtureShown}

@@ -104,7 +104,7 @@ try {
     join(dir, "index.html"),
     `<!doctype html><html lang="en"><head>
     <meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:">
-    <title>Vitrine · Offline preview · ${trial ? "Persistent trial" : "Temporary session"}</title></head><body><main id="app"></main><script src="reader.js"></script></body></html>`,
+    <title>Vitrine · Offline preview · ${trial ? "Persistent trial" : "Temporary session"}</title></head><body><main id="app"${trial ? " data-trial" : ""}></main><script src="reader.js"></script></body></html>`,
   );
   await writeFile(
     join(dir, "preload.cjs"),
