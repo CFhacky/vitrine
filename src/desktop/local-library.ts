@@ -67,6 +67,18 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
 
 async function persist(root: string, digest: string, bytes: Uint8Array, signal?: AbortSignal) {
   const path = join(root, digest);
+  // Reconciliation can revisit every page. Verify an existing object without
+  // staging another full copy. Missing objects can be rebuilt from the source.
+  async function verifyObject() {
+    const stored = await readRegular(root, digest, signal);
+    if (sha(stored.bytes) !== digest) throw Error("Stored object checksum mismatch.");
+    return stored.info;
+  }
+  try {
+    return await verifyObject();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const temp = join(root, ".incoming-" + randomUUID());
   const handle = await open(temp, "wx", 0o600);
   try {
@@ -84,11 +96,11 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-    if (sha((await readRegular(root, digest, signal)).bytes) !== digest)
-      throw Error("Stored object checksum mismatch.");
   } finally {
     await unlink(temp);
   }
+  // Removing the staging link can change ctime. Capture metadata afterwards.
+  return verifyObject();
 }
 
 const latestRows =
@@ -264,6 +276,7 @@ export async function openLocalLibrary(directory: string, source?: string) {
       const priorRevisions = new Map(names.map((name) => [name, latest.get(name)?.revision]));
       const pending: Entry[] = [];
       const scanned = new Map<string, Stats>();
+      const managed = new Map<string, Stats>();
       for (const name of names) {
         signal?.throwIfAborted();
         const { bytes, info } = await readRegular(source, name, signal);
@@ -278,7 +291,8 @@ export async function openLocalLibrary(directory: string, source?: string) {
         )
           throw Error("Unsupported or oversized image.");
         const digest = sha(bytes);
-        if (mode === "copy") await persist(objects, digest, bytes, signal);
+        if (mode === "copy" && !managed.has(digest))
+          managed.set(digest, await persist(objects, digest, bytes, signal));
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
         progress?.(pending.length);
       }
@@ -298,6 +312,11 @@ export async function openLocalLibrary(directory: string, source?: string) {
         // BEGIN IMMEDIATE can wait for another writer. Revalidate after that
         // wait for both copies and references. Only bounded metadata checks
         // run inside this transaction, never asynchronous reads or hashing.
+        for (const [digest, info] of managed) {
+          const current = lstatSync(join(objects, digest), { throwIfNoEntry: false });
+          if (!current || !sameFile(info, current))
+            throw Error("Stored object changed during import. Retry the batch.");
+        }
         for (const [name, info] of scanned) {
           const current = lstatSync(join(source, name), { throwIfNoEntry: false });
           if (!current || !sameFile(info, current))

@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowDown, ArrowUp, ListOrdered, X } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { Chapter, Series } from "@/lib/library";
 import { PROGRESS_KEY } from "@/lib/progress";
 import { withImportAccess } from "@/lib/restore-recovery";
@@ -25,7 +25,12 @@ export function ReadLater(props: Props) {
   const [open, setOpen] = useState(false);
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
-      <Dialog.Trigger data-library-anchor="read-later" className="vs-trigger" aria-label="Read later" title="Read later">
+      <Dialog.Trigger
+        data-library-anchor="read-later"
+        className="vs-trigger"
+        aria-label="Read later"
+        title="Read later"
+      >
         <ListOrdered size={19} />
         <span>Read later</span>
       </Dialog.Trigger>
@@ -71,6 +76,37 @@ function List({ series, selected, visibleId, onRead }: Props) {
   const [choice, setChoice] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const list = useRef<HTMLOListElement>(null);
+  const picker = useRef<HTMLSelectElement>(null);
+  const pending = useRef<{ button: HTMLButtonElement; row: number } | null>(null);
+  useLayoutEffect(() => {
+    if (busy || !pending.current) return;
+    const { button, row } = pending.current;
+    pending.current = null;
+    // Disabling a focused button during the write can drop focus to the body.
+    // Leave focus alone if the user navigated elsewhere while waiting.
+    const focused = document.activeElement;
+    if (
+      focused !== document.body &&
+      focused !== list.current?.closest(".vl-dialog") &&
+      focused !== button
+    )
+      return;
+    if (button.isConnected && !button.disabled) {
+      button.focus();
+      return;
+    }
+    const rows = list.current?.children;
+    const target = rows?.[Math.min(row, rows.length - 1)];
+    const reverse = button.isConnected
+      ? button.closest("li")?.querySelector<HTMLButtonElement>("[data-move]:enabled")
+      : null;
+    (
+      reverse ??
+      target?.querySelector<HTMLButtonElement>(".vl-open:enabled, [data-move]:enabled") ??
+      picker.current
+    )?.focus();
+  }, [busy, items]);
   if (!items)
     return (
       <p role="alert">Cannot read the list. Check browser storage or restore a trusted backup.</p>
@@ -89,9 +125,12 @@ function List({ series, selected, visibleId, onRead }: Props) {
       )
     : [];
 
-  async function save(after: ReadingSlot[], message: string) {
+  async function save(after: ReadingSlot[], message: string, row: number) {
     if (busy || !items) return;
     const before = items;
+    if (document.activeElement instanceof HTMLButtonElement) {
+      pending.current = { button: document.activeElement, row };
+    }
     setBusy(true);
     try {
       await withImportAccess(() =>
@@ -117,7 +156,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
     if (!items) return;
     const after = [...items];
     after.splice(index + offset, 0, ...after.splice(index, 1));
-    void save(after, "Moved to position " + (index + offset + 1) + ".");
+    void save(after, "Moved to position " + (index + offset + 1) + ".", index + offset);
   }
 
   return (
@@ -126,6 +165,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
         <label>
           Series
           <select
+            ref={picker}
             value={active?.shelfId}
             onChange={(e) => {
               setShelf(e.target.value);
@@ -157,7 +197,11 @@ function List({ series, selected, visibleId, onRead }: Props) {
         <Button
           disabled={!chapter || busy}
           onClick={() =>
-            void save([...items, readingSlot(active, chapter)], "Added " + chapter.label + ".")
+            void save(
+              [...items, readingSlot(active, chapter)],
+              "Added " + chapter.label + ".",
+              items.length,
+            )
           }
         >
           Add chapter
@@ -167,7 +211,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
         <Button
           tone="quiet"
           disabled={busy}
-          onClick={() => void save([...items, ...bulk], "Added selected chapters.")}
+          onClick={() => void save([...items, ...bulk], "Added selected chapters.", items.length)}
         >
           Add selected chapters ({bulk.length})
         </Button>
@@ -180,7 +224,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
           Remove and add them again after checking the library.
         </p>
       )}
-      <ol>
+      <ol ref={list}>
         {rows.map(({ entry, current }, index) => {
           const name =
             (current?.series.name ?? entry.series) +
@@ -203,6 +247,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
               <div>
                 <button
                   disabled={busy || index === 0}
+                  data-move=""
                   aria-label={"Move " + name + " up"}
                   onClick={() => move(index, -1)}
                 >
@@ -210,6 +255,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
                 </button>
                 <button
                   disabled={busy || index === rows.length - 1}
+                  data-move=""
                   aria-label={"Move " + name + " down"}
                   onClick={() => move(index, 1)}
                 >
@@ -222,6 +268,7 @@ function List({ series, selected, visibleId, onRead }: Props) {
                     void save(
                       items.filter((item) => item !== entry),
                       "Removed from the list. Files kept.",
+                      index,
                     )
                   }
                 >

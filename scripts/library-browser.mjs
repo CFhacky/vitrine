@@ -1,5 +1,6 @@
 // Run from the repository root after npm ci: node scripts/library-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+import { execFileSync } from "node:child_process";
 import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
@@ -601,11 +602,14 @@ try {
     window.showSaveFilePicker = async () => { throw new Error("Use download"); };
   });
   const { PDFDocument } = await import("pdf-lib");
-  async function readStudioPdf() {
+  // Optional external-reader pass. Requires Python 3 with PyMuPDF.
+  const checkMuPDF = process.argv.includes("--mupdf");
+  async function readStudioPdf(layout) {
     const [pdf] = await Promise.all([
       restored.waitForEvent("download"),
       button(restored, "Export PDF").click(),
     ]);
+    if (checkMuPDF) await pdf.saveAs(join(dir, layout + ".pdf"));
     return PDFDocument.load(await readFile(await pdf.path()));
   }
   await button(restored, "Check pages").click();
@@ -660,7 +664,7 @@ try {
   restored.off("download",unexpectedDownload);
   console.log("PASS cancellation during PDF encoding with no download, state change or history entry.");
   await button(restored,"Studio").click();
-  const printed = await readStudioPdf();
+  const printed = await readStudioPdf("letter");
   assert.equal(printed.getPageCount(), 14);
   for (const sheet of printed.getPages())
     assert.deepEqual(sheet.getSize(), { width: 792, height: 612 });
@@ -668,7 +672,7 @@ try {
   await button(restored, "Studio").click();
   await restored.getByLabel("PDF paper").selectOption("image");
   await button(restored, "Save volume").click();
-  const doc = await readStudioPdf();
+  const doc = await readStudioPdf("image");
   assert.deepEqual(doc.getPages().map(page => page.getWidth()),
     [1600,243,241,242,244,245,246,241,242,243,244,245,340,1600]);
   assert.equal(doc.getPage(12).getHeight(), 240);
@@ -726,6 +730,7 @@ try {
     restored.getByRole("link", {name:"Save CBZ"}).click(),
   ]);
   await button(restored, "Close save dialog").click();
+  if (checkMuPDF) await pairCbz.saveAs(join(dir, "spread.cbz"));
   const spreadZip = await JSZip.loadAsync(await readFile(await pairCbz.path()));
   const paired = JSON.parse(await spreadZip.file(/manifest\.json$/)[0].async("string"));
   const spreadPage = paired.chapters[0].pages[1];
@@ -750,7 +755,7 @@ try {
   await restored.evaluate(() => {
     window.showSaveFilePicker = async () => { throw new Error("Use download"); };
   });
-  const joinedPdf = await readStudioPdf();
+  const joinedPdf = await readStudioPdf("spread");
   assert.equal(joinedPdf.getPageCount(),13);
   assert.equal(joinedPdf.getPage(1).getWidth(),483);
   await button(restored, "Studio").click();
@@ -821,8 +826,13 @@ try {
   await restored.evaluate(() => {
     window.showSaveFilePicker = async () => { throw new Error("Use download"); };
   });
-  const duplex = await readStudioPdf();
+  const duplex = await readStudioPdf("duplex");
   assert.equal(duplex.getPageCount(),14);
+  if (checkMuPDF) {
+    execFileSync(process.platform === "win32" ? "python" : "python3", [
+      join(root, "scripts", "studio-reader.py"), dir,
+    ], { stdio: "inherit" });
+  }
   for (const sheet of duplex.getPages())
     assert.deepEqual(sheet.getSize(),{width:419.53,height:595.28});
   console.log("PASS 320px A5 settings, right binding and extra 15 mm gutter after reload, 14 physical PDF sheets.");

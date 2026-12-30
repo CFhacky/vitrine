@@ -74,3 +74,64 @@ test("reject unsafe, duplicate and truncated ZIP directories before selecting ch
     /intact/,
   );
 });
+
+test("refuse directory counts that silently omit a page", async () => {
+  const zip = new JSZip();
+  zip.file("1.png", png);
+  zip.file("2.png", png);
+  const bytes = await zip.generateAsync({ type: "nodebuffer" });
+  const trailer = bytes.length - 22;
+  bytes.writeUInt16LE(1, trailer + 8);
+  bytes.writeUInt16LE(1, trailer + 10);
+  await assert.rejects(
+    archiveFiles(new File([new Uint8Array(bytes)], "partial.cbz")),
+    /ambiguous/i,
+  );
+});
+
+test("check the local filename and streamed descriptor only when a page is selected", async () => {
+  const zip = new JSZip();
+  zip.file("1.png", png);
+  zip.file("2.png", png);
+  for (const field of ["filename", "descriptor"]) {
+    const bytes = await zip.generateAsync({ type: "nodebuffer", streamFiles: true });
+    const offset =
+      field === "filename"
+        ? bytes.indexOf("2.png")
+        : bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 7, 8])) + 4;
+    assert.ok(offset > 4);
+    bytes[offset] ^= 1;
+    const [first, last] = await archiveFiles(new File([new Uint8Array(bytes)], "streamed.cbz"));
+    // Preview followed by a second read for the import must remain possible.
+    for (let i = 0; i < 2; i++) assert.deepEqual(Buffer.from(await first.arrayBuffer()), png);
+    await assert.rejects(last.arrayBuffer(), /ambiguous/i, field);
+  }
+});
+
+test("read streamed ZIP64 Unicode pages by their original order after a preview", async () => {
+  const names = ["章/é 1.png", "章/水 2.png"];
+  const chunks: BlobPart[] = [];
+  await streamZip64(
+    {
+      length: names.length,
+      async *produce() {
+        for (const name of names) yield { name, blob: new Blob([png]) };
+      },
+    },
+    async () =>
+      new WritableStream({
+        write(chunk) {
+          chunks.push(new Uint8Array(chunk));
+        },
+      }),
+    new AbortController().signal,
+  );
+  const files = await archiveFiles(new File(chunks, "本.cbz"));
+  assert.deepEqual(
+    files.map((f) => f.webkitRelativePath),
+    names.map((path) => "本/" + path),
+  );
+  for (const f of [files[1], ...files]) {
+    assert.deepEqual(Buffer.from(await f.arrayBuffer()), png);
+  }
+});

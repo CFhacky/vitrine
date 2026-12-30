@@ -51,7 +51,11 @@ export async function archiveFiles(file: File): Promise<FolderFile[]> {
   const { ZipReader, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
   const reader = new ZipReader(new BlobReader(file), {
     useWebWorkers: false,
-    checkSignature: true,
+    // Refuse ambiguous directories before preview. On extraction also compare
+    // the local name and streamed descriptor against the selected entry.
+    strictness: "strict",
+    checkOverlappingEntry: true,
+    checkCrc32: true,
   });
   const entries = await reader.getEntries();
   if (entries.length !== count) throw Error("Inconsistent archive directory.");

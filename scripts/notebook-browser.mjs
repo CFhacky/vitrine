@@ -684,8 +684,21 @@ try {
   await books.selectOption("s1");
   await listClick("Add chapter");
   await listDialog.getByText("Added Chapter 1.").waitFor();
-  await listClick("Move Ash & Iron · Chapter 1 up");
+  const assertListFocus = async (control) => {
+    assert.ok(await control.evaluate(el=>el===document.activeElement),
+      "Lost reading list focus to "+await queued.evaluate(()=>document.activeElement?.outerHTML.slice(0,120)));
+  };
+  const moveUp = button(queued, "Move Ash & Iron · Chapter 1 up");
+  const moveDown = button(queued, "Move Ash & Iron · Chapter 1 down");
+  await moveUp.press("Enter");
   await listDialog.getByText("Moved to position 1.").waitFor();
+  await assertListFocus(moveDown);
+  await queued.keyboard.press("Space");
+  await listDialog.getByText("Moved to position 2.").waitFor();
+  await assertListFocus(moveUp);
+  await queued.keyboard.press("Enter");
+  await listDialog.getByText("Moved to position 1.").waitFor();
+  await assertListFocus(moveDown);
   assert.ok(await listDialog.evaluate(el=>el.scrollWidth <= el.clientWidth));
   await queued.reload();
   await listClick("Read later");
@@ -702,30 +715,59 @@ try {
   await listClick("Library");
   await queued.context().setOffline(false);
   await listClick("Read later");
-  await listClick("Remove The Blue Orchard · Chapter 2");
+  await button(queued, "Remove The Blue Orchard · Chapter 2").press("Enter");
   await listDialog.getByText("Removed from the list. Files kept.").waitFor();
   assert.equal(await listDialog.locator(".vl-open").count(),1);
+  await assertListFocus(first);
   await listClick("Close reading list");
   await listClick("List view");
   await button(queued,"Select Chapter 3").first().click();
   await button(queued,"Select Chapter 4").first().click();
   await listClick("Read later");
-  await listClick("Add selected chapters (2)");
+  await button(queued,"Add selected chapters (2)").press("Space");
   await listDialog.getByText("Added selected chapters.").waitFor();
+  await assertListFocus(listDialog.locator(".vl-open").nth(1));
   assert.equal(await listDialog.locator(".vl-open").count(),3);
   await queued.evaluate(()=>{
     const state=JSON.parse(localStorage.getItem("vitrine-progress"));
     state.readLater.reverse();
     localStorage.setItem("vitrine-progress",JSON.stringify(state));
   });
-  await listClick("Remove Ash & Iron · Chapter 1");
+  await button(queued, "Remove Ash & Iron · Chapter 1").press("Enter");
   await listDialog.getByText(/list changed in another tab/).waitFor();
+  await assertListFocus(button(queued, "Remove Ash & Iron · Chapter 1"));
   await listClick("Close reading list");
   await listClick("Read later");
   assert.match(await first.textContent(),/Chapter 4/);
   assert.equal(await listDialog.locator(".vl-open").count(),3);
+  const rowMove = listDialog.locator("li").first().getByRole("button",{name:/ down$/});
+  await rowMove.press("Enter");
+  await listDialog.getByText("Moved to position 2.").waitFor();
+  await assertListFocus(listDialog.locator("li").nth(1).getByRole("button",{name:/ down$/}));
+  // Hold a real save lock while focus moves away. Completing the queued
+  // write must not steal focus back from the picker.
+  await queued.evaluate(()=>new Promise(resolve=>{
+    void navigator.locks.request("vitrine-read-later",()=>new Promise(release=>{
+      window.releaseQueue = release;
+      resolve();
+    }));
+  }));
+  const removeFirst = listDialog.locator("li").first().getByRole("button",{name:/^Remove /});
+  await removeFirst.press("Enter");
+  await listDialog.getByText("Saving…").waitFor();
+  await books.focus();
+  await queued.evaluate(()=>window.releaseQueue());
+  await listDialog.getByText("Removed from the list. Files kept.").waitFor();
+  await assertListFocus(books);
+  await removeFirst.press("Enter");
+  await listDialog.locator("li").nth(1).waitFor({state:"detached"});
+  await assertListFocus(first);
+  await removeFirst.press("Enter");
+  await listDialog.locator("li").first().waitFor({state:"detached"});
+  await assertListFocus(books);
   await listClick("Close reading list");
   assert.deepEqual(errors,[]);
+  console.log("PASS Read later keyboard focus across reorders, removal, batch addition, stale edits and delayed writes at 320 px.");
   console.log("PASS offline Read later, cross-series order, back navigation, restart, removal and batch selection.");
 
 } finally {
