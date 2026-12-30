@@ -329,3 +329,45 @@ test("folder and CBZ reject the same normalized path before choosing either copy
   const bytes = await archive.generateAsync({ type: "blob" });
   await assert.rejects(readBook(new File([bytes], "test.cbz")), /duplicate archive path/);
 });
+
+test("ComicInfo keeps multilingual text and replaces only characters forbidden in XML 1.0", async () => {
+  const series = '星 & <الفجر> "夜" 𠮷 🌙';
+  const xml = comicInfo({
+    series: series + "\0\u0008\u000b\ud800\ufffe\uffff",
+    title: "第１２話\t\n\r\u001f",
+    web: "https://example.org/?a=1&b=2",
+    number: 12,
+    pageCount: 1,
+    pageWidth: 1,
+    pageHeight: 1,
+  });
+  assert.ok(xml.includes("<Title>第１２話\t\n\r�</Title>"));
+  assert.ok(xml.includes("a=1&amp;b=2"));
+  const zip = await cbzStored([
+    { name: "巻/第１２話/0001.png", blob: page },
+    { name: "巻/第１２話/ComicInfo.xml", blob: new Blob([xml]) },
+  ]);
+  const book = await readBook(new File([zip], "series.cbz"));
+  assert.equal(book.title, series + "�".repeat(6));
+  assert.equal(book.pages[0].title, "Chapter 12 Page 1");
+  assert.deepEqual(Buffer.from(await book.pages[0].blob.arrayBuffer()), png);
+});
+
+test("explicit local chapter labels share stable IDs with equivalent numbered imports", async () => {
+  const plan = await planFolder([fileAt("Volume/Chapter 12/0001.png")]);
+  const chapter = plan.series[0].chapters[0];
+  const [original] = await prepareFolder(plan);
+  for (const label of ["第１２話", "第12章", "第12话", "제 12화", "الفصل ١٢", "الفصل ۱۲"]) {
+    chapter.label = label;
+    const [edited] = await prepareFolder(plan);
+    assert.equal(edited.pages[0].imageUrl, original.pages[0].imageUrl);
+    assert.equal(edited.pages[0].title, "Chapter 12 Page 1");
+  }
+  for (const label of ["作品2025", "第①章", "第12", "الفصل 1.2", "제 12화 3"]) {
+    chapter.label = label;
+    assert.throws(() => folderSelection(plan), /different label/);
+  }
+  const duplicate = await planFolder([fileAt("Volume/Chapter 12/1.png"), fileAt("Volume/Chapter 13/2.png")]);
+  duplicate.series[0].chapters[1].label = "第１２話";
+  assert.throws(() => folderSelection(duplicate), /different label/);
+});

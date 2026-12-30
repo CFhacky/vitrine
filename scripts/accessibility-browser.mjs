@@ -504,7 +504,31 @@ async function run() {
   await modal("Check pages", "Check volume pages");
   await modal("Export history", "Export history");
   await button(p, "Arrange pages in Chapter 1").click();
-  await button(p, "Page 3, original 3").click();
+  await p.setViewportSize({ width: 320, height: 240 });
+  const visibleCommand = async (name) => {
+    await focused(name);
+    await p.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    ));
+    assert(await button(p, name).evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }), name + " moved out of view");
+  };
+  await button(p, "Page 3, original 3").press("Enter");
+  await button(p, "Earlier").press("Enter");
+  await visibleCommand("Earlier");
+  await p.keyboard.press("Enter");
+  await focused("Page 1, original 3");
+  await button(p, "Undo").press("Enter");
+  await visibleCommand("Undo");
+  await p.keyboard.press("Enter");
+  await focused("Page 3, original 3");
+  await p.getByRole("spinbutton", { name: "Position" }).fill("6");
+  await button(p, "Move").press("Enter");
+  await focused("Page 6, original 3");
+  await button(p, "Undo").press("Enter");
+  await focused("Page 3, original 3");
   // Grid tracks can shrink below their images without overflowing the
   // viewport. Check the actual labels and wrapping controls, even offscreen.
   for (const [width, height] of [

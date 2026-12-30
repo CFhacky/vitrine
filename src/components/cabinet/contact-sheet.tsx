@@ -1,7 +1,7 @@
 import { revealDialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowLeft, ArrowRight, RotateCcw, RotateCw, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter } from "@/lib/library";
 import { validSpreads, type Spread } from "@/lib/volume-spreads";
@@ -96,11 +96,33 @@ function PageEditor({ source, chapter, available, project, apply }: Props) {
   const selectedPair = pairFor(selected);
   const canJoin = !!ids[index + 1] && !pairFor(ids[index + 1]);
   const selectedButton = useRef<HTMLButtonElement>(null);
+  const command = useRef<Element | null>(null);
+  // Repeated commands keep focus until the action disappears or reaches
+  // its limit. At that point, continue on the page the user was editing.
+  function rememberCommand() {
+    const active = document.activeElement;
+    const sheet = selectedButton.current?.closest(".vs-sheet");
+    command.current = sheet && active?.closest(".vs-window") === sheet ? active : null;
+  }
+  useLayoutEffect(() => {
+    const previous = command.current;
+    command.current = null;
+    if (!previous || (previous.isConnected && !previous.matches(":disabled"))) return;
+    if (document.activeElement === previous || document.activeElement === document.body)
+      selectedButton.current?.focus();
+  });
   useEffect(() => {
-    selectedButton.current?.scrollIntoView({ block: "nearest" });
+    // On short screens the tools and thumbnails cannot both fit. Keep a
+    // repeatable command in view while the keyboard user still has focus.
+    const active = document.activeElement;
+    const page = selectedButton.current;
+    if (page && active && page.closest(".vs-sheet")?.contains(active))
+      active.scrollIntoView({ block: "nearest" });
+    else page?.scrollIntoView({ block: "nearest" });
   }, [index]);
 
   function select(id: string) {
+    if (id !== selected) rememberCommand();
     setWarning("");
     setSelected(id);
     setTarget("");
@@ -118,6 +140,7 @@ function PageEditor({ source, chapter, available, project, apply }: Props) {
     }
     setWarning("");
     if (next === ids && turns === rotations && trims === crops && joins === pairs) return;
+    rememberCommand();
     setHistory([...history.slice(-19), { ids, rotations, crops, pairs, placements, selected }]);
     setPlacements(changes);
     setPairs(joins);
@@ -369,6 +392,7 @@ function PageEditor({ source, chapter, available, project, apply }: Props) {
           tone="quiet"
           disabled={!history.length}
           onClick={() => {
+            rememberCommand();
             setIds(history[history.length - 1].ids);
             setSelected(history[history.length - 1].selected);
             setPlacements(history[history.length - 1].placements);

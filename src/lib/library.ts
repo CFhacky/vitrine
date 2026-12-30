@@ -296,7 +296,10 @@ function escapeXml(value: string): string {
   const lt = ["&", "lt;"].join("");
   const gt = ["&", "gt;"].join("");
   const quot = ["&", "quot;"].join("");
-  return value.replaceAll("&", amp).replaceAll("<", lt).replaceAll(">", gt).replaceAll('"', quot);
+  // XML 1.0 excludes most C0 controls, unpaired surrogates, U+FFFE and U+FFFF.
+  // Keep valid supplementary characters intact, including non-BMP names.
+  return value.replace(/[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, "�")
+    .replaceAll("&", amp).replaceAll("<", lt).replaceAll(">", gt).replaceAll('"', quot);
 }
 
 export function comicInfo(input: {

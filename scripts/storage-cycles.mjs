@@ -54,22 +54,43 @@ export async function checkStorage(tab, cycle, count) {
       const { shelves, pages, issues } = await api.readRawCabinet();
       if (issues.length || pages.length !== 24) throw Error("Unexpected cabinet inventory");
       const ids = expected.map(([id]) => id);
+      const tagLimit = 12;
       for (const page of pages) {
         const [id, hash] = expected[page.order];
         if (id !== page.id || hash !== page.sourceDigest || hash !== (await digest(page.blob)))
           throw Error("Original changed at " + page.order);
-        if (page.tags.length !== cycle || page.tags.some((tag, i) => tag !== "run-" + i))
+        if (page.tags.length !== Math.min(cycle, tagLimit) || page.tags.some((tag, i) => tag !== "run-" + i))
           throw Error("Lost tag at " + page.order);
         const bitmap = await createImageBitmap(page.blob);
         if (bitmap.width !== 512 || bitmap.height !== 512) throw Error("Image dimensions changed");
         bitmap.close();
       }
       const copy = { shelves, pages, journal: await api.readImportArchive(), preferences: {} };
-      const full = await api.encodeBackup(copy);
-      if (cycle < count) await api.tagPieces(ids, "run-" + cycle);
+      // Alternate the direct API with the panel's abortable reader. Interrupt
+      // after a different original at each restart, then retry the same copy.
+      const controller = new AbortController();
+      const reason = new Error("Stop export");
+      const stopAt = 1 + (cycle % pages.length);
+      const progress = [];
+      try {
+        await api.encodeBackup(copy, undefined, {
+          signal: controller.signal,
+          onProgress({ completed }) {
+            progress.push(completed);
+            if (completed === stopAt) controller.abort(reason);
+          },
+        });
+        throw Error("Export completed after Stop");
+      } catch (err) {
+        if (err !== reason || progress.length !== stopAt + 1 || progress.at(-1) !== stopAt)
+          throw err;
+      }
+      const options = cycle % 2 ? {} : { signal: new AbortController().signal };
+      const full = await api.encodeBackup(copy, undefined, options);
+      if (cycle < Math.min(count, tagLimit)) await api.tagPieces(ids, "run-" + cycle);
       const next = await api.readRawCabinet();
-      const delta = await api.encodeBackup({ ...copy, pages: next.pages }, full);
-      const read = await api.decodeBackup(delta, full);
+      const delta = await api.encodeBackup({ ...copy, pages: next.pages }, full, options);
+      const read = await api.decodeBackup(delta, full, options);
       if (read.pages.length !== 24 || delta.size >= full.size)
         throw Error("Unexpected delta inventory");
       for (const page of read.pages) {
@@ -77,11 +98,11 @@ export async function checkStorage(tab, cycle, count) {
         if (
           id !== page.id ||
           hash !== (await digest(page.blob)) ||
-          page.tags.length !== Math.min(cycle + 1, count)
+          page.tags.length !== Math.min(cycle + 1, count, tagLimit)
         )
           throw Error("Incorrect delta round trip at " + page.order);
       }
-      return { pages: pages.length, full: full.size, delta: delta.size };
+      return { stopped: stopAt, pages: pages.length, full: full.size, delta: delta.size };
     },
     { cycle, count },
   );

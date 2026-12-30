@@ -219,3 +219,36 @@ test("Stop releases a pending ZIP64 open, entry or directory, but never interrup
     }
   }
 });
+
+test("Stop releases a blocked Studio render and ignores its late result", async () => {
+  const controller = new AbortController();
+  let release!: () => void;
+  let cleanup!: () => void;
+  const render = new Promise<void>(resolve => { release = resolve; });
+  const cleaned = new Promise<void>(resolve => { cleanup = resolve; });
+  const log: string[] = [];
+  const plan = {
+    length: 1,
+    async *produce() {
+      try {
+        controller.abort();
+        await render;
+        yield files[0];
+      } finally {
+        cleanup();
+      }
+    },
+  };
+  try {
+    await assert.rejects(streamZip64(plan, async () => new WritableStream({
+      write() { log.push("write"); },
+      close() { log.push("close"); },
+      abort() { log.push("abort"); },
+    }), controller.signal, () => log.push("progress")), { name: "AbortError" });
+    assert.deepEqual(log, ["abort"]);
+  } finally {
+    release();
+  }
+  await cleaned;
+  assert.deepEqual(log, ["abort"]);
+});

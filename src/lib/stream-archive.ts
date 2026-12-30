@@ -25,12 +25,31 @@ function checkName(name: string, seen: Set<string>) {
 export async function* checkedArchive(plan: ArchivePlan, signal: AbortSignal) {
   signal.throwIfAborted();
   const names = new Set<string>();
-  for await (const file of plan.produce(signal)) {
-    signal.throwIfAborted();
-    checkName(file.name, names);
-    if (names.size > plan.length) throw new ExportIssue("Unexpected extra archive files.");
-    yield file;
-    signal.throwIfAborted();
+  const source = plan.produce(signal)[Symbol.asyncIterator]();
+  let finished = false;
+  let pending = false;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      pending = true;
+      const next = await stageExport(source.next(), signal);
+      pending = false;
+      signal.throwIfAborted();
+      if (next.done) {
+        finished = true;
+        break;
+      }
+      checkName(next.value.name, names);
+      if (names.size > plan.length) throw new ExportIssue("Unexpected extra archive files.");
+      yield next.value;
+    }
+  } finally {
+    // A canvas encoder cannot be interrupted. Its generator queues return()
+    // behind next(), so release the destination without waiting for pixels.
+    if (!finished && source.return) {
+      if (pending && signal.aborted) void source.return().catch(() => {});
+      else await source.return();
+    }
   }
   if (names.size !== plan.length) throw new ExportIssue("Missing archive files. Review this volume.");
 }

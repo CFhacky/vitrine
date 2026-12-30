@@ -1,6 +1,6 @@
 // VITRINE_BROWSER=chromium node scripts/profile-rollback.mjs <trusted-prior-v1-checkout>
 // Append --restore-with-current to test recovery with the current decoder
-// before opening the fresh v1 stores in both builds.
+// before writing fresh v1 stores with the prior build.
 // Supply the prior collector's src/lib in its original layout. Both clients run
 // on synthetic data using dependencies installed in the current checkout.
 import assert from "node:assert/strict";
@@ -37,7 +37,7 @@ async function bundle(source, current) {
       export {readImportArchive, saveJobs} from "@/lib/import-journal";
       export {recoverInterruptedRestore, restoreCabinetCopy} from "@/lib/restore-recovery";
       export {encodeBackup, decodeBackup} from "@/lib/backup";
-      ${current ? 'export {storageSession} from "@/lib/import-journal";' : ""}
+      ${current ? 'export {storageSession, UpgradeRequired, upgradeCopiedCabinet} from "@/lib/import-journal";' : ""}
     `,
     );
     const [{ output }] = await build({
@@ -85,8 +85,7 @@ async function boot(context, code) {
   await tab.evaluate(async () => {
     await window.api.recoverInterruptedRestore();
     await window.api.bootCabinet();
-    if (window.api.getCabinetSnapshot().error)
-      throw Error("Failed to open a compatible v1 cabinet");
+    if (window.api.getCabinetSnapshot().error) throw Error("Failed to open a compatible cabinet");
   });
   return tab;
 }
@@ -196,8 +195,28 @@ const v1 = {
   "vitrine-restore": [1, "plans"],
 };
 
-async function rejectUpgrade(context, version) {
-  for (const code of [legacy, current]) {
+const v2 = { ...v1, vitrine: [2, "pieces", "revision-text-v2", "shelves"] };
+
+async function upgradeCopy(context) {
+  const prompt = await open(context, current);
+  await prompt.evaluate(async () => {
+    const api = window.api;
+    await api.recoverInterruptedRestore();
+    await api.bootCabinet();
+    if (!(api.storageSession.reason instanceof api.UpgradeRequired))
+      throw Error("Expected explicit upgrade request");
+  });
+  assert.deepEqual(await versions(prompt), v1);
+  await prompt.evaluate(() => window.api.upgradeCopiedCabinet());
+  assert.deepEqual(await versions(prompt), v2);
+  await assert.rejects(prompt.evaluate(() => window.api.readRawCabinet()));
+  await prompt.close();
+  await rejectUpgrade(context, v2.vitrine, [legacy]);
+  return boot(context, current);
+}
+
+async function rejectUpgrade(context, expected, builds = [legacy, current]) {
+  for (const code of builds) {
     const page = await open(context, code);
     const outcome = await page.evaluate(async () => {
       await window.api.bootCabinet();
@@ -209,10 +228,7 @@ async function rejectUpgrade(context, version) {
       return [!!snapshot.error, snapshot.pieces.length, rejected];
     });
     assert.deepEqual(outcome, [true, 0, true]);
-    assert.deepEqual(
-      (await versions(page)).vitrine,
-      version === 2 ? [2, "pieces", "shelves", "trial"] : [3, "pieces", "shelves"],
-    );
+    assert.deepEqual((await versions(page)).vitrine, expected);
     await page.close();
   }
 }
@@ -222,7 +238,7 @@ async function rejectUpgrade(context, version) {
 // the old tab, then require the actual upgrade to complete.
 async function trialUpgrade(context, old, tab) {
   await tab.evaluate(() => {
-    const req = indexedDB.open("vitrine", 2);
+    const req = indexedDB.open("vitrine", 3);
     req.onblocked = () => {
       window.blocked = true;
     };
@@ -244,13 +260,13 @@ async function trialUpgrade(context, old, tab) {
   await tab.waitForFunction(() => window.upgraded || window.failed);
   assert.equal(await tab.evaluate(() => window.upgraded), true);
   await tab.close();
-  await rejectUpgrade(context, 2);
+  await rejectUpgrade(context, [3, "pieces", "revision-text-v2", "shelves", "trial"]);
   const admin = await context.newPage();
   await admin.goto(origin);
   await admin.evaluate(
     () =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open("vitrine", 3);
+        const req = indexedDB.open("vitrine", 4);
         req.onupgradeneeded = () => req.result.deleteObjectStore("trial");
         req.onerror = () => reject(req.error);
         req.onsuccess = () => {
@@ -260,9 +276,9 @@ async function trialUpgrade(context, old, tab) {
       }),
   );
   await admin.close();
-  await rejectUpgrade(context, 3);
+  await rejectUpgrade(context, [4, "pieces", "revision-text-v2", "shelves"]);
   console.log(
-    "PASS both v1 clients refused v2 and v3 even after trial store removal.",
+    "PASS both clients refused v3 and v4 even after trial store removal.",
     blocked
       ? "Observed a blocked upgrade."
       : "No blocked event observed before closing the prior tab.",
@@ -279,7 +295,7 @@ try {
   assert.equal(before.entries[0].sourceDigest, first.sourceDigest);
   await old.close();
 
-  const tab = await boot(source, current);
+  const tab = await upgradeCopy(source);
   assert.deepEqual(await inspect(tab), before);
   const second = await add(tab, 2);
   const both = await inspect(tab);
@@ -292,14 +308,9 @@ try {
   );
   assert.deepEqual(both.issues, []);
   assert.equal(both.theme, "archive");
-  old = await boot(source, legacy);
-  assert.deepEqual(await inspect(old), both);
-  await old.evaluate((id) => window.api.updatePiece(id, { notes: "legacy edit" }), second.id);
-  both.entries[1].notes = "legacy edit";
-  assert.deepEqual(await inspect(tab), both);
-  assert.deepEqual(await versions(tab), v1);
+  assert.deepEqual(await versions(tab), v2);
   console.log(
-    "PASS prior and current v1 writers retained both IDs, originals, OCR, journal and preferences through a legacy metadata edit.",
+    "PASS explicit upgrade retained v1 records, v2 added OCR, v1 refused the upgraded copy.",
   );
 
   const archive = await tab.evaluate(async () => {
@@ -310,27 +321,57 @@ try {
     await window.api.decodeBackup(full);
     return [...new Uint8Array(await full.arrayBuffer())];
   });
-  await trialUpgrade(source, old, tab);
+  await trialUpgrade(source, await boot(source, current), tab);
   await source.close();
 
   const fresh = await profile();
+  // A rollback creates new v1 storage. The current writer always creates
+  // v2, so run the selected decoder and pass the resulting copy to v1.
   const restore = await open(fresh, restoreWithCurrent ? current : legacy);
   await restore.evaluate(async (bytes) => {
-    const copy = await window.api.decodeBackup(new Blob([new Uint8Array(bytes)]));
-    await window.api.restoreCabinetCopy(copy, ["vitrine-theme"]);
+    window.copy = await window.api.decodeBackup(new Blob([new Uint8Array(bytes)]));
   }, archive);
+  if (restoreWithCurrent) await restore.addScriptTag({ content: legacy });
+  await restore.evaluate(() => window.api.restoreCabinetCopy(window.copy, ["vitrine-theme"]));
   await restore.close();
-  for (const code of [legacy, current]) {
-    const reopened = await boot(fresh, code);
-    assert.deepEqual(await inspect(reopened), both);
-    assert.deepEqual(await versions(reopened), v1);
-    await reopened.close();
-  }
+  old = await boot(fresh, legacy);
+  assert.deepEqual(await inspect(old), both);
+  assert.deepEqual(await versions(old), v1);
+  await old.evaluate((id) => window.api.updatePiece(id, { notes: "legacy edit" }), second.id);
+  both.entries[1].notes = "legacy edit";
+  assert.deepEqual(await inspect(old), both);
+  await old.close();
+  const reopened = await upgradeCopy(fresh);
+  assert.deepEqual(await inspect(reopened), both);
   await fresh.close();
-  assert.deepEqual(errors, []);
   console.log(
-    `PASS ${restoreWithCurrent ? "current" : "prior"} reader restored a verified current full backup to fresh v1 stores. Both builds reopened all persisted values.`,
+    `PASS ${restoreWithCurrent ? "current" : "prior"} decoder, v1 restore, legacy edit and explicit re-upgrade preserved both originals, OCR, journal and theme.`,
   );
+
+  // A different v2 layout must still fail, even though v2 is now supported.
+  const trial = await profile();
+  const seed = await boot(trial, legacy);
+  await add(seed, 1);
+  await seed.close();
+  const admin = await trial.newPage();
+  await admin.goto(origin);
+  await admin.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open("vitrine", 2);
+        req.onupgradeneeded = () => req.result.createObjectStore("trial");
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          req.result.close();
+          resolve();
+        };
+      }),
+  );
+  await admin.close();
+  await rejectUpgrade(trial, [2, "pieces", "shelves", "trial"]);
+  await trial.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS both clients refused the unrelated v2 trial schema.");
 } finally {
   await browser.close();
 }

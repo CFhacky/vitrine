@@ -153,6 +153,18 @@ export async function planFolder(
   };
 }
 
+// Only normalize an explicit preview label. Changing folder discovery or
+// stored keys would give earlier imports a new identity on the next scan.
+function selectedLabel(value: string) {
+  const known = chapterLabel(value);
+  if (known) return known;
+  // Fullwidth and both Arabic digit ranges start at a multiple of 16.
+  const text = value.trim().normalize("NFC")
+    .replace(/[０-９٠-٩۰-۹]/gu, digit => String(digit.charCodeAt(0) & 15));
+  const match = /^(?:第\s*(\d{1,5})\s*[話话章]|제\s*(\d{1,5})\s*화|الفصل\s+(\d{1,5}))$/u.exec(text);
+  return match ? chapterLabel("Chapter " + (match[1] ?? match[2] ?? match[3])) : null;
+}
+
 export function folderSelection(plan: FolderPlan) {
   const titles = new Set<string>();
   let count = 0,
@@ -168,7 +180,7 @@ export function folderSelection(plan: FolderPlan) {
     titles.add(name);
     const labels = new Set<string>();
     for (const ch of active) {
-      const label = chapterLabel(ch.label);
+      const label = selectedLabel(ch.label);
       if (!label || labels.has(label))
         throw Error(
           "Each selected chapter in a series needs a different label, such as Chapter 2 or Extra.",
@@ -204,7 +216,7 @@ export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onPr
     const pages: BookPage[] = [];
     for (const ch of group.chapters) {
       if (!ch.selected) continue;
-      const label = chapterLabel(ch.label)!;
+      const label = selectedLabel(ch.label)!;
       signal?.throwIfAborted();
       const archive = ch.files[0]?.archive;
       const position =

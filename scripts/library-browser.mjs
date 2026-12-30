@@ -380,6 +380,28 @@ try {
     await p.getByText(/Access denied.*browser permissions/).waitFor();
     assert.doesNotMatch(await p.getByRole("dialog").innerText(), /private-fixture/);
     await p.evaluate(() => {
+      window.lateFolderWrites = 0;
+      window.showDirectoryPicker = async () => ({
+        getDirectoryHandle(name) {
+          window.expectedFolder = name;
+          return new Promise(resolve => {
+            window.finishLookup = () => resolve({
+              getFileHandle() { window.lateFolderWrites++; },
+            });
+          });
+        },
+      });
+    });
+    await button(p, "Choose a folder").click();
+    await p.waitForFunction(() => !!window.finishLookup);
+    await button(p, "Cancel folder save").click();
+    await p.getByText(/Folder save cancelled.*Partial files may remain/).waitFor();
+    await p.getByText(await p.evaluate(() => window.expectedFolder)).waitFor();
+    await p.evaluate(() => window.finishLookup());
+    assert.deepEqual((await snapshot(p)).exports, []);
+    assert.equal(await p.evaluate(() => window.lateFolderWrites), 0);
+    console.log("PASS cancelled delayed subfolder creation before release, retained its name and wrote no files.");
+    await p.evaluate(() => {
       const read = FileReader.prototype.readAsArrayBuffer;
       FileReader.prototype.readAsArrayBuffer = function (blob) {
         FileReader.prototype.readAsArrayBuffer = read;
@@ -570,8 +592,8 @@ try {
   await button(p, "Stream ZIP64").click();
   await p.waitForFunction(()=>!!window.finishPage);
   await button(p, "Cancel ZIP64").click();
-  await p.evaluate(()=>window.finishPage());
   await p.getByText("ZIP64 save cancelled.",{exact:true}).waitFor();
+  await p.evaluate(()=>window.finishPage());
   assert.deepEqual(await p.evaluate(async()=>{
     window.restoreEncoder();
     const root=await navigator.storage.getDirectory();
@@ -980,16 +1002,16 @@ try {
   assert.equal(stopped.length,1);
   assert.equal(stopped[0].length,13);
   await button(restored,"Cancel folder save").click();
-  await restored.evaluate(()=>window.allowFolderPage());
   await restored.getByText(/Folder save cancelled.*Partial files may remain/).waitFor();
+  await restored.evaluate(()=>window.allowFolderPage());
   assert.deepEqual(await restored.evaluate(()=>window.folderInventory()),stopped);
   assert.deepEqual(await snapshot(restored),beforeFolder);
   await restored.evaluate(()=>{delete window.allowFolderPage;});
   await button(restored,"Pack CBZ").click();
   await restored.waitForFunction(()=>!!window.allowFolderPage);
   await button(restored,"Cancel packing").click();
-  await restored.evaluate(()=>{window.restoreEncoding();window.allowFolderPage();});
   await restored.getByText("Packing cancelled.",{exact:true}).waitFor();
+  await restored.evaluate(()=>{window.restoreEncoding();window.allowFolderPage();});
   assert.deepEqual(await snapshot(restored),beforeFolder);
   await button(restored,"Choose a folder").click();
   await restored.getByText(/Wrote 17 files into/).waitFor();

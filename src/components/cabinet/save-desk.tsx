@@ -1,3 +1,4 @@
+import { stageExport } from "@/lib/export-stage";
 import { useEffect, useRef, useState } from "react";
 import { recordExport } from "@/lib/record-export";
 import { ExportIssue, exportMessage } from "@/lib/export-issue";
@@ -66,8 +67,13 @@ export function SaveDesk({
       controller.signal.throwIfAborted();
       if (!directory.getDirectoryHandle) throw new ExportIssue("Choose a folder that supports subfolders.");
       const name = "Vitrine-" + new Date().toISOString().replace(/[:.]/g,"-") + "-" + crypto.randomUUID().slice(0,8);
-      const destination = await directory.getDirectoryHandle(name, {create:true});
+      // The browser may create this subfolder after the drive responds,
+      // even if we stop waiting. Keep its name visible for cleanup.
       created = name;
+      const destination = await stageExport(
+        directory.getDirectoryHandle(name, {create:true}),
+        controller.signal,
+      );
       await writeDirectory(destination,files,(done,total)=>setNote(`Writing ${done} of ${total}`),controller.signal);
       recordExport({ title:label,format:"Folder",count:files.length,outcome:"written" });
       onWritten?.();
