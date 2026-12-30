@@ -1,3 +1,5 @@
+import { pageIndex as indexTargets } from "@/lib/page-targets";
+import { recoverInterruptedRestore } from "@/lib/restore-recovery";
 import { WAITING_KEY, readWaiting, enqueue, type WaitingImport } from "@/lib/waiting-imports";
 import { pageDigest } from "@/lib/page-digest";
 import { Studio } from "./studio";
@@ -284,6 +286,33 @@ function pieceMatchesQuery(piece: Piece, needle: string, shelfName: string): boo
 }
 
 export function CabinetApp() {
+  const [state, setState] = useState<"checking" | "ready" | "failed">("checking");
+  const [message, setMessage] = useState("");
+  useEffect(() => {
+    let active = true;
+    recoverInterruptedRestore().then(result => {
+      if (!active) return;
+      if (result === "rolled-back") setMessage("Interrupted restore rolled back. Verify the cabinet before retrying.");
+      if (result === "committed") setMessage("Recovered a completed restore. Verify the cabinet before continuing.");
+      setState("ready");
+    }).catch(error => {
+      if (!active) return;
+      setMessage(errorMessage(error, "Could not check for an interrupted restore."));
+      setState("failed");
+    });
+    return () => { active = false; };
+  }, []);
+  if (state === "checking") return <p role="status">Opening cabinet…</p>;
+  if (state === "failed") return <div role="alert">{message} Close other tabs, check storage and reload.
+    <button onClick={() => location.reload()}>Reload</button></div>;
+  return <>
+    {message && <div role="status">{message} <button onClick={() => setMessage("")}>Dismiss</button></div>}
+    <ReadyCabinet />
+  </>;
+}
+
+// Read preferences only after recovery has reconciled the stores.
+function ReadyCabinet() {
   const cabinet = useCabinet();
   const [url, setUrl] = useState(readStorageUrl);
   const [fromChapter, setFromChapter] = useState("");
@@ -294,7 +323,7 @@ export function CabinetApp() {
   const [gallery, setGallery] = useState(true);
   const [activeShelf, setActiveShelf] = useState<string | null>(null);
   const [shelfOrder, setShelfOrder] = useState<ShelfOrder>("recent");
-  const [covers, setCovers] = useState<Record<string, string>>({});
+  const [savedCovers, setCovers] = useState<Record<string, string>>({});
   useEffect(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("vitrine-covers") || "{}");
@@ -302,7 +331,7 @@ export function CabinetApp() {
     } catch { /* Invalid saved preferences can be replaced. */ }
   }, []);
   function chooseCover(shelfId: string, id?: string) {
-    const next = { ...covers };
+    const next = { ...savedCovers };
     if (id) next[shelfId] = id;
     else delete next[shelfId];
     setCovers(next);
@@ -446,7 +475,12 @@ export function CabinetApp() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const seen = useMemo(() => new Set(progress.seen), [progress.seen]);
+  const visibleId = useMemo(() => indexTargets(cabinet.pieces), [cabinet.pieces]);
+  const covers = useMemo(() => Object.fromEntries(
+    Object.entries(savedCovers).map(([shelf, id]) => [shelf, visibleId(id)]),
+  ), [savedCovers, visibleId]);
+  const visibleHistory = useMemo(() => [...new Set(progress.history.map(visibleId))], [progress.history, visibleId]);
+  const seen = useMemo(() => new Set(progress.seen.map(visibleId)), [progress.seen, visibleId]);
   const shelfNames = useMemo(
     () => new Map(cabinet.shelves.map((shelf) => [shelf.id, shelf.name])),
     [cabinet.shelves],
@@ -522,7 +556,7 @@ export function CabinetApp() {
   useEffect(() => {
     if (!readingChapter || !cursorPieceId) return;
     const current = progressRef.current;
-    if (current.seen.includes(cursorPieceId) && current.history[0] === cursorPieceId) return;
+    if (seen.has(cursorPieceId) && visibleId(current.history[0]) === cursorPieceId) return;
     const next: Progress = {
       ...current,
       seen: current.seen.includes(cursorPieceId) ? current.seen : [...current.seen, cursorPieceId],
@@ -539,7 +573,7 @@ export function CabinetApp() {
       const preload = new Image();
       preload.src = src;
     }
-  }, [cursorPieceId, readingChapter, readingPieces]);
+  }, [cursorPieceId, readingChapter, readingPieces, seen, visibleId]);
 
   function remember(next: Progress) {
     progressRef.current = next;
@@ -1750,7 +1784,7 @@ export function CabinetApp() {
   }
 
   function openChapterReader(chapter: Chapter, fromSearch = true) {
-    const firstUnread = (fromSearch && query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === progress.page[chapter.key]) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
+    const firstUnread = (fromSearch && query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === visibleId(progress.page[chapter.key])) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
     if (!firstUnread) return;
     setReadingChapterKey(chapter.key);
     setCursorPieceId(firstUnread.id);
@@ -1838,7 +1872,7 @@ export function CabinetApp() {
   };
 
   const continuePiece = useMemo(() => {
-    for (const id of progress.history) {
+    for (const id of visibleHistory) {
       const piece = pieceById.get(id);
       if (piece) return piece;
     }
@@ -1847,7 +1881,7 @@ export function CabinetApp() {
       if (unread) return pieceById.get(unread.id) ?? null;
     }
     return null;
-  }, [allChapters, pieceById, progress.history, seen]);
+  }, [allChapters, pieceById, visibleHistory, seen]);
 
   const selectedPiecesForExport = useMemo(() => {
     const keys =
@@ -2225,7 +2259,7 @@ export function CabinetApp() {
           <section className="flex min-w-0 flex-col gap-5">
             {showGallery && spotlight && continuePiece && (
               <ReadingSpotlight chapter={spotlight} pageId={continuePiece.id}
-                isResume={progress.history.includes(continuePiece.id)}
+                isResume={visibleHistory.includes(continuePiece.id)}
                 coverId={pieceById.get(covers[spotlight.shelfId])?.shelfId === spotlight.shelfId
                   ? covers[spotlight.shelfId] : featuredSeries?.coverId}
                 onRead={() => {
@@ -2347,7 +2381,7 @@ export function CabinetApp() {
                 onInspect={(id) => setOpenPieceId(id)}
               />
             ) : (
-              showGallery ? <CoverGallery series={seriesList} progress={progress} order={shelfOrder} covers={covers}
+              showGallery ? <CoverGallery series={seriesList} progress={{ ...progress, history: visibleHistory }} order={shelfOrder} covers={covers}
                 onOpen={(id) => changeView(true, id)}/> :
               (detail ? [detail] : seriesList).map((series) => {
                 const allSeriesSelected = series.chapters.every((item) => selectedChapters.has(item.key));
@@ -2548,7 +2582,12 @@ export function CabinetApp() {
                                         toast.error("An original was already restored. Check this chapter.");
                                         return;
                                       }
-                                      await restorePieces(originals.map(({blob,...piece})=>({piece,blob})), joined.map(p => p.id));
+                                      try {
+                                        await restorePieces(originals.map(({blob,...piece})=>({piece,blob})), joined.map(p => p.id));
+                                      } catch (error) {
+                                        toast.error(errorMessage(error, "Restore failed. Reload the chapter and try again."));
+                                        return;
+                                      }
                                       undoStack.current = undoStack.current.filter(e => !e.removeIds?.some(id => joined.some(p => p.id === id)));
                                       setUndoCount(undoStack.current.length);
                                       setPickedPages(new Set());

@@ -1,3 +1,4 @@
+import { restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
 import { pageDigest } from "./page-digest";
 import { sniffImageMime } from "./image-probe";
@@ -32,6 +33,7 @@ export type Piece = {
   imageRevision?: string;
   imageHistory?: SavedImage[];
   originals?: StoredPiece[];
+  joinedIds?: string[];
 };
 
 type StoredPiece = Piece & { blob: Blob };
@@ -275,6 +277,21 @@ export type PieceInput = Omit<Piece, "id" | "savedAt" | "bytes" | "order"> & {
   order?: number;
 };
 
+// Check the source rows in the same write transaction as the replacement.
+// A stale tab must never replace a repaired, moved or already restored page.
+function guardReplacement(store: IDBObjectStore, expected: Piece) {
+  const read = store.get(expected.id);
+  read.onsuccess = () => {
+    const row: StoredPiece | undefined = read.result;
+    if (!row || !sameImage(row, expected) ||
+        row.title !== expected.title || row.artist !== expected.artist || row.notes !== expected.notes ||
+        JSON.stringify(row.tags ?? []) !== JSON.stringify(expected.tags) ||
+        JSON.stringify(row.joinedIds) !== JSON.stringify(expected.joinedIds)) {
+      store.transaction.abort();
+    }
+  };
+}
+
 export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[] = []): Promise<Piece[]> {
   if (inputs.length === 0) return [];
   if (bootPromise) await bootPromise;
@@ -323,6 +340,11 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
   const database = await openDb();
   const tx = database.transaction("pieces", "readwrite");
   const store = tx.objectStore("pieces");
+  for (const row of created) {
+    for (const original of row.piece.originals ?? []) {
+      if (replaced.has(original.id)) guardReplacement(store, original);
+    }
+  }
   for (const id of replaced) store.delete(id);
   for (const row of created) store.put({ ...row.piece, blob: row.blob });
   try {
@@ -412,13 +434,22 @@ export async function tagPieces(ids: string[], tag: string) {
 
 export async function restorePieces(rows: { piece: Piece; blob: Blob }[], removeIds: string[] = []): Promise<void> {
   if (rows.length === 0) return;
+  const replaced = new Set(removeIds);
+  const joined = snapshot.pieces.filter(piece => replaced.has(piece.id));
+  if (joined.length !== replaced.size) throw Error("Page changed. Reload the chapter.");
+  if (joined.length) {
+    const first = new Map(joined.map(piece => [piece.originals?.[0]?.id, piece]));
+    rows = rows.map(row => {
+      const parent = first.get(row.piece.id);
+      return parent ? { ...row, piece: restoreTargets(row.piece, parent) } : row;
+    });
+  }
   const database = await openDb();
   const tx = database.transaction("pieces", "readwrite");
-  const replaced = new Set(removeIds);
-  for (const id of replaced) tx.objectStore("pieces").delete(id);
-  for (const row of rows) {
-    tx.objectStore("pieces").put({ ...row.piece, blob: row.blob });
-  }
+  const store = tx.objectStore("pieces");
+  for (const piece of joined) guardReplacement(store, piece);
+  for (const id of replaced) store.delete(id);
+  for (const row of rows) store.add({ ...row.piece, blob: row.blob });
   try {
     await transactionDone(tx);
   } catch (error) {
@@ -480,12 +511,39 @@ function releaseBlob(id: string) {
   blobs.delete(id);
 }
 
-export async function restoreEmptyCabinet(shelves: Shelf[], pages: StoredPiece[]) {
-  if (inspectRawRecords(shelves,pages).issues.some(i=>i.severity === "error")) {
+// The default shelf survives normal edits, even when all pictures are deleted.
+// Read the receipt directly since it is intentionally absent from the UI and backups.
+export async function hasCabinetCommit(restoreId: string) {
+  const db = await openDb();
+  const tx = db.transaction("shelves");
+  const [shelf] = await Promise.all([
+    request(tx.objectStore("shelves").get(UNSORTED_ID)),
+    transactionDone(tx),
+  ]);
+  return shelf?._restoreId === restoreId;
+}
+
+// Only retire the receipt after the rollback plan is durably gone. A
+// leftover receipt is harmless and never appears in exported shelves.
+export async function retireCabinetCommit(restoreId: string) {
+  const db = await openDb();
+  const tx = db.transaction("shelves", "readwrite");
+  const store = tx.objectStore("shelves");
+  const read = store.get(UNSORTED_ID);
+  read.onsuccess = () => {
+    if (read.result?._restoreId !== restoreId) return;
+    delete read.result._restoreId;
+    store.put(read.result);
+  };
+  await transactionDone(tx);
+}
+
+export async function restoreEmptyCabinet(shelves: Shelf[], pages: StoredPiece[], restoreId: string) {
+  if (!shelves.some(s => s.id === UNSORTED_ID) || inspectRawRecords(shelves,pages).issues.some(i=>i.severity === "error")) {
     throw Error("Malformed backup records. Restore cancelled.");
   }
   const db = await openDb();
-  const tx = db.transaction(["pieces", "shelves"], "readwrite");
+  const tx = db.transaction(["pieces", "shelves"], "readwrite", { durability: "strict" });
   const done = transactionDone(tx);
   const store = tx.objectStore("pieces");
   const count = store.count();
@@ -494,7 +552,9 @@ export async function restoreEmptyCabinet(shelves: Shelf[], pages: StoredPiece[]
     const current = inspectRawRecords(currentShelves.result, []);
     if (count.result || current.issues.length || current.shelves.some(s => s.id !== UNSORTED_ID)) return tx.abort();
     try {
-      for (const shelf of shelves) tx.objectStore("shelves").put(shelf);
+      for (const shelf of shelves) {
+        tx.objectStore("shelves").put(shelf.id === UNSORTED_ID ? { ...shelf, _restoreId: restoreId } : shelf);
+      }
       for (const page of pages) store.add(page);
     } catch {
       tx.abort();

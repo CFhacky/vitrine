@@ -1,3 +1,4 @@
+import { restoreCabinetCopy } from "@/lib/restore-recovery";
 import { validateBackupPreferences } from "@/lib/backup-preferences";
 import { inspectRawRecords } from "@/lib/audit-storage";
 import { pageDigest } from "@/lib/page-digest";
@@ -7,8 +8,8 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
 import { Database } from "lucide-react";
 import { Button } from "./button";
-import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, restoreEmptyCabinet, type Piece, type PieceInput } from "@/lib/cabinet-store";
-import { readImportArchive, restoreEmptyJournal } from "@/lib/import-journal";
+import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
+import { readImportArchive } from "@/lib/import-journal";
 import { encodeBackup, decodeBackup, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
@@ -123,36 +124,7 @@ export function BackupPanel({disabled=false, onRepair}: {
    const [before, raw]=await Promise.all([readImportArchive(),readRawCabinet()]);
    if(cabinet.pieces.length || raw.pages.length || raw.issues.length || raw.shelves.length!==1 || before.jobs.length || before.quarantine.length) throw Error("Restore requires an empty cabinet. Open a fresh browser profile.");
    const prefKeys=[...keys,...copy.shelves.map(s=>"vitrine-reader:"+s.id)];
-   const previous=Object.fromEntries(prefKeys.map(key=>[key,localStorage.getItem(key)]));
-   const applied=new Map<string,string|null>();
-   function apply(values: CabinetCopy["preferences"], targets: string[]) {
-     for (const key of targets) {
-       localStorage.removeItem(key);
-       applied.set(key,null);
-     }
-     for (const key of targets) {
-       const value=values[key];
-       if (typeof value==="string") {
-         localStorage.setItem(key,value);
-         applied.set(key,value);
-       }
-     }
-   }
-   const rollbackJournal=await restoreEmptyJournal(copy.journal);
-   try {
-     if(prefKeys.some(key=>localStorage.getItem(key)!==previous[key])) {
-       throw Error("Reading preferences changed in another tab. Restore cancelled.");
-     }
-     apply(copy.preferences,prefKeys);
-     await restoreEmptyCabinet(copy.shelves,copy.pages);
-   } catch(error) {
-     // Avoid reverting unrelated preferences changed by another tab.
-     try {
-       const unchanged=prefKeys.filter(key=>applied.has(key) && localStorage.getItem(key)===applied.get(key));
-       apply(previous,unchanged);
-     } finally {await rollbackJournal()}
-     throw error;
-   }
+   await restoreCabinetCopy(copy,prefKeys);
    location.reload();
  }
  return <Dialog.Root onOpenChange={open=>{

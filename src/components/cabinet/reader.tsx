@@ -1,3 +1,4 @@
+import { pageTargets } from "@/lib/page-targets";
 import { noteSources } from "@/lib/notebook";
 import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -63,7 +64,7 @@ export function ReadView({
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
   const current = pieces[index];
   const sources = current ? noteSources(current) : { leaves: [], joins: [] };
-  const anchors = [...sources.leaves, ...sources.joins];
+  const anchors = current ? pageTargets(current).map(target => target.id) : [];
   const bookmarked = anchors.some(id => bookmarkIds.includes(id));
   function toggleBookmark() {
     onBookmark(bookmarked ? anchors : sources.leaves, !bookmarked);

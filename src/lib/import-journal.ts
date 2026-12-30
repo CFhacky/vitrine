@@ -84,10 +84,11 @@ function openJournal(): Promise<IDBDatabase> {
 async function writeJournal(
   stores: string[],
   apply: (tx: IDBTransaction) => void,
+  durability: IDBTransactionDurability = "default",
 ): Promise<void> {
   const db = await openJournal();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, "readwrite");
+    const tx = db.transaction(stores, "readwrite", { durability });
     tx.onabort = () =>
       reject(tx.error ?? new Error("Import journal write aborted."));
     tx.oncomplete = () => resolve();
@@ -152,8 +153,10 @@ export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
 /** Check both stores inside the write transaction. If the separate cabinet
  * commit fails, undo only our inserts, preserving intervening writes from
  * other tabs (including edits to a restored job or held page). */
-export async function restoreEmptyJournal({ jobs, quarantine }: ImportArchive) {
-  const restoreId = crypto.randomUUID();
+export async function restoreEmptyJournal(
+  { jobs, quarantine }: ImportArchive,
+  restoreId: string = crypto.randomUUID(),
+) {
   const stores = ["jobs", "quarantine"];
   let occupied = false;
   try {
@@ -175,13 +178,18 @@ export async function restoreEmptyJournal({ jobs, quarantine }: ImportArchive) {
           tx.abort();
         }
       };
-    });
+    }, "strict");
   } catch (error) {
     if (occupied) throw Error("Import journal changed. Restore requires an empty cabinet.");
     throw error;
   }
 
-  return () => writeJournal(stores, (tx) => {
+  return () => undoJournalRestore(restoreId);
+}
+
+export function undoJournalRestore(restoreId: string) {
+  const stores = ["jobs", "quarantine"];
+  return writeJournal(stores, (tx) => {
     for (const name of stores) {
       const request = tx.objectStore(name).openCursor();
       request.onsuccess = () => {
@@ -191,5 +199,5 @@ export async function restoreEmptyJournal({ jobs, quarantine }: ImportArchive) {
         cursor.continue();
       };
     }
-  });
+  }, "strict");
 }

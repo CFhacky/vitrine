@@ -1,3 +1,4 @@
+import { pageTargets } from "./page-targets.ts";
 import type { Piece, Shelf } from "./cabinet-store.ts";
 import { reconcileChapter, type ChapterJob, type HeldPage } from "./import-journal.ts";
 import { canonicalPage } from "./library.ts";
@@ -63,8 +64,10 @@ export function auditCabinet(input: {
   }
 
   for (const page of input.pages) {
-    if (activeIds.has(page.id)) error("Duplicate page ID for " + page.title + ".");
-    activeIds.add(page.id);
+    for (const { id } of pageTargets(page)) {
+      if (activeIds.has(id)) error("Duplicate page ID for " + page.title + ".");
+      activeIds.add(id);
+    }
     inspect(page, "Page " + page.title);
   }
   for (const held of input.held) inspect(held.input, "Held page " + held.input.title);

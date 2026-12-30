@@ -1,15 +1,11 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { NotebookPen, X } from "lucide-react";
 import { useMemo, useState, useRef } from "react";
-import {
-  getCabinetSnapshot,
-  pieceObjectUrl,
-  UNSORTED_ID,
-} from "@/lib/cabinet-store";
+import { getCabinetSnapshot, pieceObjectUrl, UNSORTED_ID } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
+import { pageIndex, pageTargets } from "@/lib/page-targets";
 import {
   notebookMarkdown,
-  noteSources,
   parseTags,
   readNotes,
   saveNote,
@@ -19,16 +15,24 @@ import {
 
 type Props = {
   current: Citation;
-  bookmarkIds: string[];
   parts: string[];
+  bookmarkIds: string[];
   onBookmark: (id: string) => void;
   onJump: (id: string) => void;
 };
 
-function download(rows: ReadingNote[]) {
+type Location = Citation & { visibleId: string; label?: string };
+type Entry = ReadingNote & Partial<Location>;
+
+function download(rows: Entry[]) {
+  const entries = rows.map((row) =>
+    row.label ? { ...row, chapter: row.chapter + " / " + row.label } : row,
+  );
   const link = document.createElement("a");
   link.href = URL.createObjectURL(
-    new Blob([notebookMarkdown(rows)], { type: "text/markdown;charset=utf-8" }),
+    new Blob([notebookMarkdown(entries)], {
+      type: "text/markdown;charset=utf-8",
+    }),
   );
   link.download = "Vitrine-notebook.md";
   link.click();
@@ -37,8 +41,8 @@ function download(rows: ReadingNote[]) {
 
 function Editor({
   current,
-  bookmarkIds,
   parts,
+  bookmarkIds,
   onBookmark,
   onJump,
   close,
@@ -52,20 +56,10 @@ function Editor({
     }
   });
   const [notes, setNotes] = useState(initial ?? []);
-  const [part, setPart] = useState(() =>
-    parts.find(id => notes.some(note => note.id === id)) ?? parts[0],
+  const [targetId, setTargetId] = useState(
+    () => parts.find((id) => notes.some((row) => row.id === id)) ?? parts[0] ?? current.id,
   );
-  const saved = notes.find((note) => note.id === part);
-  function selectPart(id: string) {
-    if (part === id) return;
-    if (dirty.current && !window.confirm("Discard unsaved note changes?")) return;
-    const note = notes.find(row => row.id === id);
-    dirty.current = false;
-    setPart(id);
-    setBody(note?.text ?? "");
-    setTags(note?.tags.join(", ") ?? "");
-    setStatus("");
-  }
+  const saved = notes.find((note) => note.id === targetId);
   const [body, setBody] = useState(saved?.text ?? "");
   const [tags, setTags] = useState(saved?.tags.join(", ") ?? "");
   const [query, setQuery] = useState("");
@@ -73,76 +67,82 @@ function Editor({
   const { citations, targets } = useMemo(() => {
     const { pieces, shelves } = getCabinetSnapshot();
     const ids = new Set([...bookmarkIds, ...notes.map((row) => row.id)]);
-    const pages = new Map<string, Citation>();
-    const targets = new Map<string, string>();
-    const byId = new Map(pieces.map(piece => [piece.id, piece]));
-    for (const series of buildLibrary(
-      pieces,
-      shelves,
-      new Set(),
-      UNSORTED_ID,
-    )) {
+    const pages = new Map<string, Location>();
+    const visibleId = pageIndex(pieces);
+    const byId = new Map(pieces.map((piece) => [piece.id, piece]));
+    let targets: ReturnType<typeof pageTargets> = [];
+    for (const series of buildLibrary(pieces, shelves, new Set(), UNSORTED_ID)) {
       for (const chapter of series.chapters)
         chapter.pieces.forEach((p, index) => {
-          const { leaves, joins } = noteSources(byId.get(p.id) ?? p);
-          for (const id of [...leaves, ...joins]) {
+          const piece = byId.get(p.id);
+          if (!piece) return;
+          // A note belongs to its own page ID even when several IDs share
+          // one image. Use the visible ID only for navigation and previews.
+          const locations = pageTargets(piece).filter((target) => visibleId(target.id) === p.id);
+          if (p.id === current.id) targets = locations;
+          for (const { id, label } of locations) {
             if (!ids.has(id)) continue;
-            const position = leaves.indexOf(id);
-            const suffix = position < 0 ? " · Whole stitch" :
-              leaves.length > 1 ? " · Part " + (position + 1) + "/" + leaves.length : "";
             pages.set(id, {
               id,
+              visibleId: p.id,
+              label: locations.length > 1 ? label : undefined,
               series: series.name,
-              chapter: chapter.label + suffix,
+              chapter: chapter.label,
               page: index + 1,
             });
-            targets.set(id, p.id);
           }
         });
     }
     return { citations: pages, targets };
-  }, [bookmarkIds, notes]);
+  }, [bookmarkIds, notes, current.id]);
   const annotated = new Set(notes.map((row) => row.id));
-  const rows: ReadingNote[] = notes.map((note) => ({
+  const rows: Entry[] = notes.map((note) => ({
     ...note,
-    ...citations.get(note.id),
+    ...(citations.get(note.id) ?? { visibleId: undefined, label: undefined }),
   }));
-  for (const id of bookmarkIds) {
+  for (const id of new Set(bookmarkIds)) {
     const ref = citations.get(id);
-    if (!annotated.has(id) && ref)
-      rows.push({ ...ref, text: "", tags: [], changed: "" });
+    if (!annotated.has(id) && ref) rows.push({ ...ref, text: "", tags: [], changed: "" });
   }
   const matches = rows.filter((row) =>
-    [row.series, row.chapter, row.text, ...row.tags]
+    [row.series, row.chapter, row.label, row.text, ...row.tags]
       .join(" ")
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );
 
+  function selectTarget(id: string) {
+    if (targetId === id) return;
+    if (dirty.current && !window.confirm("Discard unsaved note changes?")) return;
+    const note = notes.find((row) => row.id === id);
+    dirty.current = false;
+    setTargetId(id);
+    setBody(note?.text ?? "");
+    setTags(note?.tags.join(", ") ?? "");
+    setStatus(note ? "Saved note loaded." : "No note here yet.");
+  }
+
   function commit(remove: boolean) {
-    if (remove && !window.confirm("Remove this note? The bookmark will stay."))
-      return;
+    if (remove && !window.confirm("Remove this note?")) return;
     const next = remove
       ? null
       : {
           ...current,
-          id: part,
+          id: targetId,
           text: body.trim(),
           tags: parseTags(tags),
           changed: new Date().toISOString(),
         };
     try {
-      setNotes(saveNote(localStorage, part, next));
+      setNotes(saveNote(localStorage, targetId, next));
     } catch {
-      setStatus(
-        "Could not save. Copy the text before closing and check browser storage.",
-      );
+      setStatus("Could not save. Copy the text before closing and check browser storage.");
       return;
     }
     dirty.current = false;
     setBody(next?.text ?? "");
     setTags(next?.tags.join(", ") ?? "");
-    if (next && !bookmarkIds.includes(part)) onBookmark(part);
+    if (next && !bookmarkIds.includes(targetId)) onBookmark(targetId);
     setStatus(remove ? "Note removed." : "Note saved.");
   }
 
@@ -151,25 +151,42 @@ function Editor({
       <Dialog.Description>
         {current.series} · {current.chapter} · Page {current.page}
       </Dialog.Description>
-      {parts.length > 1 && (
-        <div>
-          <div className="vn-row" role="group" aria-label="Original page">
-            {parts.map((id, i) =>
-              <button key={id} aria-pressed={id === part} onClick={() => selectPart(id)}
-                className={id === part ? "vn-primary" : undefined}>
-                {parts.length === 2 ? (i === 0 ? "Top" : "Bottom") : "Part " + (i+1)}
-                {notes.some(note => note.id === id) && <span aria-hidden="true"> •</span>}
-              </button>
-            )}
-          </div>
-          <p>Each note stays with its original page if you split this image.</p>
-        </div>
-      )}
       {initial === null && (
-        <p role="alert">
-          Notebook unavailable. Check browser storage or restore a trusted
-          backup.
-        </p>
+        <p role="alert">Notebook unavailable. Check browser storage or restore a trusted backup.</p>
+      )}
+      {targets.length > 1 && (
+        <div>
+          <div className="vn-row" role="group" aria-label="Note location">
+            {targets.map(({ id, label }) => {
+              const i = parts.indexOf(id);
+              const title =
+                i < 0
+                  ? label
+                  : parts.length === 1
+                    ? "Page"
+                    : parts.length === 2
+                      ? i === 0
+                        ? "Top"
+                        : "Bottom"
+                      : "Part " + (i + 1);
+              return (
+                <button
+                  key={id}
+                  aria-pressed={id === targetId}
+                  onClick={() => selectTarget(id)}
+                  className={id === targetId ? "vn-primary" : undefined}
+                >
+                  {title}
+                  {annotated.has(id) && <span aria-hidden="true"> •</span>}
+                </button>
+              );
+            })}
+          </div>
+          <p>
+            Original notes stay on their own pages. A whole join note follows the top page after
+            splitting.
+          </p>
+        </div>
       )}
       <label>
         Page note
@@ -209,7 +226,9 @@ function Editor({
       </div>
       <hr />
       <div className="vn-row">
-        <strong>Notebook · {matches.length}</strong>
+        <strong aria-live="polite" aria-atomic="true">
+          Notebook · {matches.length}
+        </strong>
         <button disabled={!matches.length} onClick={() => download(matches)}>
           Export {query.trim() ? "matches" : "all"} as Markdown
         </button>
@@ -221,35 +240,29 @@ function Editor({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
-      {!rows.length && (
-        <p>Save a note or bookmark a page to start your notebook.</p>
-      )}
+      {!rows.length && <p>Save a note or bookmark a page to start your notebook.</p>}
+      {rows.length > 0 && !matches.length && <p>No matches. Try another title, note or tag.</p>}
       {matches.map((row) => (
         <button
           key={row.id}
           className="vn-entry"
-          disabled={!citations.has(row.id)}
+          disabled={!row.visibleId}
           onClick={() => {
-            const target = targets.get(row.id);
-            if (target && close()) onJump(target);
+            if (row.visibleId && close()) onJump(row.visibleId);
           }}
         >
-          {citations.has(row.id) && (
-            <img
-              alt=""
-              loading="lazy"
-              src={pieceObjectUrl(targets.get(row.id) ?? row.id) ?? undefined}
-            />
+          {row.visibleId && (
+            <img alt="" loading="lazy" src={pieceObjectUrl(row.visibleId) ?? undefined} />
           )}
           <span>
             <strong>
+              {row.visibleId && <span className="sr-only">Go to </span>}
               {row.series} · {row.chapter} · p. {row.page}
             </strong>
-            {!citations.has(row.id) && <small>Page unavailable</small>}
+            {row.label && <small>{row.label}</small>}
+            {!row.visibleId && <small>Page unavailable</small>}
             {row.text && <span>{row.text}</span>}
-            {row.tags.length > 0 && (
-              <small>{row.tags.map((t) => "#" + t).join("  ")}</small>
-            )}
+            {row.tags.length > 0 && <small>{row.tags.map((t) => "#" + t).join("  ")}</small>}
           </span>
         </button>
       ))}
@@ -261,8 +274,7 @@ export function Notebook(props: Props) {
   const [open, setOpen] = useState(false);
   const dirty = useRef(false);
   function close() {
-    if (dirty.current && !window.confirm("Discard unsaved note changes?"))
-      return false;
+    if (dirty.current && !window.confirm("Discard unsaved note changes?")) return false;
     dirty.current = false;
     setOpen(false);
     return true;
@@ -280,22 +292,14 @@ export function Notebook(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="vn-mask" />
-        <Dialog.Content
-          className="vn-sheet"
-          onKeyDown={(e) => e.stopPropagation()}
-        >
+        <Dialog.Content className="vn-sheet" onKeyDown={(e) => e.stopPropagation()}>
           <div className="vn-row">
             <Dialog.Title>Reading notebook</Dialog.Title>
             <Dialog.Close aria-label="Close notebook">
               <X size={20} />
             </Dialog.Close>
           </div>
-          <Editor
-            key={props.current.id}
-            {...props}
-            close={close}
-            dirty={dirty}
-          />
+          <Editor key={props.current.id} {...props} close={close} dirty={dirty} />
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

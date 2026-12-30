@@ -1,0 +1,141 @@
+import type { CabinetCopy } from "./backup";
+import { hasCabinetCommit, restoreEmptyCabinet, retireCabinetCommit } from "./cabinet-store";
+import { restoreEmptyJournal, undoJournalRestore } from "./import-journal";
+
+// A sidecar keeps the original v1 stores readable by older builds. Save only
+// the undo plan here, never a second copy of a potentially huge collection.
+type Change = { key: string; before: string | null; after: string | null };
+type Plan = { id: string; changes: Change[] };
+const LOCK = "vitrine-restore";
+const KEY = "pending";
+
+async function planStore<T>(run: (db: IDBDatabase) => Promise<T>) {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const open = indexedDB.open(LOCK, 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("plans");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => resolve(open.result);
+  });
+  try {
+    return await run(db);
+  } finally {
+    db.close();
+  }
+}
+
+function loadPlan(db: IDBDatabase): Promise<Plan | undefined> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("plans");
+    const read = tx.objectStore("plans").get(KEY);
+    tx.oncomplete = () => resolve(read.result);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+function savePlan(db: IDBDatabase, plan?: Plan): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("plans", "readwrite", { durability: "strict" });
+    tx.onabort = () => reject(tx.error ?? Error("Restore checkpoint failed."));
+    tx.oncomplete = () => resolve();
+    const store = tx.objectStore("plans");
+    if (plan) store.put(plan, KEY);
+    else store.delete(KEY);
+  });
+}
+
+function applyPreferences(changes: Change[], undo: boolean) {
+  // Each key changes atomically. Free space before growing larger entries.
+  // Never erase an unrelated value just to make room for the backup.
+  const size = (key: string, value: string | null) =>
+    value === null ? 0 : key.length + value.length;
+  const delta = ({ key, before, after }: Change) =>
+    (size(key, after) - size(key, before)) * (undo ? -1 : 1);
+  for (const { key, before, after } of [...changes].sort((a, b) => delta(a) - delta(b))) {
+    if (localStorage.getItem(key) !== (undo ? after : before)) {
+      if (undo) continue; // Another tab's change or an already-reverted entry.
+      throw Error("Reading preferences changed in another tab. Restore cancelled.");
+    }
+    const value = undo ? before : after;
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  }
+}
+
+async function recover(db: IDBDatabase) {
+  const plan = await loadPlan(db);
+  if (!plan) return "none" as const;
+  if (!navigator.locks)
+    throw Error("Open this cabinet in a browser with Web Locks to finish restore recovery.");
+  const storedValue = (v: unknown) => v === null || typeof v === "string";
+  if (
+    !plan.id ||
+    typeof plan.id !== "string" ||
+    !Array.isArray(plan.changes) ||
+    plan.changes.some(
+      (item) =>
+        !item ||
+        typeof item.key !== "string" ||
+        !item.key.startsWith("vitrine-") ||
+        !storedValue(item.before) ||
+        !storedValue(item.after),
+    )
+  ) {
+    throw Error("Unreadable restore checkpoint. No changes made.");
+  }
+  const committed = await hasCabinetCommit(plan.id);
+  if (!committed) {
+    await undoJournalRestore(plan.id);
+    applyPreferences(plan.changes, true);
+  }
+  // Never retire the plan until all recovery steps have succeeded. Another
+  // interruption during rollback simply repeats the ownership checks.
+  await savePlan(db);
+  if (committed) await retireCabinetCommit(plan.id).catch(() => {});
+  return committed ? ("committed" as const) : ("rolled-back" as const);
+}
+
+export function recoverInterruptedRestore() {
+  // Wait for a live restoring tab before reading either database.
+  return navigator.locks
+    ? navigator.locks.request(LOCK, () => planStore(recover))
+    : planStore(recover);
+}
+
+export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) {
+  if (!navigator.locks) throw Error("Restore needs a secure browser context with Web Locks.");
+  await navigator.locks.request(LOCK, { ifAvailable: true }, async (lock) => {
+    if (!lock) throw Error("Another tab is restoring or checking the cabinet. Try again shortly.");
+    await planStore(async (db) => {
+      if (await loadPlan(db)) throw Error("Reload the cabinet to finish an interrupted restore.");
+      const id = crypto.randomUUID();
+      const changes = [...new Set(prefKeys)]
+        .map((key) => ({
+          key,
+          before: localStorage.getItem(key),
+          after: copy.preferences[key] ?? null,
+        }))
+        .filter((item) => item.before !== item.after);
+
+      // Persist the rollback ID before the journal can commit. Arm the
+      // preference rollback only after the journal passed its own preflight.
+      await savePlan(db, { id, changes: [] });
+      try {
+        await restoreEmptyJournal(copy.journal, id);
+        if (changes.some((item) => localStorage.getItem(item.key) !== item.before)) {
+          throw Error("Reading preferences changed in another tab. Restore cancelled.");
+        }
+        if (changes.length) await savePlan(db, { id, changes });
+        applyPreferences(changes, false);
+        await restoreEmptyCabinet(copy.shelves, copy.pages, id);
+      } catch (error) {
+        await recover(db);
+        throw error;
+      }
+      // A successful commit is final, even if cleanup fails. The caller
+      // reloads, allowing startup to retry just the checkpoint removal.
+      await savePlan(db)
+        .then(() => retireCabinetCommit(id))
+        .catch(() => {});
+    });
+  });
+}

@@ -44,20 +44,28 @@ When opening a backup, Vitrine checks saved reading settings, notes, story arcs,
 
 Run Verify cabinet before replacing damaged images. A replacement keeps the same page ID and retains the previous bytes for undo. Retained versions consume storage and are included in backups. Keep an independent backup on another drive. A malformed record may require manual recovery.
 
+## Stitching and recovery
+
+After joining split pages, open **Notebook** and use **Note location** to edit the joined page, top original or bottom original independently. Each note keeps its ID. The reader bookmark button reflects all bookmarks on the displayed image. Turning it off removes those bookmarks together and keeps the notes. Undo immediately or choose **Restore split originals** after reopening. A note written for the whole join appears under **Previous join** on the top original. A cover or resume point set on the whole join also returns to that page. References to either original return to their own pages.
+
+Restore requires a secure context with Web Locks, such as the local preview in Chrome. Keep the other tabs closed. If a restore is interrupted, reopen the same origin and profile. Vitrine checks for a committed cabinet before loading preferences. It keeps a completed restore or rolls back its pending journal rows and unchanged preference writes. Run **Verify cabinet** before continuing. If recovery fails, make storage space available and reload without clearing site data. If other edits remain, retry the backup in a fresh profile.
+
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and seven Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and nine Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
-For a separate startup benchmark, run **node scripts/startup-browser.mjs**. It uses a temporary Chrome profile seeded with 1,000 generated JPEGs, restarts the browser three times and reports median times from navigation. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
+The stitch suite aborts an IndexedDB write and compares original hashes, then checks immediate undo and restoration after reload. The restore suite closes a tab at three write boundaries, preserves concurrent edits, and retries an interrupted rollback.
+
+For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 compact`. Choose 50, 1000 or 5000 pages, and compact (240×360 JPEGs) or scan (1600×2400 synthetic pages with repeated panel patterns). Allow several GiB of free disk space for 5000 scans. A temporary profile restarts three times for smaller fixtures and five times at 5000 pages. The gallery and reader timings include image decoding and two frame callbacks. The reader opens automatically after the first cover is ready. Heap measures JavaScript only. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
 Set VITRINE_PAGES=5000 to run the larger benchmark with 100 titles and five browser restarts.
 
-On joined pages, choose the original part when adding or editing notes. Each note follows that original when you undo a stitch or restore split pages. The toolbar bookmark acts on the whole join. A note saved by older versions against a temporary joined ID can still be searched and exported after splitting, but its jump target may be unavailable.
+New notes default to an original page. Choose **Joined page** for a note about the full image. Older notes whose temporary page IDs were already lost before upgrading remain searchable and exportable, but cannot be linked automatically.
 
 ## Limits
 
 Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive.
 
-This preview has no automatic migration, native installer, background daemon, ZIP64, full print layout, OCR or visual indexing. Live source compatibility, interrupted cross-database restoration and very large cabinets need further testing. Test copies before replacing a working installation.
+This preview has no automatic migration, native installer, background daemon, ZIP64, full print layout, OCR or visual indexing. Live source compatibility, power loss during restoration and very large cabinets need further testing. Test copies before replacing a working installation.

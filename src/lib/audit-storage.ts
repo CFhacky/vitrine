@@ -37,6 +37,7 @@ function invalidPage(value: unknown, seen = new Set<object>(), depth = 0): strin
   if (value.order !== undefined && !numeric(value.order)) return "order";
   if (value.tags !== undefined && (!Array.isArray(value.tags) || value.tags.some(t => typeof t !== "string"))) return "tags";
   if (!(value.blob instanceof Blob)) return "image blob";
+  if (value.joinedIds !== undefined && (!Array.isArray(value.joinedIds) || value.joinedIds.some(id => !text(id)))) return "joined page IDs";
   if (value.originals !== undefined && (!Array.isArray(value.originals) ||
     value.originals.some(original => invalidPage(original,seen,depth+1)))) return "stitched originals";
   const previous = value.imageHistory;
@@ -58,7 +59,11 @@ export function inspectRawRecords(shelfRows: unknown[], pageRows: unknown[]) {
   for (const [index, row] of shelfRows.entries()) {
     if (!object(row) || !text(row.id) || !text(row.name) || !numeric(row.createdAt)) {
       issues.push({ severity:"error", detail:"Malformed shelf record #" + (index+1) + ". Stored data retained." });
-    } else shelves.push(row as Shelf);
+    } else {
+      const shelf = { ...row };
+      delete shelf._restoreId;
+      shelves.push(shelf as Shelf);
+    }
   }
   for (const [index,row] of pageRows.entries()) {
     const field = invalidPage(row);

@@ -15,13 +15,13 @@ Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and
 
 Start with the following reproducible cases. Double-check the latest branch before changing files.
 
-- Save a cover and resume point on two different original pages. Stitch, reload and undo. Preserve the cover and exact resume target. Offer explicit relinking of older annotations that have only a temporary joined ID.
-- Interrupt a restore after the import journal commits and before the cabinet commits. Restart and recover without clearing unrelated records, including edits from another tab.
-- Compare initial cabinet loading at 50, 1,000 and 5,000 images. Measure IndexedDB reads, time to visible gallery, memory, long tasks and time to first readable page using both compact fixtures and realistic large scans. Evaluate loading only metadata at startup against the existing full-record read.
+- Offer explicit relinking of older annotations whose temporary join IDs were already lost before upgrade.
+- Protect active imports and waiting entries across two tabs. Queue a second job in a stale tab, close the active tab mid-discovery, then reclaim work without duplicate fetches or dropped ranges. Test concurrent queue edits and interaction with restore.
+- Compare a metadata-only startup prototype against the full-record baseline below. Include total process memory, a diverse scan corpus, first page and next-page latency. Keep originals available for offline reading, stitching, exports, verification and recovery.
+- Exercise interrupted restore after a full browser process restart and real storage pressure. Validate alias preservation through a fresh-profile stitched backup round trip. Test older archives separately.
 
-
-1. **Integrity and acquisition.** Protect active imports and waiting queues across tabs. Recover interrupted multi-store restores. Test aborts during stitching, quota errors and interrupted restore across databases. Retain recoverable originals. Add source diagnostics and adaptive per-host scheduling. Exercise authorized live sources separately from synthetic fixtures.
-2. **Library and reading.** Add alternate editions, intelligent collections and reading history. Finish responsive navigation, accessibility, offline reading queues, trimming and touch testing. Preserve cover and progress references across stitch and undo. Migrate chapter keys for saved arcs and volumes without guessing ambiguous matches. Test versioned migration including legacy chapters. Preserve intentional spread and vertical reading order.
+1. **Integrity and acquisition.** Protect active imports and waiting queues across tabs. Extend recovery tests to abrupt process loss and disk exhaustion. Retain recoverable originals. Add source diagnostics and adaptive per-host scheduling. Exercise authorized live sources separately from synthetic fixtures.
+2. **Library and reading.** Add alternate editions, intelligent collections and reading history. Finish responsive navigation, accessibility, offline reading queues, trimming and touch testing. Verify stitched references across upgrades and transfers. Migrate chapter keys for saved arcs and volumes without guessing ambiguous matches. Test versioned migration including legacy chapters. Preserve intentional spread and vertical reading order.
 3. **Studio and archives.** Add contact-sheet editing, reversible reorder, replacement, insert, crop, rotate and horizontal joins. Improve seam analysis, quality reports and page classification with a labelled corpus. Add custom front/back matter, export presets, printable dimensions, export history, PDF import. Evaluate and adopt suitable streaming ZIP64 implementation. Benchmark memory and verify independent readback of large outputs. Add incremental backup.
 4. **Desktop.** Compare Tauri and Electron on the actual importer, reader and background job under the same hardware conditions. Produce a local Windows test build with direct-to-disk originals, selectable drives, in-place indexing, watched folders, background transfers, notifications, installer and recovery. Keep browser compatibility. Evaluate optional personal server sync separately.
 5. **Intelligence.** Evaluate established local OCR and visual retrieval on licensed multilingual illustrated fixtures. Implement searchable text, highlighted hits, visual matching, edition comparison, spoiler-safe subject indexes and notebook references. Benchmark quality before any model integration. Preserve all original artwork and disclose generated derivatives.
@@ -44,3 +44,25 @@ Start with the following reproducible cases. Double-check the latest branch befo
 - Backup validation pass, 2026-12-30. npm run verify passed with 95 tests, TypeScript, production build and seven Chrome suites. Backup import rejects invalid preferences before writing. A partial metadata test record failed validation and was corrected to match the series editor format. Two-tab journal tests now run in the regular suite and exercise concurrent restores, stale preflight, selective rollback and duplicate-key abort.
 
 - Joined-page annotations and library loading, 2026-12-30. npm run verify passed with 97 tests, TypeScript, production build and seven Chrome suites. Verified both original notes after join, undo, reload and split, draft protection, jumps and export. New joined notes target original pages. Old join-only notes may need manual relinking. Scoped ESLint showed zero errors and two React Refresh warnings. Five fresh Chrome processes per version with 5,000 generated JPEGs showed median processing after IndexedDB read of 87 ms before and 59 ms after caching shelf IDs and URL parsing. The optional VITRINE_PAGES=5000 benchmark passed with 100 covers rendered on each restart. Median navigation to library DOM was 819 ms when run concurrently with the full suite. Storage format unchanged.
+
+### Stitch and restore recovery, 2026-12-30
+
+Started at a1a03eb56f716b0850ffeb749e6362de5eda0b22. Integrated the concurrent startup fixture correction at 5cca87b and the original-part controls and library optimizations at 1a0c20ef9595fca2b81f895476bb9ad3e7853fd0. On Linux with Node 22.16.0 and headless Chromium 158, npm run verify passed TypeScript, 99 tests, the production build and nine Playwright suites. Scoped ESLint passed for all changed JS, TS and TSX files. Existing bundle size, dynamic import and library directive warnings remain. Removed unused external font connections from the root route. No live cabinets or live sources used.
+
+- Reproduced the wrong cover after stitching. Stable page references now resolve to the visible image. The notebook edits a join and each original separately. Undo carries the join ID on the top original. Both immediate undo and reopening before splitting passed. An aborted write preserved four original IDs and SHA-256 digests. Original notes, a new joined note, bookmarks, a top-page cover with bottom-page resume, jumps and cabinet audit passed. Unit tests include nested joins and conflicting references.
+- Recovery uses a persisted rollback plan, Web Locks and a receipt in the cabinet transaction. Closing the restoring tab after journal commit or preference changes rolled back its work. Closing after cabinet commit preserved it. Tests retained second-tab edits and retried a rollback after simulated quota failure. The first integration run exposed a leftover shelf receipt. Retiring it after durable checkpoint deletion restored exact equality in the existing 144-image test. Equal-value preference writes cannot identify which tab wrote them. Keep other tabs closed for normal restores.
+
+### Startup baseline, 2026-12-30
+
+Run `node scripts/startup-browser.mjs 5000 scan` or substitute any row below. Each cell is the median over three browser restarts at 50 and 1000 pages or five at 5000 pages. Some samples ran alongside verification, so compare under controlled load before drawing performance conclusions. Times in milliseconds from navigation except the pieces store read duration and longest task. Gallery includes first cover decode, then an automatic reader open. Both rendering checks allow two frames. Zero means no long task observed. Heap is used JS heap after reading, excluding native image and browser memory.
+
+| Fixture | Pages | Store read | Gallery | First readable | Longest task | Heap MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| compact | 50 | 11 | 203 | 253 | 0 | 6 |
+| compact | 1000 | 111 | 356 | 407 | 0 | 6 |
+| compact | 5000 | 311 | 614 | 664 | 60 | 10 |
+| scan | 50 | 11 | 240 | 290 | 0 | 5 |
+| scan | 1000 | 83 | 386 | 436 | 0 | 6 |
+| scan | 5000 | 528 | 1243 | 1306 | 107 | 10 |
+
+The 5000-scan fixture stored 2,645,077,200 logical bytes using repeated synthetic 1600×2400 JPEG samples. Compact pages are 240×360. OS caches can remain warm. This establishes a baseline for metadata loading experiments. Windows, diverse real scans, total memory and release thresholds remain unverified.
