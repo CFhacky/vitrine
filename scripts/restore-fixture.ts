@@ -6,4 +6,6 @@ export { decodeBackup } from "../src/lib/backup";
 export { validateBackupPreferences } from "../src/lib/backup-preferences";
 export { buildLibrary } from "../src/lib/library";
 export { readProgress } from "../src/lib/progress";
+export { arcChapters, decodeSeriesRecords, editionIndex } from "../src/lib/series-metadata";
+export { readVolumes, resolveVolume } from "../src/lib/studio";
 export { readNotes } from "../src/lib/notebook";

@@ -27,9 +27,28 @@ type PageIndex = NonNullable<ReturnType<typeof indexPageText>>;
 export function pageMatcher(query: string) {
   const term = clean(query);
   if (!term) return null;
-  const literal = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+  // OCR and PDF extractors can split an unspaced word into individual
+  // glyphs. Permit a single normalized space only between Han or kana.
+  // Keep explicit query spaces, punctuation and alphabetic words literal.
+  const glyph = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]/u;
+  let pattern = "";
+  let previousGlyph = false;
+  let allGlyphs = true;
+  for (const char of term) {
+    const currentGlyph = glyph.test(char);
+    if (!currentGlyph) allGlyphs = false;
+    if (currentGlyph && previousGlyph) pattern += " ?";
+    pattern += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    previousGlyph = currentGlyph;
+  }
+  const literal = new RegExp(pattern, "giu");
   return ({ text, ranges }: PageIndex) => {
-    let first = -1;
+    // A long, near-identical sequence otherwise makes the optional-space
+    // matcher retry every prefix at every glyph. For a Han/kana-only term
+    // a compact literal miss is conclusive, with no case conversion needed.
+    if (allGlyphs && term.length >= 16 && !text.replace(/ /g, "").includes(term)) return null;
+    let first = -1,
+      last = -1;
     let count = 0;
     let position = 0;
     const boxes: TextBox[] = [];
@@ -37,18 +56,26 @@ export function pageMatcher(query: string) {
     // every contributing box once, including phrases spanning several.
     for (const match of text.matchAll(literal)) {
       const start = match.index!;
-      if (count === 0) first = start;
-      count++;
       const end = start + match[0].length;
+      if (count === 0) {
+        first = start;
+        last = end;
+      }
+      count++;
       while (position < ranges.length && ranges[position].start < end) {
         const range = ranges[position++];
         if (range.end > start) boxes.push(range.box);
       }
     }
     if (!count) return null;
-    const last = first + term.length;
-    const before = (first > 52 ? "…" : "") + text.slice(Math.max(0, first - 52), first);
-    const after = text.slice(last, last + 52) + (last + 52 < text.length ? "…" : "");
+    // Keep UTF-16 offsets for highlight ranges, extending the snippet
+    // by one unit when its edge would split a supplementary character.
+    let left = Math.max(0, first - 52),
+      right = Math.min(text.length, last + 52);
+    if (left > 0 && /[\uDC00-\uDFFF]/.test(text[left])) left--;
+    if (right < text.length && /[\uDC00-\uDFFF]/.test(text[right])) right++;
+    const before = (left ? "…" : "") + text.slice(left, first);
+    const after = text.slice(last, right) + (right < text.length ? "…" : "");
     return { before, match: text.slice(first, last), after, count, boxes };
   };
 }

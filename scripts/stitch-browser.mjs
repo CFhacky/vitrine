@@ -6,6 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import JSZip from "jszip";
+import { transferEditions } from "./stitch-editions.mjs";
 import { chromium } from "playwright";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -57,10 +58,11 @@ try {
   });
   const errors = [];
   async function freshCabinet() {
-    const page = await browser.newPage({
+    const context = await browser.newContext({
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
     });
+    const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
@@ -143,8 +145,18 @@ try {
     await thumbs.first().waitFor();
   }
   async function checkCover(height) {
+    // The load event precedes the Web Lock and IndexedDB startup checks.
+    // Keep their readiness deadline separate from the image assertions.
+    try {
+      await p.locator(".vt-volume").waitFor({ state: "attached", timeout: 30000 });
+    } catch (cause) {
+      const opening = await p.getByText("Opening cabinet…", { exact: true }).count();
+      const stage = opening ? "still checking restore recovery" : "gallery absent";
+      throw new Error("Cabinet reload failed (" + stage + "). " + errors.join(", "), { cause });
+    }
     for (const selector of [".vt-cover img", ".vt-feature-art"]) {
       const image = p.locator(selector);
+      assert.equal(await image.count(), 1, selector);
       await image.scrollIntoViewIfNeeded();
       assert.equal(
         await image.evaluate(async (el) => {
@@ -296,8 +308,26 @@ try {
   await thumbs.nth(3).waitFor();
   await checkOriginals();
   assert.deepEqual(await prefs(), before);
+  // A reload can finish before restore recovery releases the library.
+  // Keep recovery pending until the loading state has been observed.
+  const peer = await p.context().newPage();
+  await peer.route("**/*", (route) =>
+    route.fulfill({ contentType: "text/html", body: "Lock owner" }),
+  );
+  await peer.goto(origin);
+  await peer.evaluate(() => new Promise(held => {
+    void navigator.locks.request("vitrine-restore", () => new Promise(resolve => {
+      window.release = resolve;
+      held();
+    }));
+  }));
   await p.reload();
+  await p.getByText("Opening cabinet…", { exact: true }).waitFor();
+  assert.equal(await p.locator(".vt-cover img").count(), 0);
+  await peer.evaluate(() => window.release());
+  await peer.close();
   await checkCover(500);
+  console.log("PASS post-Undo gallery and exact cover recovered after a peer released the restore lock.");
   await click("Resume");
   await at(3, 4);
   await p.reload();
@@ -351,6 +381,7 @@ try {
     [originals[1], upper],
     [joined, full],
   ]);
+  await transferEditions({ page: p, freshCabinet, button, dir, images, originals, joined });
   assert.deepEqual(errors, []);
   console.log(
     "PASS split page notes, bookmarks, cover, resume, navigation and persistent restore.",

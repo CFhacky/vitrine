@@ -12,8 +12,11 @@ import { build } from "vite";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".notebook-test-"));
 const origin = "https://vitrine.test";
-// Use --read-later for the portable subset. Full touch emulation requires Chromium.
-const listOnly = process.argv.includes("--read-later");
+// Use --read-later or --notes for the portable subsets. Full touch emulation requires Chromium.
+const runList = process.argv.includes("--read-later");
+const runNotes = process.argv.includes("--notes");
+const largeHistory = process.argv.includes("--progress");
+const full = !runList && !runNotes && !largeHistory;
 let browser;
 try {
   await writeFile(
@@ -30,7 +33,8 @@ try {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
-    createRoot(document.getElementById("root")!).render(<CabinetApp/>);
+    import {Toaster} from "sonner";
+    createRoot(document.getElementById("root")!).render(<><CabinetApp/>${largeHistory ? "<Toaster/>" : ""}</>);
   `,
   );
   await writeFile(
@@ -57,12 +61,15 @@ try {
   });
   browser = await launchFixtureBrowser();
   const errors = [];
-  async function freshCabinet(options = {}) {
-    const page = await browser.newPage({
+  async function freshCabinet(options = {}, shared = false) {
+    const settings = {
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
       ...options,
-    });
+    };
+    const page = shared
+      ? await (await browser.newContext(settings)).newPage()
+      : await browser.newPage(settings);
     page.setDefaultTimeout(30000);
     page.on("pageerror", (error) => errors.push(error.message));
     // WebKit also routes local object URLs. Let the browser resolve them.
@@ -158,8 +165,10 @@ try {
     }
   }, pairs);
   const fixture = { freshCabinet, button, seed, errors };
-  if (!listOnly) await checkNotebook(fixture);
-  await checkReadLater(fixture);
+  if (largeHistory) await checkProgress(fixture);
+  if (full || runNotes) await checkNotes(fixture);
+  if (full) await checkNotebook(fixture);
+  if (full || runList) await checkReadLater(fixture);
 } finally {
   try {
     await browser?.close();
@@ -711,6 +720,48 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
 }
 
 async function checkReadLater({ freshCabinet, button, seed, errors }) {
+  // Another tab records a bookmark after this reader has already loaded.
+  const stale = await freshCabinet({}, true);
+  await seed(stale);
+  await stale.reload();
+  await button(stale, "Start reading").click();
+  await stale.waitForFunction(() => JSON.parse(localStorage.getItem("vitrine-progress"))?.history.length);
+  const peer = await stale.context().newPage();
+  await peer.route("**/*", route => route.fulfill({ contentType: "text/html", body: "<title>Peer</title>" }));
+  await peer.goto(stale.url());
+  await peer.evaluate(() => {
+    const state = JSON.parse(localStorage.getItem("vitrine-progress"));
+    state.bookmarks = ["2-1-3"];
+    state.seen.push("2-1-3");
+    state.history.unshift("2-1-3");
+    state.exported = ["2-1-3"];
+    state.page[Object.keys(state.page)[0]] = "1-1-3";
+    state.history.unshift("1-1-3");
+    state.seen.push("1-1-3");
+    state.page.other = "2-1-3";
+    localStorage.setItem("vitrine-progress", JSON.stringify(state));
+  });
+  await stale.bringToFront();
+  await button(stale, "Bookmark").click();
+  await stale.getByRole("button", { name: "Bookmark", pressed: true }).waitFor();
+  const mark = await stale.evaluate(async () => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return JSON.parse(localStorage.getItem("vitrine-progress"));
+  });
+  assert.equal(mark.history[0], "1-1-3");
+  assert.equal(mark.page[Object.keys(mark.page)[0]], "1-1-3");
+  await button(stale, "Next page").click();
+  await stale.waitForFunction(() => JSON.parse(localStorage.getItem("vitrine-progress"))?.history[0] === "1-1-2");
+  const turn = await stale.evaluate(() => JSON.parse(localStorage.getItem("vitrine-progress")));
+  assert.deepEqual(turn.bookmarks.sort(), ["1-1-1", "2-1-3"]);
+  assert.deepEqual(turn.exported, ["2-1-3"]);
+  assert.ok(turn.seen.includes("2-1-3"));
+  assert.equal(turn.page.other, "2-1-3");
+  assert.deepEqual(turn.history.slice(1, 3), ["1-1-3", "2-1-3"]);
+  await peer.close();
+  await stale.context().close();
+  console.log("PASS stale reader preserves another tab's bookmark, export, history and chapter progress.");
+
   const queued = await freshCabinet();
   await seed(queued);
   await queued.reload();
@@ -827,4 +878,247 @@ async function checkReadLater({ freshCabinet, button, seed, errors }) {
   assert.deepEqual(errors,[]);
   console.log("PASS Read later keyboard focus across reorders, removal, batch addition, stale edits and delayed writes at 320 px.");
   console.log("PASS offline Read later, decoded cross-series pixels, back navigation, restart, removal and batch selection.");
+  await queued.close();
+}
+
+async function checkNotes({ freshCabinet, button, seed, errors }) {
+  const page = await freshCabinet({ viewport: { width: 320, height: 700 } });
+  await seed(page);
+  await page.evaluate(() => {
+    const notes = Array.from({ length: 144 }, (_, i) => ({
+      id: [1 + Math.floor(i / 48), 1 + Math.floor(i / 6) % 8, 1 + i % 6].join("-"),
+      series: "Archived", chapter: "Collected", page: 1 + i % 6,
+      changed: "2026-01-01", text: "Study " + (i + 1),
+      tags: i < 49 ? ["Café"] : ["Outside"],
+    }));
+    localStorage.setItem("vitrine-notebook-v1", JSON.stringify(notes));
+  });
+  await page.reload();
+  await button(page, "Start reading").click();
+  await button(page, "Notebook").press("Enter");
+  const entries = page.locator(".vn-entry");
+  await page.getByText("Notebook · 144").waitFor();
+  assert.equal(await entries.count(), 24, "Initial notebook rendered too many entries");
+  const query = page.getByLabel("Search bookmarks and notes");
+  await query.fill("CAFE\u0301");
+  await page.getByText("Notebook · 49").waitFor();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    button(page, "Export matches as Markdown").click(),
+  ]);
+  const file = await (await import("node:fs/promises")).readFile(await download.path(), "utf8");
+  assert.equal(file.match(/Vitrine page ID /g)?.length, 49);
+  assert.ok(file.includes("Study 49") && !file.includes("Outside"));
+  const more = button(page, "Show more notes and bookmarks");
+  for (const index of [24, 48]) {
+    await more.press("Enter");
+    await entries.nth(index).waitFor();
+    assert.ok(await entries.nth(index).evaluate(el => el === document.activeElement));
+  }
+  assert.equal(await more.count(), 0);
+  await query.fill("");
+  await page.getByText("Notebook · 144").waitFor();
+  assert.equal(await entries.count(), 24);
+  assert.ok(await query.evaluate(el => el === document.activeElement));
+  await query.fill("study 144");
+  assert.equal(await entries.count(), 1);
+  await entries.first().press("Enter");
+  await page.getByText("6 of 6", { exact: true }).waitFor();
+  await button(page, "Notebook").press("Enter");
+  const editor = page.getByLabel("Page note");
+  assert.equal(await editor.inputValue(), "Study 144");
+  page.once("dialog", dialog => dialog.accept());
+  await button(page, "Remove note").press("Enter");
+  await page.getByText("Note removed.").waitFor();
+  assert.ok(await editor.evaluate(el => el === document.activeElement));
+  assert.deepEqual(errors, []);
+  console.log("PASS 144 notebook entries at 320 px, Unicode search, full filtered export, pagination focus, jump and keyboard removal.");
+
+  // A large shared tag set must not mount a copy of every note for each
+  // collapsed subject. Mark even the other series read to check scoping.
+  await button(page, "Close notebook").press("Enter");
+  await page.evaluate(() => {
+    const key = "vitrine-notebook-v1";
+    const notes = JSON.parse(localStorage.getItem(key));
+    const progress = JSON.parse(localStorage.getItem("vitrine-progress"));
+    progress.seen = notes.map(note => note.id);
+    localStorage.setItem("vitrine-progress", JSON.stringify(progress));
+    const tags = Array.from({ length: 16 }, (_, i) => "Topic " + (i + 1));
+    for (const note of notes) note.tags = tags;
+    localStorage.setItem(key, JSON.stringify(notes));
+  });
+  await page.setViewportSize({ width: 320, height: 480 });
+  const searchTrigger = button(page, "Search page text");
+  await searchTrigger.press("Enter");
+  const words = page.getByLabel("Find words or a phrase");
+  await words.waitFor();
+  assert.ok(await words.evaluate(el => el === document.activeElement));
+  const panel = page.locator(".vt-subjects");
+  await panel.getByText("Notebook subjects", { exact: true }).press("Enter");
+  await panel.getByText("16 subjects", { exact: true }).waitFor();
+  const links = panel.locator("ol li button");
+  assert.equal(await links.count(), 0, "Collapsed subjects mounted references");
+  const topic = panel.getByText("Topic 1 · 47 notes", { exact: true });
+  await topic.press("Enter");
+  await links.first().waitFor();
+  assert.equal(await links.count(), 24);
+  await panel.getByText("Show note 1", { exact: true }).press("Enter");
+  await panel.getByText("Study 97", { exact: true }).waitFor();
+  await button(page, "Show more references for Topic 1").press("Enter");
+  await links.nth(24).waitFor();
+  assert.equal(await links.count(), 47);
+  assert.ok(await links.nth(24).evaluate(el => el === document.activeElement));
+  await topic.press("Enter");
+  await links.first().waitFor({ state: "detached" });
+  await topic.press("Enter");
+  await links.first().waitFor();
+  assert.equal(await links.count(), 24);
+  assert.equal(await panel.getByText("Study 97", { exact: true }).isVisible(), false);
+  assert.deepEqual(errors, []);
+  console.log("PASS 752 subject references deferred, scoped keyboard pagination and collapsed previews reset.");
+
+  // Two subjects can point to the same page. Their keyboard controls
+  // need the subject context without exposing the note before disclosure.
+  const second = panel.getByText("Topic 2 · 47 notes", { exact: true });
+  await second.press("Enter");
+  const jumps = panel.getByRole("button", { name: "Go to Chapter 1 · p. 1", exact: true });
+  await jumps.nth(1).waitFor();
+  assert.ok(await page.locator(".vt-search").evaluate(el => el.scrollWidth <= el.clientWidth));
+  const descriptions = controls => controls.evaluateAll(items => items.map(item =>
+    (item.getAttribute("aria-describedby") || "").split(/\s+/)
+      .map(id => document.getElementById(id)?.textContent.trim()).join(" ")));
+  assert.deepEqual(await descriptions(jumps), ["Topic 1 · 47 notes", "Topic 2 · 47 notes"]);
+  const previews = panel.getByText("Show note 1", { exact: true });
+  assert.deepEqual(await descriptions(previews), [
+    "Topic 1 · 47 notes Chapter 1 · p. 1",
+    "Topic 2 · 47 notes Chapter 1 · p. 1",
+  ]);
+  const filter = panel.getByLabel("Find a subject");
+  await filter.fill("Topic 2");
+  await panel.getByText("1 subject", { exact: true }).waitFor();
+  assert.ok(await filter.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Tab");
+  assert.ok(await second.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Tab");
+  assert.ok(await jumps.first().evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Search page text");
+  await page.getByText("1 of 6", { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+  console.log("PASS 320 px subject descriptions, keyboard filter, jump and search focus restoration.");
+  await page.close();
+}
+
+// Large saved history on top of 144 real fixture pages, not a 50k-image library.
+// Measure click through the synchronous progress save, excluding test transport.
+async function checkProgress({ freshCabinet, seed, button, errors }) {
+  const p = await freshCabinet();
+  await seed(p);
+  await p.evaluate(() => {
+    const seen = Array.from({ length: 50000 }, (_, i) => "book-" + i);
+    localStorage.setItem("vitrine-progress", JSON.stringify({
+      seen, exported: seen.slice(0, 25000), bookmarks: ["3-1-6"], page: {}, history: [],
+    }));
+  });
+  await p.reload();
+  await button(p, "Start reading").click();
+  await p.getByText("1 of 6", { exact: true }).waitFor();
+  await p.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    let start;
+    window.turns = [];
+    document.addEventListener("click", () => { start = performance.now(); }, true);
+    Storage.prototype.setItem = function (key, value) {
+      write.call(this, key, value);
+      if (key === "vitrine-progress" && start !== undefined) {
+        window.turns.push(performance.now() - start);
+        start = undefined;
+      }
+    };
+  });
+  for (let i = 0; i < 30; i++) {
+    const forward = i % 10 < 5;
+    await button(p, forward ? "Next page" : "Previous page").click();
+    const position = forward ? i % 10 + 2 : 10 - i % 10;
+    await p.getByText(position + " of 6", { exact: true }).waitFor();
+    await p.waitForFunction(n => window.turns.length === n, i + 1);
+  }
+  const times = await p.evaluate(() => window.turns.sort((a, b) => a - b));
+  await p.reload();
+  await button(p, "Resume").click();
+  await p.getByText("1 of 6", { exact: true }).waitFor();
+  const actual = await p.evaluate(() => {
+    const { seen, exported, history, bookmarks } = JSON.parse(localStorage.getItem("vitrine-progress"));
+    return [seen.length, exported.length, history[0], bookmarks];
+  });
+  assert.deepEqual(actual, [50006, 25000, "1-1-1", ["3-1-6"]]);
+  assert.deepEqual(errors, []);
+  console.log("PASS 30 page turns, 50k saved IDs, 25k exported and resume after reload.", {
+    medianMs: (times[14] + times[15]) / 2, p95Ms: times[28],
+  });
+  await checkQuotaRetry(p, button);
+  assert.deepEqual(errors, []);
+  await p.close();
+}
+
+// A bookmark grows progress by only a few characters. Fill the last block
+// down to one character and observe the browser's own write refusal.
+async function checkQuotaRetry(page, button) {
+  await page.evaluate(() => {
+    const block = "x".repeat(256 * 1024);
+    const put = (key, value) => {
+      try {
+        localStorage.setItem(key, value);
+        return true;
+      } catch (error) {
+        if (error.name !== "QuotaExceededError") throw error;
+        return false;
+      }
+    };
+    window.fillerKeys = ["quota-tail"];
+    localStorage.setItem("quota-tail", "");
+    for (let i = 0; i < 64; i++) {
+      const key = "quota-block-" + i;
+      if (!put(key, block)) break;
+      window.fillerKeys.push(key);
+      if (i === 63) throw Error("Origin quota exceeds the 16 MiB fixture budget.");
+    }
+    let available = 0;
+    for (let step = block.length; step; step >>= 1) {
+      if (put("quota-tail", "x".repeat(available + step))) available += step;
+    }
+    window.beforeQuota = localStorage.getItem("vitrine-progress");
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      try {
+        write.call(this, key, value);
+      } catch (error) {
+        if (key === "vitrine-progress") window.refusal = error.name;
+        throw error;
+      }
+    };
+  });
+  await button(page, "Bookmark").click();
+  await page.getByRole("button", { name: "Bookmark", pressed: true }).waitFor();
+  const refused = await page.evaluate(() => {
+    const unchanged = localStorage.getItem("vitrine-progress") === window.beforeQuota;
+    for (const key of window.fillerKeys) localStorage.removeItem(key);
+    return [window.refusal, unchanged];
+  });
+  assert.deepEqual(refused, ["QuotaExceededError", true]);
+  await page.getByText("Reading progress is only in this tab. Check browser storage and turn a page to retry before closing.", {exact:true}).waitFor();
+  await button(page, "Next page").click();
+  await page.getByText("2 of 6", { exact: true }).waitFor();
+  await page.getByText("Reading progress saved.", {exact:true}).waitFor();
+  await page.reload();
+  await button(page, "Resume").click();
+  await page.getByText("2 of 6", { exact: true }).waitFor();
+  const saved = await page.evaluate(() => {
+    const { seen, exported, bookmarks, history } = JSON.parse(localStorage.getItem("vitrine-progress"));
+    return [seen.length, exported.length, bookmarks.sort(), history.slice(0, 2)];
+  });
+  assert.deepEqual(saved, [50006, 25000, ["1-1-1", "3-1-6"], ["1-1-2", "1-1-1"]]);
+  await button(page, "Previous page").click();
+  await page.getByRole("button", { name: "Bookmark", pressed: true }).waitFor();
+  console.log("PASS actual localStorage quota refused a bookmark, then page turn saved it after space was freed. Verified after reload with 50k IDs.");
 }

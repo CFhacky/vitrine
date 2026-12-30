@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, firefox, webkit } from "playwright";
 import { build } from "vite";
-import { restoreLegacy } from "./legacy-backup.mjs";
+import { restoreEditions, restoreLegacy } from "./legacy-backup.mjs";
 import { restoreQuota } from "./restore-quota.mjs";
 
 const entry = fileURLToPath(
@@ -46,7 +46,7 @@ try {
   );
 
   if (engine === chromium) cases.unshift({ mode: "quota", boundary: "cabinet" });
-  cases.push({ mode: "legacy", boundary: "archive" });
+  cases.push({ mode: "legacy", boundary: "archive" }, { mode: "legacy", boundary: "editions" });
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -89,7 +89,8 @@ try {
       continue;
     }
     if (mode === "legacy") {
-      await restoreLegacy(open);
+      if (boundary === "editions") await restoreEditions(open);
+      else await restoreLegacy(open);
       assert.deepEqual(errors, []);
       await context.close();
       continue;

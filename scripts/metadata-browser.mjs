@@ -102,6 +102,12 @@ try {
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
       const names = ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      // A missing primary must survive backup without being silently
+      // replaced by another shelf that happens to exist in the library.
+      localStorage.setItem("vitrine-series-meta-v1", JSON.stringify({
+        s3: { alternateTitle: "", author: "", artist: "", tags: [], status: "",
+          notes: "", arcs: [], editionOf: "missing-primary" },
+      }));
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
         for (let n = 1; n <= 8; n++)
@@ -120,15 +126,18 @@ try {
             }
             if (id==="1-6-1") ctx.fillRect(0,0,240,360);
             const blob = await new Promise((r) => canvas.toBlob(r));
+            // Different sources can have the same printed release number.
+            const repeat = s === 2 && n === 8;
+            const printed = repeat ? 7 : n;
             rows.push({
               id,
               shelfId: "s" + s,
-              title: "Chapter " + n + " image " + j,
+              title: "Chapter " + printed + " image " + j,
               artist: "",
               notes: "",
               tags: [],
               sourcePage:
-                "https://example.org/comic/book" + s + "-chapter-" + n + "/",
+                "https://example.org/comic/book" + s + (repeat ? "-other" : "") + "-chapter-" + printed + "/",
               imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".png",
               host: "example.org",
               width: 240,
@@ -352,6 +361,11 @@ try {
   console.log(
     "PASS ambiguous legacy Studio references across backup, blocked exports, explicit same-edition relink and preserved custom order.",
   );
+  await restored.locator("#search").fill("title:The Long Crossing");
+  await restored.getByText("Primary edition unavailable", { exact: true }).waitFor();
+  assert.equal(await button(restored, "Compare editions").count(), 0);
+  assert.equal(JSON.parse(await preferences(restored)).s3.editionOf, "missing-primary");
+  console.log("PASS missing primary edition retained after restore without an invented comparison.");
   await restored.locator("#search").fill("arc:harbour watch");
   assert.deepEqual(
     await restored.locator(".vt-chapter .truncate").allTextContents(),
@@ -365,6 +379,15 @@ try {
   const choose = (name, value) => pair.getByLabel(name, { exact: true }).selectOption(value);
   await pair.waitFor();
   assert.equal(await button(pair, "Previous pair").isDisabled(), true);
+  const rightImage = pair.getByRole("img").last();
+  await choose("Second chapter", { index: 6 });
+  const prior = await rightImage.getAttribute("src");
+  assert.equal(await rightImage.getAttribute("alt"), "The Blue Orchard, Chapter 7 (item 7 of 8), page 1");
+  await choose("Second chapter", { index: 7 });
+  assert.notEqual(await rightImage.getAttribute("src"), prior);
+  assert.equal(await rightImage.getAttribute("alt"), "The Blue Orchard, Chapter 7 (item 8 of 8), page 1");
+  await pair.getByText("First page 1 · Second page 1 (item 8 of 8)").waitFor();
+  console.log("PASS distinct images and accessible release positions for repeated chapter labels.");
   // A gallery search filters to two chapters, but all chapters remain available here.
   await choose("First chapter", { index: 5 });
   await choose("Second chapter", { index: 3 });
@@ -383,10 +406,15 @@ try {
     return Array.from(context.getImageData(2, 2, 1, 1).data);
   })));
   assert.deepEqual(colors, [[181, 48, 29, 255], [31, 97, 130, 255]]);
-  await button(pair, "Next pair").click();
-  await button(pair, "Next pair").click();
-  assert.equal(await button(pair, "Next pair").isDisabled(), true);
-  await button(pair, "Previous pair").click();
+  const nextPair = button(pair, "Next pair");
+  const previousPair = button(pair, "Previous pair");
+  const focused = locator => locator.evaluate(el => el === document.activeElement);
+  await nextPair.press("Enter");
+  assert.ok(await focused(nextPair));
+  await restored.keyboard.press("Enter");
+  assert.equal(await nextPair.isDisabled(), true);
+  assert.ok(await focused(previousPair), "Lost keyboard focus at the last pair");
+  await restored.keyboard.press("Space");
   await pair.getByText("First page 3 · Second page 5").waitFor();
   for (const width of [320, 768, 1280]) {
     await restored.setViewportSize({ width, height: 700 });
@@ -402,28 +430,63 @@ try {
     await slider.press("Home");
     assert.equal(await pairImages.last().evaluate(el => el.style.opacity), "0");
     await slider.press("ArrowRight");
+    assert.equal(await slider.getAttribute("aria-valuetext"), "5%");
     assert.equal(await pairImages.last().evaluate(el => el.style.opacity), "0.05");
     const [first,second] = await positions();
     assert.deepEqual(first, second);
     assert.equal(await pair.evaluate(el => el.scrollWidth <= el.clientWidth), true, "Overflow at " + width);
     await pair.getByLabel("Overlay pages").uncheck();
   }
+  // Enlarge both inherited text and rem units. Keep the selectors
+  // readable while preserving the two-up image comparison.
+  await restored.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  for (const [width, height] of [[320, 480], [568, 320]]) {
+    await restored.setViewportSize({ width, height });
+    const edition = pair.getByLabel("Second edition", { exact: true });
+    await edition.focus();
+    assert.ok(await focused(edition));
+    assert.ok(await pair.evaluate(el => {
+      const styles = getComputedStyle(el);
+      const available = el.clientWidth - parseFloat(styles.paddingLeft) - parseFloat(styles.paddingRight);
+      return el.clientWidth >= el.scrollWidth && [...el.querySelectorAll("select")].every(select =>
+        select.getBoundingClientRect().width >= available - 1);
+    }), "Comparison controls need the full width at 200% text, " + width + "px");
+    assert.ok(await pairImages.evaluateAll(([a,b]) =>
+      a.getBoundingClientRect().right <= b.getBoundingClientRect().left));
+  }
+  await restored.evaluate(() => {
+    document.documentElement.style.removeProperty("font-size");
+    document.body.style.removeProperty("font-size");
+  });
+  console.log("PASS full-width keyboard selectors and paired images at 200% text in portrait and landscape.");
   const find=button(pair,"Find similar pages");
   await restored.setViewportSize({width:320,height:700});
   // Hold one real image decode so Cancel can be exercised without a timing race.
-  await restored.evaluate(()=>{
-    const decode=window.createImageBitmap;
-    window.createImageBitmap=async (...args)=>{
-      window.createImageBitmap=decode;
-      const bitmap=await decode(...args);
-      await new Promise(resolve=>{window.releaseBitmap=resolve;});
-      return bitmap;
-    };
-  });
-  await find.click();
-  await restored.waitForFunction(()=>typeof window.releaseBitmap==="function");
+  const holdLookup = async () => {
+    await restored.evaluate(() => {
+      const decode = window.createImageBitmap;
+      delete window.releaseBitmap;
+      window.createImageBitmap = async (...args) => {
+        window.createImageBitmap = decode;
+        const bitmap = await decode(...args);
+        window.lookupBitmap = bitmap;
+        await new Promise(resolve => { window.releaseBitmap = resolve; });
+        return bitmap;
+      };
+    });
+    await find.press("Enter");
+    await restored.waitForFunction(() => typeof window.releaseBitmap === "function");
+  };
+  const releaseLookup = async () => {
+    await restored.evaluate(() => window.releaseBitmap());
+    await restored.waitForFunction(() => window.lookupBitmap.width === 0);
+  };
+  await holdLookup();
   await button(pair,"Cancel search").click();
-  await restored.evaluate(()=>window.releaseBitmap());
+  await releaseLookup();
   await pair.getByText("Comparison cancelled.").waitFor();
   assert.equal(await pair.getByLabel("Second page").inputValue(),"4");
   await find.click();
@@ -433,12 +496,23 @@ try {
   assert.equal(await rank.count(),5);
   assert.match(await rank.first().textContent(),/^Page 2 · distance/);
   assert.equal(await pair.getByLabel("Second page").inputValue(),"4");
-  await rank.first().click();
+  await restored.setViewportSize({width:320,height:480});
+  await rank.first().press("Enter");
   assert.equal(await pair.getByLabel("Second page").inputValue(),"1");
   assert.equal(await rank.first().getAttribute("aria-pressed"),"true");
   assert.equal(await pair.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
-  await button(pair,"Hide suggestions").click();
+  const preview = pair.getByRole("group", { name: "Compared pages" });
+  await preview.waitFor();
+  assert.ok(await focused(preview));
+  assert.ok(await preview.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.top >= -1 && rect.bottom <= innerHeight + 1;
+  }), "Compared images must be in view after choosing a suggestion");
+  await restored.keyboard.press("Shift+Tab");
+  assert.ok(await focused(button(pair,"Hide suggestions")));
+  await restored.keyboard.press("Enter");
   assert.equal(await find.evaluate(el=>el===document.activeElement),true);
+  await restored.setViewportSize({width:320,height:700});
   await find.click();
   await matches.waitFor();
   await choose("Second chapter",{index:2});
@@ -447,12 +521,46 @@ try {
   await find.click();
   await pair.getByText("Choose a more detailed page to compare.").waitFor();
   assert.equal(await matches.count(),0);
+  await preview.focus();
+  await restored.keyboard.press("ArrowLeft");
+  await pair.getByText("First page 1 · Second page 1").waitFor();
+  await restored.keyboard.press("ArrowRight");
+  await pair.getByText("First page 2 · Second page 2").waitFor();
+  assert.ok(await focused(preview));
+  await previousPair.press("Enter");
+  assert.ok(await focused(nextPair), "Lost keyboard focus at the first pair");
+  console.log("PASS compared page keyboard boundaries and 320 × 480 suggestion preview focus.");
   await restored.keyboard.press("Escape");
   await pair.waitFor({state:"hidden"});
   await restored.waitForFunction(()=>document.activeElement?.textContent === "Compare editions");
   assert.equal(await history(), beforeComparison);
   assert.equal(await preferences(restored), expected);
   console.log("PASS visual cancellation, chapter-local ranking, blank-page rejection, manual edition alignment, page offsets, synchronized turns, blend geometry and keyboard opacity at three widths after transfer.");
+  // Close during a real pending decode and reopen before it resolves.
+  // The abandoned search must not steal focus or change the new selection.
+  await restored.keyboard.press("Enter");
+  await pair.waitFor();
+  await choose("First chapter", { index: 5 });
+  await choose("First page", "3");
+  await choose("Second chapter", { index: 3 });
+  await holdLookup();
+  await button(pair, "Close comparison").press("Enter");
+  await pair.waitFor({ state: "hidden" });
+  await restored.waitForFunction(() => document.activeElement?.textContent === "Compare editions");
+  await restored.keyboard.press("Space");
+  await pair.waitFor();
+  const firstPicker = pair.getByLabel("First page", { exact: true });
+  await firstPicker.focus();
+  await releaseLookup();
+  assert.ok(await focused(firstPicker));
+  assert.equal(await firstPicker.inputValue(), "0");
+  assert.equal(await matches.count(), 0);
+  await restored.keyboard.press("Escape");
+  await pair.waitFor({ state: "hidden" });
+  await restored.waitForFunction(() => document.activeElement?.textContent === "Compare editions");
+  assert.equal(await history(), beforeComparison);
+  assert.equal(await restored.locator("#search").inputValue(), "arc:harbour watch");
+  console.log("PASS pending comparison exit, keyboard reopen, isolated focus and preserved gallery filter.");
   await button(family,"The Blue Orchard").click();
   assert.equal(await restored.locator(".vt-chapter").count(),8);
   await button(restored,"Series details").click();
@@ -533,6 +641,35 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS legacy volume relink at 320px, blocked export, versioned chapter refresh and retained page order.");
 
+  await p.evaluate(() => {
+    localStorage.setItem("vitrine-notebook-v1", JSON.stringify([{
+      id: "2-4-2", series: "The Blue Orchard", chapter: "Chapter 4", page: 2,
+      changed: "2026-01-01", text: "Second colour plate", tags: ["Art"],
+    }]));
+  });
+  await p.setViewportSize({ width: 320, height: 480 });
+  await p.reload();
+  await button(p, "Resume").click();
+  const notebook = button(p, "Notebook");
+  await notebook.press("Enter");
+  const draft = p.getByLabel("Page note");
+  await draft.fill("Keep this draft");
+  p.once("dialog", dialog => dialog.dismiss());
+  await p.keyboard.press("Escape");
+  assert.equal(await draft.inputValue(), "Keep this draft");
+  assert.ok(await focused(draft));
+  p.once("dialog", dialog => dialog.accept());
+  await p.keyboard.press("Escape");
+  await p.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Notebook");
+  await p.keyboard.press("Enter");
+  await p.locator(".vn-entry").filter({ hasText: "Second colour plate" }).press("Enter");
+  await p.locator(".vr h2").filter({hasText: /The Blue Orchard.*Chapter 4/}).waitFor();
+  await p.getByText("2 of 6", { exact: true }).waitFor();
+  await p.waitForFunction(() => document.activeElement?.classList.contains("vr-stage"));
+  await p.keyboard.press("ArrowDown");
+  await p.getByText("3 of 6", { exact: true }).waitFor();
+  console.log("PASS draft cancellation, notebook focus return and cross-edition keyboard navigation.");
+  assert.deepEqual(errors, []);
 } finally {
   try {
     await browser?.close();

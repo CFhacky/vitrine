@@ -169,3 +169,13 @@ To test isolated samples, run `node --test scripts/start-check.test.mjs` and `VI
 Restore an older backup into an empty cabinet in a disposable profile. Older archives may omit settings introduced later. Vitrine leaves those settings and notebooks in place. A setting explicitly cleared in the archive is also cleared on restore. Both the full backup and any incremental update must pass verification.
 
 When adding chapters from a ZIP, reuse the original filename and title for the same edition. A matching image with different chapter paths or credits may belong to another edition. If the preview reports a conflict, inspect the saved page notes and credits before choosing a separate series name. Manual edits can also cause this warning.
+
+## Comparing editions and reopening research
+
+Focus the compared pages and use Left or Right to step through both editions. Adjust opacity with the slider. Visual suggestions check cropped margins. Confirm the artwork yourself before changing page alignment. Repeated panels can look alike.
+
+The notebook initially shows up to 24 results. **Show more notes and bookmarks** reveals the next group. Markdown export includes the entire filtered result. Expand a subject to see its references. Closing it hides revealed text previews.
+
+Page turns merge changes already saved by another tab, including bookmarks, exports and reading positions in other chapters. A bookmark alone leaves a newer resume point intact. If storage temporarily refuses a save, keep the tab open and try another edit after freeing space. Unsaved changes in memory cannot survive closing the tab. Avoid simultaneous edits to the same page.
+
+If a progress save fails, the reader warns you above the page controls. After freeing space and turning a page, wait for **Reading progress saved** before reloading. The offline desktop catalog and renderer remain test prototypes.

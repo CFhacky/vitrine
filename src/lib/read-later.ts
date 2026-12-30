@@ -32,12 +32,26 @@ export function readingListRows(
   books: Series[],
   visibleId: (id: string) => string,
 ) {
+  if (!entries.length) return [];
   const ids = new Set(entries.map((entry) => visibleId(entry.anchor)));
-  const locations = new Map<string, { series: Series; chapter: Chapter }>();
+  const locations = new Map<string, { series: Series; chapter: Chapter } | null>();
+  const keyCounts = new Map<string, number>();
   for (const series of books) {
     for (const chapter of series.chapters) {
+      // The reader opens by key after resolving the anchor. Both lookups
+      // must be unambiguous, even if a duplicate occurs on a different shelf.
+      keyCounts.set(chapter.key, (keyCounts.get(chapter.key) ?? 0) + 1);
       for (const page of chapter.pieces) {
-        if (ids.has(page.id)) locations.set(page.id, { series, chapter });
+        if (!ids.has(page.id)) continue;
+        if (
+          locations.has(page.id) ||
+          page.shelfId !== chapter.shelfId ||
+          chapter.shelfId !== series.shelfId
+        ) {
+          locations.set(page.id, null);
+        } else {
+          locations.set(page.id, { series, chapter });
+        }
       }
     }
   }
@@ -45,7 +59,10 @@ export function readingListRows(
   return entries.map((entry) => {
     const current = locations.get(visibleId(entry.anchor));
     const available =
-      current && current.series.shelfId === entry.shelf && !included.has(current.chapter.key);
+      current &&
+      current.series.shelfId === entry.shelf &&
+      keyCounts.get(current.chapter.key) === 1 &&
+      !included.has(current.chapter.key);
     if (available) included.add(current.chapter.key);
     return { entry, current: available ? current : undefined };
   });

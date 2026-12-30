@@ -1,0 +1,301 @@
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import assert from "node:assert/strict";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  rename,
+  rm,
+  symlink,
+  truncate,
+  unlink,
+  writeFile,
+  type FileHandle,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { openLocalLibrary } from "./local-library.ts";
+import { openOfflineBook } from "./offline-book.ts";
+import { previewTransfer } from "./transfer.ts";
+
+const png = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+const newer = Buffer.concat([png, Buffer.from("new")]);
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-offline-"));
+  const source = join(root, "input"),
+    storage = join(root, "managed");
+  await mkdir(storage);
+  await mkdir(join(source, "ch10"), { recursive: true });
+  await mkdir(join(source, "ch2"));
+  const writer = await openLocalLibrary(storage, source);
+  t.after(async () => {
+    writer.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  return { source, storage, writer };
+}
+
+test("Offline page turns preserve natural order and gaps without accessing reference files", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  await writeFile(join(source, "ch2/2.png"), png);
+  await writeFile(join(source, "ch2/10.png"), newer);
+  await writeFile(join(source, "ch10/1.png"), png);
+  await writer.ingest(["ch10/1.png", "ch2/10.png", "ch2/2.png"], "copy");
+  await writer.ingest(["ch2/10.png"], "reference");
+  const before = writer.list();
+  await rm(source, { recursive: true });
+  const book = await openOfflineBook(storage);
+  try {
+    assert.deepEqual(book.pages, [
+      { chapter: 1, page: 1, requiresSource: false },
+      { chapter: 1, page: 2, requiresSource: true },
+      { chapter: 2, page: 1, requiresSource: false },
+    ]);
+    assert.deepEqual(await book.read(1), { bytes: png, mime: "image/png" });
+    await assert.rejects(book.read(2), /Reconnect/);
+    assert.deepEqual((await book.read(3)).bytes, png);
+    assert.deepEqual(writer.list(), before);
+  } finally {
+    book.close();
+  }
+});
+
+test("Offline snapshots pin revisions, discard cancelled reads and reject overlapping page loads", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  const file = "ch2/2.png";
+  await writeFile(join(source, file), png);
+  await writer.ingest([file], "copy");
+  const book = await openOfflineBook(storage);
+  try {
+    await writeFile(join(source, file), newer);
+    await writer.ingest([file], "copy");
+    const abort = new AbortController();
+    const pending = book.read(1, abort.signal);
+    await assert.rejects(book.read(1), /loading/);
+    abort.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.deepEqual((await book.read(1)).bytes, png);
+    for (const invalid of [0, -1, 1.5, 2, NaN]) await assert.rejects(book.read(invalid), /Unknown/);
+  } finally {
+    book.close();
+  }
+  await assert.rejects(book.read(1), /closed/);
+  const fresh = await openOfflineBook(storage);
+  try {
+    assert.deepEqual((await fresh.read(1)).bytes, newer);
+  } finally {
+    fresh.close();
+  }
+});
+
+test("Offline reading exceeds the folder transfer limit and isolates missing objects", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  await writeFile(join(source, "1.png"), png);
+  await writeFile(join(source, "2.png"), newer);
+  await writer.ingest(["1.png", "2.png"], "copy");
+  const [first, second] = writer.list();
+  // Generate only metadata, sharing the second managed object.
+  const fixtureDb = new DatabaseSync(join(storage, "catalog.sqlite"));
+  try {
+    fixtureDb.exec(`
+      WITH RECURSIVE pages(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM pages WHERE n<4100)
+      INSERT INTO history(name,digest,mode,bytes,width,height)
+        SELECT n || '.png',digest,mode,bytes,width,height FROM pages,history WHERE name='2.png'
+    `);
+  } finally {
+    fixtureDb.close();
+  }
+  await rm(join(storage, "objects", String(first.digest)));
+  const book = await openOfflineBook(storage);
+  try {
+    assert.equal(book.pages.length, 4100);
+    await assert.rejects(book.read(1), {
+      message: "Offline page unavailable. Check the managed copy.",
+    });
+    assert.deepEqual((await book.read(4100)).bytes, newer);
+    // Even a valid replacement object at the same revision must not
+    // silently change a snapshot's contents.
+    const repair = new DatabaseSync(join(storage, "catalog.sqlite"));
+    try {
+      repair
+        .prepare("UPDATE history SET digest=?, bytes=? WHERE revision=?")
+        .run(second.digest, second.bytes, first.revision);
+    } finally {
+      repair.close();
+    }
+    await assert.rejects(book.read(1), /Page changed/);
+  } finally {
+    book.close();
+  }
+});
+
+test("Offline ordinals reject malformed relative catalog names before sorting", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  await writeFile(join(source, "ch2/2.png"), png);
+  await writer.ingest(["ch2/2.png"], "copy");
+  const db = new DatabaseSync(join(storage, "catalog.sqlite"));
+  try {
+    const rename = db.prepare("UPDATE history SET name=?");
+    for (const name of [
+      "",
+      "ch2/",
+      "/2.png",
+      "../2.png",
+      "ch2/./2.png",
+      "ch2//2.png",
+      "C:/2.png",
+      "ch2\\2.png",
+    ]) {
+      rename.run(name);
+      await assert.rejects(async () => {
+        const book = await openOfflineBook(storage);
+        book.close();
+      }, /Invalid offline catalog entry/);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("Offline reads isolate oversized and non-image objects and use bytes over filename", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  // Synthetic catalog rows model a legacy import that bypassed current admission checks.
+  await writeFile(join(source, "4.jpg"), png);
+  await writer.ingest(["4.jpg"], "copy");
+  const huge = Buffer.from(png);
+  huge.writeUInt32BE(8001, 16);
+  huge.writeUInt32BE(6000, 20);
+  const db = new DatabaseSync(join(storage, "catalog.sqlite"));
+  try {
+    const add = db.prepare(
+      "INSERT INTO history(name,digest,mode,bytes,width,height) VALUES(?,?,'copy',?,?,?)",
+    );
+    for (const [name, bytes, width, height] of [
+      ["1.png", huge, 8001, 6000],
+      ["2.png", Buffer.from("not a picture"), 1, 1],
+      ["3.png", newer, 1, 1],
+    ] as const) {
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      const object = join(storage, "objects", digest);
+      await writeFile(object, bytes);
+      if (name === "3.png") await truncate(object, 32 * 1024 * 1024 + 1);
+      add.run(name, digest, bytes.length, width, height);
+    }
+  } finally {
+    db.close();
+  }
+  const book = await openOfflineBook(storage);
+  try {
+    assert.equal(book.pages.length, 4);
+    for (const page of [1, 2, 3])
+      await assert.rejects(book.read(page), {
+        message: "Offline page unavailable. Check the managed copy.",
+      });
+    assert.deepEqual(await book.read(4), { bytes: png, mime: "image/png" });
+  } finally {
+    book.close();
+  }
+});
+
+test("Offline catalog open errors do not reveal the private directory", async (t) => {
+  const { storage } = await fixture(t);
+  await assert.rejects(openOfflineBook(join(storage, "private-title")), {
+    message: "Offline catalog unavailable. Check the managed library.",
+  });
+});
+
+test("a pinned book never substitutes a changed object or falls back to an aliased source", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  // Both slots have the same digest. Only one is managed.
+  await writeFile(join(source, "1.png"), newer);
+  await writeFile(join(source, "2.png"), newer);
+  await writer.ingest(["1.png"], "copy");
+  await writer.ingest(["2.png"], "reference");
+  const before = writer.list();
+  const object = join(storage, "objects", String(before[0].digest));
+  const book = await openOfflineBook(storage);
+  try {
+    const changed = Buffer.concat([png, Buffer.from("old")]);
+    assert.equal(newer.length, changed.length);
+    await writeFile(object, changed);
+    await assert.rejects(book.read(1), {
+      message: "Offline page unavailable. Check the managed copy.",
+    });
+    await assert.rejects(previewTransfer(writer, "Study"), /changed or damaged/i);
+    await writeFile(object, newer);
+    // A junction back to the same files must not count as reconnection.
+    await rename(source, source + "-moved");
+    await symlink(source + "-moved", source, "junction");
+    await assert.rejects(previewTransfer(writer, "Study"), /source volume changed/i);
+    assert.deepEqual((await book.read(1)).bytes, newer);
+    await assert.rejects(book.read(2), /Reconnect/);
+    await unlink(source);
+    await rename(source + "-moved", source);
+    assert.ok((await previewTransfer(writer, "Study")).size > 0);
+    await assert.rejects(book.read(2), /Reconnect/);
+    assert.deepEqual(writer.list(), before);
+  } finally {
+    book.close();
+  }
+});
+
+test("a replacement directory with identical bytes cannot retarget a pinned book", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  await writeFile(join(source, "1.png"), png);
+  await writer.ingest(["1.png"], "copy");
+  const objects = join(storage, "objects");
+  const book = await openOfflineBook(storage);
+  try {
+    await rename(objects, objects + "-moved");
+    await mkdir(objects);
+    await writeFile(join(objects, String(writer.list()[0].digest)), png);
+    await assert.rejects(book.read(1), {
+      message: "Offline page unavailable. Check the managed copy.",
+    });
+    await rm(objects, { recursive: true });
+    await rename(objects + "-moved", objects);
+    assert.deepEqual((await book.read(1)).bytes, png);
+  } finally {
+    book.close();
+  }
+});
+
+test("an aborted offline turn stops after the first native chunk and can retry", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  const path = join(source, "1.png");
+  const padded = Buffer.concat([png, Buffer.alloc(256 * 1024)]);
+  await writeFile(path, padded);
+  await writer.ingest(["1.png"], "copy");
+  const probe = await open(path, "r");
+  const prototype = Object.getPrototypeOf(probe) as FileHandle;
+  await probe.close();
+  const read = prototype.read;
+  const cancel = new AbortController();
+  const handles: FileHandle[] = [];
+  const book = await openOfflineBook(storage);
+  try {
+    const hook = t.mock.method(
+      prototype,
+      "read",
+      async function (this: FileHandle, ...args: unknown[]) {
+        const result = await Reflect.apply(read, this, args);
+        handles.push(this);
+        cancel.abort();
+        return result;
+      },
+    );
+    await assert.rejects(book.read(1, cancel.signal), { name: "AbortError" });
+    hook.mock.restore();
+    assert.equal(handles.length, 1);
+    assert.equal(handles[0].fd, -1);
+    assert.deepEqual((await book.read(1)).bytes, padded);
+  } finally {
+    book.close();
+  }
+});

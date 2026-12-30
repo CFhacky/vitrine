@@ -81,3 +81,13 @@ body:has(.vr) { overflow:hidden; }
 .vr .vr-trim button[aria-pressed=true] { text-decoration:underline; text-underline-offset:4px; }
 /* Reader chrome stays dark in every library theme. */
 .vr :focus-visible { outline:2px solid #ffb87f; outline-offset:-2px; }
+
+/* Keep the whole notification stack above the page controls, including
+   the next-page button used to retry a failed progress save. */
+body:has(.vr footer) [data-sonner-toaster][data-y-position="bottom"] {
+  bottom: calc(64px + env(safe-area-inset-bottom));
+}
+body:has(.vr) [data-sonner-toast][data-styled="true"] [data-close-button] {
+  width: 32px;
+  height: 32px;
+}

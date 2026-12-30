@@ -25,8 +25,8 @@ const preferences = {
   "vitrine-reader:unsorted": null,
   "vitrine-reader:s": '{"mode":"spread","rtl":false}',
 };
-function archive() {
-  const json = JSON.stringify({
+function archive(variant) {
+  const data = {
     pages: [
       {
         id: "p",
@@ -53,7 +53,9 @@ function archive() {
     ],
     journal: { jobs: [], quarantine: [] },
     preferences,
-  });
+  };
+  if (variant) variant(data);
+  const json = JSON.stringify(data);
   const manifest = Buffer.from(
     JSON.stringify({
       format: "vitrine-1",
@@ -64,8 +66,27 @@ function archive() {
   const size = Buffer.alloc(4);
   size.writeUInt32BE(manifest.length);
   const file = Buffer.concat([size, Buffer.from(hash(manifest)), manifest, png]);
-  assert.equal(hash(file), "1c557f3c28a661aae1a35ea631a599609e1a3cc08cf07cff4c40dff6fafb50b8");
+  if (!variant)
+    assert.equal(hash(file), "1c557f3c28a661aae1a35ea631a599609e1a3cc08cf07cff4c40dff6fafb50b8");
   return file;
+}
+
+async function restore(open, file) {
+  const owner = await open();
+  await owner.evaluate(async (bytes) => {
+    const api = window.vitrine;
+    const copy = await api.decodeBackup(new Blob([new Uint8Array(bytes)]));
+    api.validateBackupPreferences(copy.preferences);
+    await api.restoreCabinetCopy(copy, [
+      ...Object.keys(copy.preferences),
+      "vitrine-waiting-v1",
+      "vitrine-studio-v1",
+      "vitrine-notebook-v1",
+      "vitrine-series-meta-v1",
+    ]);
+  }, Array.from(file));
+  await owner.close();
+  return open();
 }
 
 export async function restoreLegacy(open) {
@@ -150,5 +171,131 @@ export async function restoreLegacy(open) {
   );
   console.log(
     "PASS 88e9b3d archive, original PNG, decimal chapter resume, bookmarks, covers and legacy preferences.",
+  );
+}
+
+// Synthetic variant, not historical bytes. Reuse the original PNG part in
+// two differently linked editions, with both legacy and anchored references.
+export async function restoreEditions(open) {
+  const otherKey = key.replace("s\n", "alt\n");
+  const printed = { key, label: "Chapter 12.10" };
+  const stale = { ...printed, label: "Chapter 12.1" };
+  const wrongEdition = { ...printed, referenceVersion: 2, anchor: "alt1" };
+  const converging = { ...printed, key: "retired", referenceVersion: 2, anchor: "p2" };
+  const cases = [[printed], [stale], [wrongEdition], [printed, converging]];
+  const arcs = cases.map((chapters, index) => ({
+    id: String(index),
+    name: "Arc " + index,
+    chapters,
+  }));
+  const studio = cases.map((items, index) => ({
+    id: String(index),
+    title: "Vol " + index,
+    shelfId: "s",
+    items,
+  }));
+  studio[0].items = [{ ...printed, pageOrder: ["p2", "p"], rotations: [["p", 90]] }];
+  const metadata = {
+    alternateTitle: "",
+    author: "",
+    artist: "",
+    tags: [],
+    status: "",
+    notes: "",
+    arcs: [],
+  };
+  const prefs = {
+    "vitrine-progress": JSON.stringify({
+      seen: ["p", "p2"],
+      page: { [key]: "p2", [otherKey]: "alt1" },
+    }),
+    "vitrine-series-meta-v1": JSON.stringify({
+      s: { ...metadata, arcs },
+      alt: { ...metadata, editionOf: "s", edition: "Reprint" },
+    }),
+    "vitrine-studio-v1": JSON.stringify(studio),
+  };
+  const file = archive((data) => {
+    const [page] = data.pages;
+    data.shelves.push({ id: "alt", name: "Ash reprint", createdAt: 2 });
+    data.pages.push(
+      { ...page, id: "p2", imageUrl: "https://example.org/page2.png", title: "Page 2", order: 2 },
+      { ...page, id: "alt1", imageUrl: "https://example.org/reprint.png", shelfId: "alt" },
+      {
+        ...page,
+        id: "short",
+        imageUrl: "https://example.org/short.png",
+        sourcePage: page.sourcePage.replace("12.10", "12.1"),
+        order: 3,
+      },
+    );
+    data.preferences = prefs;
+  });
+  const tab = await restore(open, file);
+  const actual = await tab.evaluate(async () => {
+    const api = window.vitrine;
+    const { pages, shelves, issues } = await api.readRawCabinet();
+    const progress = api.readProgress();
+    const library = api.buildLibrary(pages, shelves, new Set(progress.seen), "unsorted");
+    const records = api.decodeSeriesRecords(localStorage.getItem("vitrine-series-meta-v1"));
+    const { primary, families } = api.editionIndex(library, records);
+    const [series] = primary;
+    const arcs = records.s.arcs.map((arc) => api.arcChapters(arc, series));
+    const volumes = api
+      .readVolumes(localStorage.getItem("vitrine-studio-v1"))
+      .map((v) => api.resolveVolume(v, series));
+    const [chapter] = volumes[0].chapters;
+    return {
+      issues,
+      primary: primary.map((s) => s.shelfId),
+      editions: families
+        .get("s")
+        .map((s) => s.shelfId)
+        .sort(),
+      unresolved: [
+        arcs.slice(1).map((arc) => arc.updated),
+        volumes.slice(1).map((v) => v.updated.items),
+      ],
+      chapters: library
+        .flatMap((book) =>
+          book.chapters.map((ch) => [ch.key, ch.unread, progress.page[ch.key] ?? null]),
+        )
+        .sort(),
+      arcs: arcs.map((a) => [a.available.length, a.missing.length, a.changes]),
+      volumes: volumes.map((v) => [v.chapters.length, v.missing, v.changes]),
+      arcUpgrade: arcs[0].updated[0],
+      volumeUpgrade: volumes[0].updated.items[0],
+      order: chapter.pieces.map((p) => p.id),
+      rotation: chapter.rotations.get("p"),
+      preferences: Object.fromEntries(Object.entries(localStorage)),
+    };
+  });
+  const upgrade = { ...printed, referenceVersion: 2, anchor: "p" };
+  const decisions = [
+    [1, 0, 1],
+    [0, 1, 0],
+    [0, 1, 0],
+    [0, 2, 0],
+  ];
+  assert.deepEqual(actual, {
+    issues: [],
+    primary: ["s"],
+    editions: ["alt", "s"],
+    unresolved: [cases.slice(1), cases.slice(1)],
+    chapters: [
+      [key, 0, "p2"],
+      [otherKey, 1, "alt1"],
+      [key.slice(0, -1), 1, null],
+    ].sort(),
+    arcs: decisions,
+    volumes: decisions,
+    arcUpgrade: upgrade,
+    volumeUpgrade: { ...studio[0].items[0], ...upgrade },
+    order: ["p2", "p"],
+    rotation: 90,
+    preferences: prefs,
+  });
+  console.log(
+    "PASS linked edition resume, decimal chapters, Studio edits and unresolved mismatched, foreign or converging references without rewriting preferences.",
   );
 }

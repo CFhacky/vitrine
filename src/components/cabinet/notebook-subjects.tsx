@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { readNotes } from "@/lib/notebook";
 import { notebookSubjects, type readThrough } from "@/lib/notebook-subjects";
 
@@ -42,28 +42,71 @@ export function NotebookSubjects({ allowed, visibleId, onJump }: Props) {
       <p role="status">
         {matches.length} {matches.length === 1 ? "subject" : "subjects"}
       </p>
-      {matches.map(({ tag, references }) => (
-        <details key={tag}>
-          <summary>
-            {tag} · {references.length} {references.length === 1 ? "note" : "notes"}
-          </summary>
+      {matches.map((subject) => (
+        <Subject key={subject.tag} subject={subject} onJump={onJump} />
+      ))}
+    </>
+  );
+}
+
+const batch = 24;
+
+function Subject({
+  subject: { tag, references },
+  onJump,
+}: {
+  subject: ReturnType<typeof notebookSubjects>[number];
+  onJump: Props["onJump"];
+}) {
+  const heading = useId();
+  const [limit, setLimit] = useState(0);
+  const firstNew = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (limit > batch) firstNew.current?.focus();
+  }, [limit]);
+
+  // A note can belong to many subjects. Mount references only on demand,
+  // and forget any revealed text when the subject closes.
+  return (
+    <details
+      onToggle={(event) => {
+        if (event.target === event.currentTarget) setLimit(event.currentTarget.open ? batch : 0);
+      }}
+    >
+      <summary id={heading}>
+        {tag} · {references.length} {references.length === 1 ? "note" : "notes"}
+      </summary>
+      {limit > 0 && (
+        <>
           <ol>
-            {references.map((ref, i) => (
+            {references.slice(0, limit).map((ref, i) => (
               <li key={ref.id + "/" + i}>
-                <button type="button" onClick={() => onJump(ref.target)}>
-                  Go to {ref.chapter} · p. {ref.page}
+                <button
+                  type="button"
+                  aria-describedby={heading}
+                  ref={i === limit - batch ? firstNew : undefined}
+                  onClick={() => onJump(ref.target)}
+                >
+                  Go to <span id={heading + "-" + i}>{ref.chapter} · p. {ref.page}</span>
                 </button>
                 {ref.text && (
                   <details>
-                    <summary>Show note {i + 1}</summary>
+                    <summary aria-describedby={heading + " " + heading + "-" + i}>
+                      Show note {i + 1}
+                    </summary>
                     <p>{ref.text}</p>
                   </details>
                 )}
               </li>
             ))}
           </ol>
-        </details>
-      ))}
-    </>
+          {references.length > limit && (
+            <button type="button" onClick={() => setLimit(limit + batch)}>
+              Show more references for {tag}
+            </button>
+          )}
+        </>
+      )}
+    </details>
   );
 }

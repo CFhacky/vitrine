@@ -2,6 +2,7 @@ import type { ReadingNote } from "./notebook.ts";
 
 type SeriesOrder = { chapters: { label: string; pieces: { id: string }[] }[] };
 type Position = { chapter: string; page: number };
+type OrderedPosition = Position & { order: number };
 type Reference = Position & { id: string; target: string; text: string };
 type Subject = { tag: string; references: Reference[] };
 
@@ -12,43 +13,48 @@ export function readThrough(
   current: string,
   seen: ReadonlySet<string>,
 ) {
-  const allowed = new Map<string, Position>();
+  const allowed = new Map<string, OrderedPosition>();
   for (const chapter of series?.chapters ?? []) {
     for (const [i, piece] of chapter.pieces.entries()) {
       if (piece.id === current || seen.has(piece.id))
-        allowed.set(piece.id, { chapter: chapter.label, page: i + 1 });
+        allowed.set(piece.id, { chapter: chapter.label, page: i + 1, order: allowed.size });
       if (piece.id === current) return allowed;
     }
   }
-  return new Map<string, Position>();
+  return new Map<string, OrderedPosition>();
 }
 
 export function notebookSubjects(
   notes: ReadingNote[],
   visibleId: (id: string) => string,
-  allowed: ReadonlyMap<string, Position>,
+  allowed: ReadonlyMap<string, OrderedPosition>,
 ) {
-  const byPage = new Map<string, ReadingNote[]>();
+  // Most visited pages have no notes. Use the read-through sequence rather
+  // than walking every page again or guessing order from edition labels.
+  const rows: { note: ReadingNote; target: string; position: OrderedPosition }[] = [];
   for (const note of notes) {
+    if (!note.tags.length) continue;
     const target = visibleId(note.id);
-    if (!allowed.has(target)) continue;
-    const rows = byPage.get(target) ?? [];
-    rows.push(note);
-    byPage.set(target, rows);
+    const position = allowed.get(target);
+    if (position) rows.push({ note, target, position });
   }
+  // Stable sort preserves notebook order for notes on a stitched page.
+  rows.sort((a, b) => a.position.order - b.position.order);
   const subjects = new Map<string, Subject>();
-  for (const [target, position] of allowed) {
-    for (const note of byPage.get(target) ?? []) {
-      const added = new Set<string>();
-      for (const raw of note.tags) {
-        const tag = raw.trim();
-        const key = tag.normalize("NFKC").toLowerCase();
-        if (!key || added.has(key)) continue;
-        added.add(key);
-        const subject = subjects.get(key) ?? { tag, references: [] };
-        subject.references.push({ ...position, target, id: note.id, text: note.text });
-        subjects.set(key, subject);
-      }
+  for (const {
+    note,
+    target,
+    position: { chapter, page },
+  } of rows) {
+    const added = new Set<string>();
+    for (const raw of note.tags) {
+      const tag = raw.trim();
+      const key = tag.normalize("NFKC").toLowerCase();
+      if (!key || added.has(key)) continue;
+      added.add(key);
+      const subject = subjects.get(key) ?? { tag, references: [] };
+      subject.references.push({ chapter, page, target, id: note.id, text: note.text });
+      subjects.set(key, subject);
     }
   }
   return [...subjects.values()].sort((a, b) => a.tag.localeCompare(b.tag));
