@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openOfflineBook } from "./offline-book.ts";
 
 type Resume = { status: "none" | "unavailable" } | { status: "ready"; ordinal: number };
@@ -29,12 +30,32 @@ function catalogId(directory: string) {
   }
 }
 
+// Serialize only the final comparison and rename. Never take a write lock
+// on the catalog. SQLite releases the lock on exit, even if the host dies.
+// Keep the empty lock file so all writers continue to lock the same inode.
+function withMarkerLock(path: string, publish: () => void) {
+  const lock = path + ".lock";
+  for (const suffix of ["-journal", "-wal", "-shm"])
+    if (lstatSync(lock + suffix, { throwIfNoEntry: false })) throw Error("Invalid marker lock.");
+  const file = lstatSync(lock, { throwIfNoEntry: false });
+  if (!file) closeSync(openSync(lock, "wx", 0o600));
+  else if (!file.isFile() || file.nlink !== 1 || file.size !== 0)
+    throw Error("Invalid marker lock.");
+  const connection = new DatabaseSync(lock);
+  try {
+    connection.exec("PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE");
+    publish();
+  } finally {
+    connection.close();
+  }
+}
+
 export async function openResumableBook(directory: string) {
   const id = catalogId(directory);
   const book = await openOfflineBook(directory);
   const path = join(directory, ".vitrine-resume-v1");
   let closed = false;
-  let lastRead = 0;
+  let lastRead: { ordinal: number; signal?: AbortSignal } | undefined;
   let generation = 0;
   function markerFor(ordinal: number) {
     const page = book.identity(ordinal);
@@ -57,6 +78,10 @@ export async function openResumableBook(directory: string) {
     if (!/^[1-9][0-9]{0,15} [0-9a-f]{64}$/.test(value)) throw Error("Invalid marker.");
     return value;
   }
+  function resolveMarker(value: string) {
+    const ordinal = book.ordinalForRevision(Number.parseInt(value, 10));
+    return ordinal && markerFor(ordinal) === value ? ordinal : null;
+  }
 
   // Remember what this session observed. A second window may advance
   // progress while the first one is still decoding.
@@ -76,12 +101,12 @@ export async function openResumableBook(directory: string) {
         // pending decode and any unconfirmed paint from the old position.
         if (observed !== saved) {
           generation++;
-          lastRead = 0;
+          lastRead = undefined;
           observed = saved;
         }
         if (saved === null) return { status: "none" };
-        const ordinal = book.ordinalForRevision(Number.parseInt(saved, 10));
-        if (ordinal && markerFor(ordinal) === saved) return { status: "ready", ordinal };
+        const ordinal = resolveMarker(saved);
+        if (ordinal) return { status: "ready", ordinal };
       } catch {
         // Corrupt or unavailable progress must not block manual reading.
       }
@@ -89,15 +114,18 @@ export async function openResumableBook(directory: string) {
     },
     async read(ordinal: number, signal?: AbortSignal) {
       const turn = ++generation;
-      lastRead = 0;
+      lastRead = undefined;
       const result = await book.read(ordinal, signal);
-      if (turn === generation) lastRead = ordinal;
+      // A native read can finish before a slow decode. Keep the turn's
+      // cancellation signal until paint confirmation or supersession.
+      if (turn === generation && !closed) lastRead = { ordinal, signal };
       return result;
     },
     // The caller confirms a successful paint. Reads never move progress.
     remember(ordinal: number) {
       if (closed) throw Error("Offline book closed.");
-      if (!lastRead || ordinal !== lastRead) throw Error("Read this page before saving progress.");
+      if (!lastRead || ordinal !== lastRead.ordinal || lastRead.signal?.aborted)
+        throw Error("Read this page before saving progress.");
       const temp = path + "-" + randomUUID();
       let staged = false;
       try {
@@ -108,7 +136,10 @@ export async function openResumableBook(directory: string) {
           observed = prior;
           return;
         }
-        if (prior !== observed) throw Error("Progress changed.");
+        // A well-formed marker can belong to another catalog or a newer
+        // revision outside this snapshot. Keep manual reading read-only.
+        if (prior !== observed || (prior !== null && !resolveMarker(prior)))
+          throw Error("Progress changed.");
         const fd = openSync(temp, "wx", 0o600);
         staged = true;
         try {
@@ -117,9 +148,11 @@ export async function openResumableBook(directory: string) {
         } finally {
           closeSync(fd);
         }
-        if (markerFor(ordinal) !== marker || currentMarker() !== prior)
-          throw Error("Progress changed.");
-        renameSync(temp, path);
+        withMarkerLock(path, () => {
+          if (markerFor(ordinal) !== marker || currentMarker() !== prior)
+            throw Error("Progress changed.");
+          renameSync(temp, path);
+        });
         observed = marker;
       } catch {
         try {
@@ -132,6 +165,7 @@ export async function openResumableBook(directory: string) {
     },
     close() {
       closed = true;
+      lastRead = undefined;
       book.close();
     },
   };

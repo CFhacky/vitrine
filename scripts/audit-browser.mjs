@@ -450,9 +450,22 @@ async function run() {
   async function stallRead(page, kind, start) {
     await page.evaluate(kind => {
       delete window.releaseRead;
+      window.selectedFile = kind === "header";
+      if (window.selectedFile) {
+        const start = FileReader.prototype.readAsArrayBuffer;
+        FileReader.prototype.readAsArrayBuffer = function (blob) {
+          if (blob.size !== 4) return start.call(this, blob);
+          FileReader.prototype.readAsArrayBuffer = start;
+          window.releaseRead = () => new Promise(resolve => {
+            this.addEventListener("loadend", () => resolve(), { once: true });
+            start.call(this, blob);
+          });
+        };
+        return;
+      }
       const read = Blob.prototype.arrayBuffer;
       Blob.prototype.arrayBuffer = async function () {
-        if (kind === "header" ? this.size === 4 : this.type === "image/png") {
+        if (this.type === "image/png") {
           Blob.prototype.arrayBuffer = read;
           await new Promise(resolve => { window.releaseRead = resolve; });
         }
@@ -464,6 +477,9 @@ async function run() {
   }
   async function cancelBackup(page) {
     await button(page, "Stop backup").press("Enter");
+    // A delayed file must not keep the dialog busy or restore stale state
+    // when the underlying read eventually completes.
+    if (await page.evaluate(() => window.selectedFile)) await waitMessage(page, "Backup cancelled.");
     await page.evaluate(() => window.releaseRead());
     await waitMessage(page, "Backup cancelled.");
     await button(page, "Stop backup").waitFor({ state: "hidden" });
@@ -646,6 +662,24 @@ async function run() {
   await rejectedDelta(deltaPath, /different full backup/i);
   await button(destination, "Close").click();
   await loadBase(destination, path);
+  // Stop a real native read while checking the first base image for a
+  // delta. The previous full preview cannot become restorable again.
+  await destination.evaluate(() => {
+    const read = FileReader.prototype.readAsArrayBuffer;
+    window.abortedBase = false;
+    FileReader.prototype.readAsArrayBuffer = function (blob) {
+      if (blob.type !== "image/png") return read.call(this, blob);
+      FileReader.prototype.readAsArrayBuffer = read;
+      this.addEventListener("abort", () => { window.abortedBase = true; });
+      read.call(this, blob);
+      document.querySelectorAll("button").forEach(button => {
+        if (button.textContent.trim() === "Stop backup") button.click();
+      });
+    };
+  });
+  await rejectedDelta(deltaPath, "Backup cancelled.");
+  assert.ok(await destination.evaluate(() => window.abortedBase));
+  console.log("PASS Stop aborted an in-flight base read and cleared the previous restore action.");
   const corrupt = Buffer.from(delta);
   corrupt[corrupt.length - 1] ^= 1;
   await rejectedDelta({

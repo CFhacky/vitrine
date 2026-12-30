@@ -118,6 +118,32 @@ await withOfflineFixture(async (page, fixture) => {
   await expectStatus(/Chapter 2 · Page 1/i);
   await pixel(blue);
   console.log("PASS desktop keyboard chapter and page turns and numeric page entry.");
+  // A direct jump returns focus to the preview.
+  // The notice must be on screen even when there is no canvas to reveal.
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  await field.fill("2");
+  await field.press("Enter");
+  await expectStatus(/Source required/i);
+  await pixel(blank);
+  for (const width of [320, 568, 320]) {
+    await page.setViewportSize({ width, height: 240 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    assert(
+      await status.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return (
+          box.top >= -1 &&
+          box.bottom <= innerHeight + 1 &&
+          document.activeElement === el.closest("section")
+        );
+      }),
+      "The missing-source notice must be visible without losing preview focus.",
+    );
+  }
+  console.log("PASS missing-source notice and keyboard focus after a direct jump at 200% text.");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => window.previewClosed === true);
   assert.equal(await page.locator("canvas").count(), 0);

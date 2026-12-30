@@ -54,6 +54,11 @@ try {
     assert.match(repeat, /^([1-9]|1[0-2])$/);
     cases.splice(0, cases.length, { mode: "cycles", boundary: "images" });
   }
+  const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);
+  if (profile !== undefined) {
+    assert.ok(Number.isInteger(Number(profile)) && Number(profile) >= 2 && Number(profile) <= 255);
+    cases.splice(0, cases.length, ...["full", "delta"].map((boundary) => ({ mode: "profile", boundary })));
+  }
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -88,6 +93,16 @@ try {
         content: output.find((item) => item.type === "chunk").code,
       });
       return tab;
+    }
+    if (mode === "profile") {
+      const { profileRestore } = await import("./restore-profile.mjs");
+      await profileRestore(await open(), root, Number(profile), boundary, async () => {
+        await launch();
+        return open();
+      });
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
     }
     if (mode === "cycles") {
       const { checkStorage } = repairs

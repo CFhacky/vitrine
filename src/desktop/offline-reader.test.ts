@@ -101,7 +101,7 @@ test("A failed managed copy stops for explicit retry at the same ordinal", async
     page: 1,
     skipped: 0,
   });
-  assert.deepEqual(events, [1, 4, 4]);
+  assert.deepEqual(events, [1, 4, "clear", 4]);
 });
 
 test("Late paints and late errors never displace a newer cursor or revive a disposed reader", async () => {
@@ -125,6 +125,32 @@ test("Late paints and late errors never displace a newer cursor or revive a disp
   await assert.rejects(reader.turn(1), /closed/);
   await assert.rejects(reader.retry(), /closed/);
   assert.deepEqual(events, [1, 4, 4, "disposed", "closed"]);
+});
+
+test("A rejected jump clears the pending turn without losing the last valid retry position", async () => {
+  let finish!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const { reader, events } = fixture(() => hold);
+  const pending = reader.goTo(4);
+  assert.deepEqual(await reader.turn(1), { status: "boundary", skipped: 1 });
+  assert.deepEqual(events, [4]);
+  await assert.rejects(reader.goTo(6), /Unknown offline page/);
+  finish();
+  assert.deepEqual(await pending, { status: "superseded" });
+  assert.deepEqual(events, [4, "clear"]);
+  assert.deepEqual(await reader.retry(), {
+    status: "shown",
+    ordinal: 4,
+    chapter: 3,
+    page: 1,
+    skipped: 0,
+  });
+  await assert.rejects(reader.goTo(NaN), /Unknown offline page/);
+  await assert.rejects(reader.turn(0 as 1), /Invalid reading direction/);
+  assert.deepEqual(events, [4, "clear", 4, "clear", "clear"]);
+  reader.close();
 });
 
 test("Reference-only snapshots and empty books never request managed bytes", async () => {

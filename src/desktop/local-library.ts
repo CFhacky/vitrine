@@ -58,13 +58,34 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
+// A second failure while closing a handle must not hide a volume failure
+// and let the worker or watcher attempt every remaining page.
+async function withFileCleanup<T>(run: () => Promise<T>, cleanup: () => Promise<void>) {
+  let result: T;
+  try {
+    result = await run();
+  } catch (error) {
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      if (!storageFailure(error)) throw cleanupError;
+    }
+    throw error;
+  }
+  await cleanup();
+  return result;
+}
+
+function relativeFilename(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    !isAbsolute(name) &&
+    name.split("/").every((p) => !!p && p !== ".." && p !== "." && !/[\\:\0]/.test(p))
+  );
+}
+
 async function readRegular(root: string, name: string, signal?: AbortSignal) {
-  if (
-    !name ||
-    isAbsolute(name) ||
-    name.split("/").some((p) => !p || p === ".." || p === "." || /[\\:\0]/.test(p))
-  )
-    throw Error("Invalid relative filename.");
+  if (!relativeFilename(name)) throw Error("Invalid relative filename.");
   const file = join(root, name);
   if (!inside(root, file) || (await realpath(file)) !== file)
     throw Error("Linked files are unsupported.");
@@ -72,20 +93,26 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
   if (!info.isFile() || info.size < 1 || info.size > maxImage)
     throw Error("Expected a regular image up to 32 MiB.");
   const handle = await open(file, "r");
-  try {
-    const bytes = Buffer.alloc(info.size);
-    let n = 0;
-    while (n < bytes.length) {
-      signal?.throwIfAborted();
-      const { bytesRead } = await handle.read(bytes, n, Math.min(256 * 1024, bytes.length - n), n);
-      if (!bytesRead) throw Error("File changed while reading.");
-      n += bytesRead;
-    }
-    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
-    return { bytes, info };
-  } finally {
-    await handle.close();
-  }
+  return withFileCleanup(
+    async () => {
+      const bytes = Buffer.alloc(info.size);
+      let n = 0;
+      while (n < bytes.length) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await handle.read(
+          bytes,
+          n,
+          Math.min(256 * 1024, bytes.length - n),
+          n,
+        );
+        if (!bytesRead) throw Error("File changed while reading.");
+        n += bytesRead;
+      }
+      if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+      return { bytes, info };
+    },
+    () => handle.close(),
+  );
 }
 
 async function persist(
@@ -125,7 +152,7 @@ async function persist(
       await handle.close();
     }
   }
-  try {
+  await withFileCleanup(async () => {
     // Keep the original inode open through cleanup. A replacement can appear
     // at the same path while writing, syncing or waiting for the link.
     owned = await handle.stat({ bigint: true });
@@ -141,17 +168,7 @@ async function persist(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-  } catch (error) {
-    try {
-      await closeStage();
-    } catch (cleanupError) {
-      // A replaced or missing path must not mask a volume error and let
-      // the worker or watcher repeatedly attempt every remaining page.
-      if (!storageFailure(error)) throw cleanupError;
-    }
-    throw error;
-  }
-  await closeStage();
+  }, closeStage);
   // Removing the staging link can change ctime. Capture metadata afterwards.
   return verifyObject();
 }
@@ -162,11 +179,10 @@ async function persist(
 // needs a platform-specific durability check.
 async function syncDirectory(path: string) {
   const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
+  await withFileCleanup(
+    () => dir.sync(),
+    () => dir.close(),
+  );
 }
 
 const latestRows =
@@ -238,6 +254,63 @@ function checkBinding(db: DatabaseSync, key?: string) {
     throw Error(
       "This catalog belongs to a different source. Reopen without a source to read managed copies.",
     );
+  return binding;
+}
+
+// SQLite's quick_check does not validate image or queue semantics. Check
+// the frozen rows, including disconnected references, before copying bytes.
+// A prior revision may be superseded while a job waits, but must still name
+// the same input. Never probe a queued path on the external volume here.
+async function validateSnapshotRows(db: DatabaseSync, queue: boolean, signal?: AbortSignal) {
+  let count = 0;
+  for (const row of db.prepare("SELECT * FROM history").iterate()) {
+    if (
+      typeof row.revision !== "number" ||
+      !Number.isSafeInteger(row.revision) ||
+      row.revision < 1 ||
+      !relativeFilename(row.name) ||
+      typeof row.digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(row.digest) ||
+      (row.mode !== "copy" && row.mode !== "reference") ||
+      typeof row.bytes !== "number" ||
+      row.bytes < 1 ||
+      row.bytes > maxImage ||
+      typeof row.width !== "number" ||
+      row.width < 1 ||
+      typeof row.height !== "number" ||
+      row.height < 1 ||
+      row.width * row.height > 48_000_000
+    )
+      throw Error("Invalid snapshot revision.");
+    if (++count % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    signal?.throwIfAborted();
+  }
+  if (!queue) return 0;
+  const jobs = db.prepare(`
+    SELECT q.id, q.name, q.digest, q.prior, h.name AS priorName
+    FROM copy_queue AS q LEFT JOIN history AS h ON h.revision = q.prior
+    ORDER BY q.id COLLATE BINARY
+  `);
+  let previous: string | undefined;
+  let batch = 0;
+  let pages = 0;
+  for (const row of jobs.iterate()) {
+    if (previous !== row.id) batch = 0;
+    if (
+      typeof row.id !== "string" ||
+      !row.id ||
+      ++batch > 4096 ||
+      !relativeFilename(row.name) ||
+      typeof row.digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(row.digest) ||
+      (row.prior !== null && row.name !== row.priorName)
+    )
+      throw Error("Invalid snapshot queue entry.");
+    previous = row.id;
+    if (++pages % 256 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    signal?.throwIfAborted();
+  }
+  return pages;
 }
 
 // V1 did not store the root. Only migrate when all current files match their
@@ -374,7 +447,7 @@ export async function openLocalLibrary(
       // needs recovery. Validate before attaching a source or migrating v1.
       if (input) hasCopyQueue(db);
     }
-    if (version === 2) checkBinding(db, key);
+    const pinnedBinding = version === 2 ? checkBinding(db, key) : key;
     const catalogFile = await lstat(catalog);
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
     const legacy = version === 1 && input ? await verifyLegacySource(db, input) : undefined;
@@ -702,19 +775,16 @@ export async function openLocalLibrary(
         if (copied.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
           throw Error("Snapshot catalog failed verification.");
         checkHistory(copied);
-        if (hasCopyQueue(copied))
-          queued = Number(copied.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n);
+        if (copied.prepare("PRAGMA user_version").get()?.user_version !== (input ? 2 : version))
+          throw Error("Snapshot catalog version changed. Reopen the library.");
+        if (pinnedBinding) checkBinding(copied, pinnedBinding);
+        queued = await validateSnapshotRows(copied, hasCopyQueue(copied), signal);
         // Walk frozen history, including superseded revisions.
         for (const row of copied.prepare("SELECT * FROM history ORDER BY revision").iterate()) {
           signal?.throwIfAborted();
           const { revision, mode, digest } = row;
-          if (
-            typeof revision !== "number" ||
-            typeof row.name !== "string" ||
-            typeof digest !== "string" ||
-            !/^[a-f0-9]{64}$/.test(digest) ||
-            (mode !== "copy" && mode !== "reference")
-          )
+          // validateSnapshotRows checked every key on this immutable copy.
+          if (typeof revision !== "number" || typeof digest !== "string")
             throw Error("Invalid snapshot revision.");
           revisions++;
           if (mode === "reference") {

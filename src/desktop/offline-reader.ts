@@ -23,10 +23,18 @@ export function createOfflineReader(book: Snapshot, renderer: Renderer) {
   let generation = 0;
   let closed = false;
 
+  function rejectTurn(message: string): never {
+    // Validation happens before renderer.show. Invalidate the pending
+    // result and clear its pixels here, leaving the retry cursor intact.
+    generation++;
+    renderer.cancel();
+    throw Error(message);
+  }
+
   async function visit(ordinal: number, skipped: number): Promise<Result> {
     if (closed) throw Error("Offline reader closed.");
     if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > book.pages.length)
-      throw Error("Unknown offline page.");
+      rejectTurn("Unknown offline page.");
     const request = ++generation;
     cursor = ordinal;
     const { chapter, page, requiresSource } = book.pages[ordinal - 1];
@@ -52,7 +60,7 @@ export function createOfflineReader(book: Snapshot, renderer: Renderer) {
     retry: () => visit(cursor, 0),
     async turn(direction: 1 | -1): Promise<Result> {
       if (closed) throw Error("Offline reader closed.");
-      if (direction !== 1 && direction !== -1) throw Error("Invalid reading direction.");
+      if (direction !== 1 && direction !== -1) rejectTurn("Invalid reading direction.");
       let skipped = 0;
       for (let n = cursor + direction; n >= 1 && n <= book.pages.length; n += direction) {
         if (!book.pages[n - 1].requiresSource) return visit(n, skipped);

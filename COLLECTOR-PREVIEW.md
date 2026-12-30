@@ -48,11 +48,21 @@ Run Verify cabinet before replacing damaged images. A replacement keeps the same
 
 After joining split pages, open **Notebook** and use **Note location** to edit the joined page, top original or bottom original independently. Each note keeps its ID. The reader bookmark button reflects all bookmarks on the displayed image. Turning it off removes those bookmarks together and keeps the notes. Undo immediately or choose **Restore split originals** after reopening. A note written for the whole join appears under **Previous join** on the top original. A cover or resume point set on the whole join also returns to that page. References to either original return to their own pages.
 
-Restore requires a secure context with Web Locks, such as the local preview in Chrome. Keep the other tabs closed. If a restore is interrupted, reopen the same origin and profile. Vitrine checks for a committed cabinet before loading preferences. It keeps a completed restore or rolls back its pending journal rows and unchanged preference writes. Run **Verify cabinet** before continuing. If recovery fails, make storage space available and reload without clearing site data. If other edits remain, retry the backup in a fresh profile.
+Restore requires a secure context with Web Locks, such as the local preview in Chrome. Keep the other tabs closed. If a restore is interrupted, reopen the same origin and profile. Vitrine checks for a committed cabinet before loading preferences. It keeps a completed restore or rolls back its pending journal rows and unchanged preference writes. Run **Verify cabinet** before continuing. If other edits remain, retry the backup in a fresh profile.
+
+### If the library becomes unavailable
+
+If the library database version changes during editing, Vitrine closes open dialogs, pauses editing and focuses the **Library unavailable** notice. Close the other Vitrine tabs. Keep the original browser profile and **do not clear site data**.
+
+- If the notice says the library needs a newer Vitrine, update Vitrine before reloading.
+- If Vitrine cannot open the library or check an interrupted restore, check storage permissions and available space first.
+- If the restore checkpoint is unreadable, Vitrine keeps it and leaves the editor closed. Keep the original profile intact and test a verified backup in a separate, empty profile.
+
+When you’re ready to retry, press Tab from the notice to reach **Reload Vitrine**, then press Enter.
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and eighteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and nineteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
@@ -180,9 +190,9 @@ Page turns merge changes already saved by another tab, including bookmarks, expo
 
 If a progress save fails, the reader warns you above the page controls. After freeing space and turning a page, wait for **Reading progress saved** before reloading. The offline desktop catalog and renderer remain test prototypes.
 
-## If a backup stops during an import
+## If a backup stops because something changed
 
-Moving a page out of **Held for review** can change two storage records while a backup is being prepared. If Vitrine reports a change, let edits finish in every tab and try the download again. No partial file is offered. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
+Vitrine can stop a backup if you move a page out of **Held for review**, change reader settings or edit the import queue while it prepares the file. No partial file is offered. Let edits finish in every Vitrine tab, then try the download again. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
 
 ## Testing the offline reader
 
@@ -193,13 +203,18 @@ These are disposable development fixtures. They generate their own images and do
 - With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. The launcher removes the temporary directory when it exits.
 - To exercise the catalog and queue under the same Electron runtime, run `ELECTRON_RUN_AS_NODE=1 /absolute/path/to/electron --experimental-strip-types --test --test-concurrency=1 src/desktop/*.test.ts`.
 
-Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Direct jumps to missing references report that the source is needed. Normal page turns report how many references were skipped. A damaged managed page stops the turn and offers a retry. Escape closes the preview.
+Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Escape closes the preview.
+
+- **Source required** appears when you jump directly to a linked page. Ordinary page turns skip these pages and report how many were skipped. The offline preview reads managed copies only. To check a linked image, reconnect the original drive and open the native catalog with its original input folder.
+- **Page unavailable** means the preview could not read a managed copy. Check that copy, then choose **Retry page** to try the same position again.
 
 The Electron check runs offscreen on Linux. It does not install a desktop app, test a Windows drive, or settle the choice of native shell.
 
 For a tall page, choose **Fit width** and use Shift with Up or Down to pan. **Fit page** shows the whole page again. The next page starts at the top. Changing the fit keeps the original pixels.
 
 The experimental Electron host saves the last successfully displayed managed page in a local marker beside the catalog. Adding earlier pages keeps the same destination. If the catalog or page was replaced, or the marker cannot be read, the preview warns you and allows reading from the beginning without updating the marker. Damaged copies and disconnected references do not advance progress. The marker is specific to this catalog and is outside browser backups. The fixture exercises these paths with synthetic inputs.
+
+The first save creates an empty `.vitrine-resume-v1.lock` file beside the marker. Leave it in place. Two cooperating hosts use it to prevent a late save from overwriting another window’s progress. If the preview reports a save problem, close the other window and reopen the book to check the position. A partial page turn cannot advance the bookmark.
 
 ## Which recovery copy to test
 
@@ -220,4 +235,10 @@ node --experimental-strip-types --test src/desktop/transfer.test.ts
 
 The native host calls `snapshot(parent)` on the open library. Use a private backup folder outside both managed storage and source images. The host creates a separate directory for each attempt. A completed snapshot has its own `catalog.sqlite` and `objects` directory. A pending index and partial objects cannot be opened as a backup. Leave them alone while workers may be active and retry to a fresh directory.
 
-For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. The host requires hard-link support. Windows, removable media and actual power failure remain untested.
+For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. If the snapshot reports a problem with the catalog version, source binding or queue, keep the original catalog and its source. Reopen the correct library and check the pending jobs. A disconnected reference still requires its original source even when the snapshot passes. The host requires hard-link support. Windows, removable media and actual power failure remain untested.
+
+## Check that a restored copy is independent
+
+In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
+
+The Linux Chromium result includes sampled browser process memory in KiB. The Firefox and WebKit runs check the same images without reporting process memory. This fixture covers loss of access after verification. Keep your own backup media connected during verification and keep your original files until you have checked the restored copy.

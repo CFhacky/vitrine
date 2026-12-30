@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import {
   copyFile,
   mkdir,
@@ -83,7 +86,44 @@ test("A marker from a separate identical catalog stays unresolved", async (t) =>
   await book.read(1);
   book.remember(1);
   await copyFile(a.marker, b.marker);
-  assert.deepEqual((await b.open()).resume(), { status: "unavailable" });
+  const copied = await b.open();
+  assert.deepEqual(copied.resume(), { status: "unavailable" });
+  await copied.read(2);
+  assert.throws(() => copied.remember(2), /Could not save/);
+  assert.deepEqual(await readFile(b.marker), await readFile(a.marker));
+});
+
+test("manual reads cannot overwrite a marker with a valid shape but the wrong digest", async (t) => {
+  const { open, marker } = await fixture(t);
+  const first = await open();
+  await first.read(1);
+  first.remember(1);
+  const saved = await readFile(marker, "utf8");
+  const damaged = saved.slice(0, -1) + (saved.endsWith("0") ? "1" : "0");
+  await writeFile(marker, damaged);
+  const fresh = await open();
+  await fresh.read(2);
+  assert.throws(() => fresh.remember(2), /Could not save/);
+  assert.deepEqual(fresh.resume(), { status: "unavailable" });
+  assert.equal(await readFile(marker, "utf8"), damaged);
+  await writeFile(marker, saved);
+  assert.deepEqual(fresh.resume(), { status: "ready", ordinal: 1 });
+  await fresh.read(2);
+  fresh.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});
+
+test("a pinned book cannot overwrite another window's bookmark for a newly added page", async (t) => {
+  const { open, writer } = await fixture(t);
+  const pinned = await open();
+  await writer.ingest(["1.png"], "copy");
+  const fresh = await open();
+  await fresh.read(1);
+  fresh.remember(1);
+  assert.deepEqual(pinned.resume(), { status: "unavailable" });
+  await pinned.read(2);
+  assert.throws(() => pinned.remember(2), /Could not save/);
+  assert.deepEqual(fresh.resume(), { status: "ready", ordinal: 1 });
 });
 
 test("Malformed or linked progress cannot overwrite another file or block manual reads", async (t) => {
@@ -175,4 +215,106 @@ test("An unavailable marker keeps manual reads working and a repaired marker can
   book.remember(2);
   assert.deepEqual(book.resume(), { status: "ready", ordinal: 2 });
   assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});
+
+test("cancelling during decode cannot move the offline bookmark after a completed read", async (t) => {
+  const { open } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  book.remember(1);
+  const turn = new AbortController();
+  await book.read(2, turn.signal);
+  // Native bytes arrived, but the user left while the renderer decoded.
+  turn.abort();
+  assert.throws(() => book.remember(2), /before saving/);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 1 });
+  await book.read(2);
+  book.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});
+
+function competingWriter(dir: string, exitBeforeRename = false) {
+  const entry = new URL("./offline-resume.ts", import.meta.url).href;
+  return spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { openResumableBook } from ${JSON.stringify(entry)};
+      const book = await openResumableBook(process.argv[1]);
+      try {
+        await book.read(2);
+        if (${exitBeforeRename}) {
+          fs.renameSync = () => process.exit(37);
+          syncBuiltinESMExports();
+        }
+        book.remember(2);
+      } catch (error) {
+        if (error.message !== "Could not save offline reading progress.") throw error;
+        process.exitCode = 42;
+      } finally {
+        book.close();
+      }`,
+      dir,
+    ],
+    { encoding: "utf8", timeout: 10000 },
+  );
+}
+
+test("another process cannot save between the marker comparison and rename", async (t) => {
+  const { dir, open, marker } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  let contender: ReturnType<typeof competingWriter> | undefined;
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === marker) contender = competingWriter(dir);
+    rename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    book.remember(1);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  assert.ok(contender);
+  assert.equal(contender.status, 42, contender.stderr);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 1 });
+  assert.equal(competingWriter(dir).status, 0);
+  assert.deepEqual(book.resume(), { status: "ready", ordinal: 2 });
+});
+
+test("an interrupted marker rename keeps the old position and releases the writer lock", async (t) => {
+  const { dir, open, marker } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  book.remember(1);
+  const saved = await readFile(marker);
+  const child = competingWriter(dir, true);
+  assert.equal(child.status, 37, child.stderr);
+  assert.deepEqual(await readFile(marker), saved);
+  await book.read(2);
+  book.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});
+
+test("manual reads need no lock and a conflicting lock file is left untouched", async (t) => {
+  const { open, marker } = await fixture(t);
+  const lock = marker + ".lock";
+  const book = await open();
+  await book.read(1);
+  assert.equal(fs.existsSync(lock), false);
+  for (const path of [lock, lock + "-journal", lock + "-wal", lock + "-shm"]) {
+    await writeFile(path, "other", { flag: "wx" });
+    assert.throws(() => book.remember(1), /Could not save/);
+    assert.deepEqual(book.resume(), { status: "none" });
+    assert.equal(await readFile(path, "utf8"), "other");
+    fs.unlinkSync(path);
+  }
+  book.remember(1);
+  assert.equal((await readFile(lock)).length, 0);
 });

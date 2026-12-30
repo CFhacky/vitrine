@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -44,7 +44,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
   const png = (pixel) =>
     nativeImage.createFromBitmap(Buffer.from(pixel), { width: 1, height: 1 }).toPNG();
   const red = png([0, 0, 255, 255]);
-  const blue = png([255, 0, 0, 255]);
+  const blue = Buffer.concat([png([255, 0, 0, 255]), Buffer.alloc(256 * 1024)]);
   await writeFile(join(source, "ch2/2.png"), red);
   await writeFile(join(source, "ch2/10.png"), blue);
   await writeFile(join(source, "ch10/1.png"), blue);
@@ -272,26 +272,40 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     ]);
     assert.deepEqual(exposed.refused, Array(8).fill(null));
     assert.deepEqual(reads, [1, 3, 3, 1, 1, 1, 3, 1]);
-    // Hold a real IPC request before touching disk. Changing direction
-    // or closing the preview must cancel the host read.
+    // Pause after the first native chunk of a multi-chunk image. Changing
+    // direction or closing must stop further reads and release the handle.
+    const probe = await open(object, "r");
+    const prototype = Object.getPrototypeOf(probe);
+    await probe.close();
+    const readChunk = prototype.read;
     async function checkCancellation(action) {
       const read = book.read;
+      const handles = [];
       const started = Promise.withResolvers();
       const release = Promise.withResolvers();
       const settled = Promise.withResolvers();
       book.read = async (ordinal, signal) => {
         book.read = read;
-        started.resolve(signal);
-        await release.promise;
+        prototype.read = async function (...args) {
+          const chunk = await Reflect.apply(readChunk, this, args);
+          if (args[0]?.length === blue.length) {
+            handles.push(this);
+            started.resolve(signal);
+            await release.promise;
+          }
+          return chunk;
+        };
         try {
           return await read(ordinal, signal);
         } finally {
+          prototype.read = readChunk;
           settled.resolve();
         }
       };
       await click("Next page");
-      const signal = await started.promise;
+      const signal = await Promise.race([started.promise, settled.promise]);
       try {
+        assert.ok(signal, "No native read observed");
         assert.equal(await inspect("window.readFixturePage(1)"), null);
         await inspect("window.cancelFixtureRead(1)");
         assert.equal(signal.aborted, false);
@@ -302,6 +316,8 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
         release.resolve();
         await settled.promise;
       }
+      assert.equal(handles.length, 1, action + " read beyond the first chunk");
+      assert.equal(handles[0].fd, -1);
     }
     await checkCancellation("Previous page");
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
@@ -311,7 +327,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     assert.equal(await readFile(marker, "utf8"), "broken");
     assert.equal(denied, 0);
     console.log(
-      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and host read cancellation.",
+      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC, native read cancellation and handle release.",
     );
   } finally {
     ipcMain.removeHandler("readPage");

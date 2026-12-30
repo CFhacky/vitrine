@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { detachStoredBlobs } from "./page-digest.ts";
 import { collectPdfOriginals } from "./pdf-retention.ts";
 import {
   encodeBackup,
@@ -224,6 +225,120 @@ test("full and delta restore reject payloads lost through missing or repeated pa
     await assert.rejects(decodeBackup(invalid), /Invalid/);
     await assert.rejects(encodeBackup(source, invalid), /Invalid/);
     await assert.rejects(decodeBackup(await rewrite(delta, change), full), /Invalid/);
+  }
+});
+
+test("a shared edition image remains readable without permitting hidden aliases", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [[full, undefined], [delta, full]] as const) {
+    const shared = await rewrite(file, (copy) => {
+      const page = { ...copy.pages[0], id: "edition", order: 1 };
+      delete page.originals;
+      copy.pages.push(page);
+    });
+    const restored = await decodeBackup(shared, base);
+    assert.equal(restored.pages.length, 2);
+    assert.equal(await restored.pages[1].blob.text(), "joined");
+    const extra = await rewrite(shared, (copy) => {
+      Object.assign(copy.pages[0], { extension: { blob: { imagePart: 0 } } });
+    });
+    await assert.rejects(decodeBackup(extra, base), /Invalid/);
+  }
+});
+
+test("shared v1 parts support nested originals without admitting unrelated metadata", async () => {
+  const full = await encodeBackup(source);
+  const shared = await rewrite(full, (copy) => {
+    const original = copy.pages[0].originals![0];
+    Object.assign(original, { originals: [{ ...original, id: "nested" }] });
+  });
+  const restored = await decodeBackup(shared);
+  assert.equal(await restored.pages[0].originals?.[0].originals?.[0].blob.text(), "original");
+  const extra = await rewrite(shared, (copy) => {
+    Object.assign(copy.pages[0].originals![0], { extension: { imagePart: 1 } });
+  });
+  await assert.rejects(decodeBackup(extra), /Invalid/);
+});
+
+test("a second nested reference cannot alias an otherwise complete part inventory", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [
+    [full, undefined],
+    [delta, full],
+  ] as const) {
+    // All three legitimate references still exist. A presence check alone
+    // would allow a fourth reference to reuse the held image.
+    const extra = await rewrite(file, (copy) => {
+      Object.assign(copy.pages[0], { extension: { thumbnail: { imagePart: 2 } } });
+    });
+    const error = { message: "Invalid, damaged or unsupported Vitrine backup." };
+    await assert.rejects(inspectBackup(extra, base), error);
+    if (!base) {
+      await assert.rejects(encodeBackup(source, extra), error);
+      await assert.rejects(verifyTransferBackup(extra, []), error);
+    }
+  }
+});
+
+test("a null part descriptor fails index validation before reading the base or payload", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [
+    [full, undefined],
+    [delta, full],
+  ] as const) {
+    const length = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    const index = JSON.parse(await file.slice(68, length + 68).text());
+    index.images[1] = null;
+    const damaged = archive(Buffer.from(JSON.stringify(index)), file.slice(length + 68));
+    const events: BackupProgress[] = [];
+    await assert.rejects(inspectBackup(damaged, base, { onProgress: (e) => events.push(e) }), {
+      message: "Invalid, damaged or unsupported Vitrine backup.",
+    });
+    assert.deepEqual(events, []);
+  }
+});
+
+test("queued cancellation prevents the next detached original read", async () => {
+  const full = await encodeBackup(source);
+  const copy = structuredClone(source);
+  const original = copy.pages[0].originals![0];
+  let reads = 0;
+  class Probe extends Blob {
+    override async arrayBuffer() {
+      reads++;
+      return super.arrayBuffer();
+    }
+  }
+  original.blob = new Probe([original.blob]);
+  // Node's unknown browser agent with a window exercises the same defensive
+  // detachment path as WebKit. Keep the override local to this test.
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  try {
+    assert.ok(detachStoredBlobs());
+    for (const base of [undefined, full]) {
+      const controller = new AbortController();
+      const reason = Error("Stop before the original");
+      await assert.rejects(
+        encodeBackup(copy, base, {
+          signal: controller.signal,
+          onProgress({ phase, completed }) {
+            if (phase === "encode" && completed === 1)
+              queueMicrotask(() => controller.abort(reason));
+          },
+        }),
+        reason,
+      );
+      assert.equal(reads, 0);
+    }
+    await encodeBackup(copy);
+    assert.equal(reads, 1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
   }
 });
 
@@ -632,12 +747,12 @@ test("transfer verification requires all source digests in order and checks ever
     bytes: text.length,
   }));
   const full = await encodeBackup(copy);
-  const order = copy.pages.map(({notes,sourceDigest}) => ({notes,sourceDigest}));
-  await verifyTransferBackup(full, order);
-  await assert.rejects(verifyTransferBackup(full, [...order].reverse()), /Incomplete/);
-  await assert.rejects(verifyTransferBackup(full, order.slice(1)), /Incomplete/);
+  const expected = copy.pages.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
+  await verifyTransferBackup(full, expected);
+  await assert.rejects(verifyTransferBackup(full, [...expected].reverse()), /Incomplete/);
+  await assert.rejects(verifyTransferBackup(full, expected.slice(1)), /Incomplete/);
   const damaged = new Blob([full.slice(0, -1), "!"]);
-  await assert.rejects(verifyTransferBackup(damaged, order), /Invalid/);
+  await assert.rejects(verifyTransferBackup(damaged, expected), /Invalid/);
   copy.pages[0].sourceDigest = digests[1];
   await assert.rejects(
     verifyTransferBackup(await encodeBackup(copy), copy.pages),
@@ -762,5 +877,38 @@ test("a deferred stop at the last verification report wins before metadata valid
       reason,
     );
     await inspectBackup(file, base);
+  }
+});
+
+test("a paired delta rechecks every base byte without copying live verified images twice", async () => {
+  let damaged = false;
+  class Medium extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      const bytes = super.slice(start, end, type);
+      // Only damage a payload. Leave the checksummed index intact.
+      return damaged && start && start > 68 ? new Blob([new Uint8Array(bytes.size)]) : bytes;
+    }
+  }
+  const full = new Medium([await encodeBackup(source)]);
+  const delta = await encodeBackup(source, full);
+  const prior = await decodeBackup(full);
+  Object.defineProperty(prior.pages[0].blob, "slice", { value: () => new Blob(["edited"]) });
+  const Original = globalThis.Blob;
+  let detached = 0;
+  globalThis.Blob = new Proxy(Original, {
+    construct(ctor, args, target) {
+      for (const part of args[0] ?? []) if (part instanceof ArrayBuffer) detached += part.byteLength;
+      return Reflect.construct(ctor, args, target);
+    },
+  });
+  try {
+    const result = await decodeBackup(delta, full);
+    assert.equal(await result.pages[0].blob.text(), "joined");
+    assert.equal(await prior.pages[0].blob.text(), "joined");
+    damaged = true;
+    await assert.rejects(decodeBackup(delta, full), /damaged/);
+    assert.equal(detached, 0);
+  } finally {
+    globalThis.Blob = Original;
   }
 });
