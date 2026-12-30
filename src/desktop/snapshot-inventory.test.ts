@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
 import { openLocalLibrary } from "./local-library.ts";
 
-test("offline recovery verifies all historical copies and excludes pending or abandoned bytes", async (t) => {
+async function fixture(t: TestContext) {
   const base = await mkdtemp(join(tmpdir(), "vitrine-copy-audit-"));
   t.after(() => rm(base, { recursive: true, force: true, maxRetries: 3 }));
   const source = join(base, "source"),
@@ -19,6 +20,11 @@ test("offline recovery verifies all historical copies and excludes pending or ab
   );
   const image = (id: number) => Buffer.concat([png, Buffer.from([id])]);
   const db = await openLocalLibrary(library, source);
+  return { source, library, backup, db, image };
+}
+
+test("offline recovery verifies all historical copies and excludes pending or abandoned bytes", async (t) => {
+  const { source, library, backup, db, image } = await fixture(t);
   let digest: string, job: string;
   try {
     for (const [i, name] of ["page", "pending", "external"].entries())
@@ -81,3 +87,44 @@ test("offline recovery verifies all historical copies and excludes pending or ab
     original.close();
   }
 });
+
+for (const mode of ["reference", "copy"] as const) {
+  test(
+    "snapshot cancellation reaches long runs of " + mode + " revisions before a damaged tail",
+    async (t) => {
+      const { source, library, backup, db, image } = await fixture(t);
+      t.after(() => db.close());
+      await writeFile(join(source, "a.png"), image(0));
+      await db.ingest(["a.png"], "copy");
+      const writer = new DatabaseSync(join(library, "catalog.sqlite"));
+      try {
+        // After one real copy there is no further object I/O. A stop queued
+        // from its progress callback must run before inspecting the bad row.
+        writer.exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4096)
+        INSERT INTO history(name,digest,mode,bytes,width,height)
+        SELECT name,CASE WHEN x=4096 THEN 'invalid' ELSE digest END,'${mode}',bytes,width,height
+        FROM c CROSS JOIN history WHERE revision=1`);
+        const stop = new AbortController();
+        await assert.rejects(
+          db.snapshot(backup, {
+            signal: stop.signal,
+            onCopy: () => {
+              setImmediate(() => stop.abort());
+            },
+          }),
+          { name: "AbortError" },
+        );
+        await assert.rejects(db.snapshot(backup), /Invalid snapshot revision/);
+        for (const folder of await readdir(backup))
+          assert.equal((await readdir(join(backup, folder))).includes("catalog.sqlite"), false);
+        writer.exec("DELETE FROM history WHERE digest='invalid'");
+        const copy = await db.snapshot(backup);
+        assert.equal(copy.revisions, 4096);
+        assert.equal(copy.objects, 1);
+        assert.equal(copy.references, mode === "reference" ? 4095 : 0);
+      } finally {
+        writer.close();
+      }
+    },
+  );
+}

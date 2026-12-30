@@ -1,3 +1,4 @@
+import { revealDialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { MAX_READER_TRIM, validReaderTrim } from "@/lib/reader-trim";
 import { pageTargets } from "@/lib/page-targets";
@@ -249,7 +250,7 @@ export function ReadView({
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
       </header>}
       <Dialog.Overlay className="absolute inset-0 z-10" />
-      <Dialog.Content className="vr-options"
+      <Dialog.Content onFocusCapture={revealDialogFocus} className="vr-options"
         onOpenAutoFocus={event => { event.preventDefault(); layout.current?.focus(); }}
         onKeyDown={event => event.stopPropagation()}>
         <Dialog.Title asChild><strong>Reading settings</strong></Dialog.Title>

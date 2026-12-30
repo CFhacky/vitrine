@@ -160,13 +160,20 @@ function readRecords(json: string, blobs: Blob[]): CabinetCopy {
   // Both v1 writers assign a distinct part for each occurrence, even
   // when bytes or digests are shared. Never drop a verified original.
   const used = new Uint8Array(blobs.length);
+  let references = 0;
   const data: CabinetCopy = parseBackup(json, (_, v) => {
     if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
     if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
+    references++;
     used[v.imagePart] = 1;
     return blobs[v.imagePart] ?? invalid();
   });
-  if (used.includes(0)) invalid();
+  if (references !== blobs.length || used.includes(0)) {
+    // Preserve the actionable preferences diagnostic for a reference
+    // supplied in place of the settings dictionary.
+    if (data?.preferences instanceof Blob) validateBackupPreferences(data.preferences);
+    invalid();
+  }
   return data;
 }
 
@@ -301,10 +308,32 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   const { format, images, json, base: required } = parseBackup(index) ?? invalid();
   if (
     format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
+    (delta && (typeof required !== "string" || !/^[a-f0-9]{64}$/.test(required))) ||
     !Array.isArray(images) ||
     typeof json !== "string"
   )
     invalid();
+  // Check the whole table before asking for any image bytes. In particular,
+  // a malformed delta must not start a potentially large base scan.
+  let remaining = file.size - offset;
+  for (const part of images) {
+    if (
+      !part ||
+      !Number.isSafeInteger(part.size) ||
+      part.size < 1 ||
+      typeof part.type !== "string" ||
+      typeof part.hash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(part.hash)
+    )
+      invalid();
+    if (part.fromBase !== undefined) {
+      if (!delta || part.fromBase !== true) invalid();
+    } else {
+      if (part.size > remaining) invalid();
+      remaining -= part.size;
+    }
+  }
+  if (remaining !== 0) invalid();
   return { offset, digest, images: images as Part[], json, required };
 }
 
@@ -345,13 +374,6 @@ async function unpack(
     // Cancellation may have arrived between the progress callback and the
     // continuation of its await. Check before touching the next file slice.
     options.signal?.throwIfAborted();
-    if (
-      !Number.isSafeInteger(size) ||
-      size < 1 ||
-      typeof type !== "string" ||
-      typeof hash !== "string"
-    )
-      invalid();
     let part: Blob;
     if (fromBase !== undefined) {
       const existing = base?.byHash.get(hash);

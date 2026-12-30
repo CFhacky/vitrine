@@ -401,6 +401,8 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
       imageRevision: input.imageRevision,
       imageHistory: input.imageHistory,
       originals: input.originals,
+      ...(input.joinedIds && { joinedIds: input.joinedIds }),
+      ...(input.relinkedIds && { relinkedIds: input.relinkedIds }),
       title: input.title.trim().slice(0, 140) || "Untitled",
       artist: input.artist.trim().slice(0, 120),
       notes: input.notes.trim().slice(0, 2000),
@@ -423,7 +425,19 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
   // every destination, including stitched originals, under the write lock.
   // Moving a partial batch to Unsorted would bypass duplicate detection.
   const destinations = new Set<string>();
-  for (const { piece } of created) walkPages(piece, (part) => destinations.add(part.shelfId));
+  const inherited = new Set<string>();
+  for (const { piece } of created) {
+    walkPages(piece, (part) => destinations.add(part.shelfId));
+    // Restoring a held join can also restore notebook targets. A stale
+    // reviewer must not claim an ID already relinked to a visible page.
+    // A stitch replaces its existing owners under guardReplacement below.
+    if (replaced.size || !(piece.originals?.length || piece.joinedIds?.length || piece.relinkedIds?.length)) continue;
+    for (const { id } of pageTargets(piece)) {
+      if (id === piece.id) continue;
+      if (inherited.has(id)) throw Error("Two incoming pages claim the same notebook link.");
+      inherited.add(id);
+    }
+  }
   const database = await openDb();
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
   const store = tx.objectStore("pieces");
@@ -444,7 +458,14 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
     }
   }
   for (const id of replaced) store.delete(id);
-  for (const row of created) store.put({ ...row.piece, blob: row.blob });
+  const write = () => {
+    for (const row of created) store.put({ ...row.piece, blob: row.blob });
+  };
+  if (inherited.size) requireFreeIds(store, inherited, write, error => {
+    failure = explain(error);
+    tx.abort();
+  });
+  else write();
   try {
     await transactionDone(tx);
   } catch (error) {

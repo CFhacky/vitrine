@@ -33,7 +33,8 @@ async function run() {
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
     import {updatePiece, movePieces, tagPieces, addPiece, removePiece} from "../src/lib/cabinet-store";
-    window.testEdits={updatePiece, movePieces, tagPieces, addPiece, removePiece};
+    import {saveJobs} from "../src/lib/import-journal";
+    window.testEdits={saveJobs, updatePiece, movePieces, tagPieces, addPiece, removePiece};
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
   );
@@ -230,6 +231,22 @@ async function run() {
     }), String(target));
   };
   await focusedInDialog(dialog.getByRole("status"));
+  const descriptionOf = target => target.evaluate(el =>
+    el.getAttribute("aria-describedby")?.split(" ").map(id => document.getElementById(id)?.textContent).join(" "));
+  if (focusOnly) {
+    const picker = p.getByLabel("Choose a local replacement");
+    assert.match(await descriptionOf(picker), /Checksum mismatch.*Chapter 1 image 1/);
+    await picker.focus();
+    await picker.setInputFiles({ name: "test.png", mimeType: "image/png", buffer: Buffer.from(before[1].content) });
+    await p.keyboard.press("Tab");
+    const confirm = button(p, "Replace image");
+    await focusedInDialog(confirm);
+    assert.match(await descriptionOf(confirm), /Chapter 1 image 1 with test.png/);
+    await p.keyboard.press("Tab");
+    await focusedInDialog(button(p, "Cancel"));
+    await p.keyboard.press("Enter");
+    await focusedInDialog(picker);
+  }
   const report = await dialog.innerText();
   assert.match(report, /Checksum mismatch/i);
   assert.deepEqual(await snapshot(), before);
@@ -336,8 +353,7 @@ async function run() {
     await focusedInDialog(sheet.getByRole("status"));
     await review.keyboard.press("Tab");
     await focusedInDialog(recovery);
-    const description = await recovery.evaluate(el => el.getAttribute("aria-describedby")
-      .split(" ").map(id => document.getElementById(id).textContent).join(" "));
+    const description = await descriptionOf(recovery);
     assert(description.includes(basename(path)) && description.includes("checksum mismatches"));
     await stallRead(review, "header", () => update.setInputFiles(path));
     await cancelBackup(review);
@@ -370,6 +386,35 @@ async function run() {
     await dialog.getByLabel("Relink Missing chapter").selectOption({ index: 1 });
     await checkDialogWrap(p, close, button(p, "Export PDF"));
     console.log("PASS selected update, cancellation, corruption and Studio wrap before and after relink.");
+    await p.evaluate(() => window.testEdits.saveJobs([2, 3].map(n => ({
+      shelfId: "s1", url: "https://example.org/ash-chapter-" + n + "/", label: "Chapter " + n,
+      expected: ["https://example.org/" + n + ".png"], missing: ["https://example.org/" + n + ".png"],
+      reason: "Network unavailable", state: "incomplete",
+    }))));
+    await p.reload();
+    await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    await button(p, "Retry").first().waitFor();
+    await button(p, "Cabinet backup").press("Enter");
+    await button(p, "Verify cabinet").press("Enter");
+    await waitMessage(p, "Checked 2 pages");
+    for (const [i, chapter] of ["Chapter 2", "Chapter 3"].entries()) {
+      const repair = await descriptionOf(button(p, "Repair missing pages").nth(i));
+      assert(repair.includes(chapter) && repair.includes("missing") && !repair.includes("https://"));
+    }
+    await p.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    const retry = button(p, "Retry");
+    assert.match(await descriptionOf(retry.first()), /Chapter 2.*Network unavailable/);
+    assert.match(await descriptionOf(retry.last()), /Chapter 3.*Network unavailable/);
+    await retry.first().press("Enter");
+    const error = p.locator('#vt-import [aria-live="polite"][aria-busy="false"]');
+    await error.filter({ hasText: "Offline library test" }).waitFor();
+    await p.waitForFunction(() => {
+      const target = document.activeElement;
+      const box = target.getBoundingClientRect();
+      return target.matches('#vt-import [aria-live="polite"]') && box.top >= -1 && box.bottom <= innerHeight + 1;
+    });
+    console.log("PASS replacement cancel, distinct findings and failed retry feedback at 200% text.");
     assert.deepEqual(await snapshot(), before);
     assert.deepEqual(errors, []);
     console.log("PASS backup results, stop, retry and reverse navigation at 200% text in",

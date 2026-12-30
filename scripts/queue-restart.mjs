@@ -144,6 +144,40 @@ async function restart(bundle, queue, submit, drift, versionchange = false) {
     }, all.length);
     all.forEach((url, i) => bytes.set(url, Buffer.from(samples[i], "base64")));
     if (repair) {
+      // Two requests can have the same URL and range but different selected
+      // releases. A peer reordering them must not retarget keyboard removal.
+      const selected = { ...queue[0], selected: [queue[0].url] };
+      await owner.evaluate(
+        (rows) => {
+          localStorage.setItem("vitrine-waiting-v1", JSON.stringify(rows));
+          window.dispatchEvent(new Event("focus"));
+        },
+        [queue[0], selected],
+      );
+      const remove = (index) =>
+        owner.getByRole("button", { name: new RegExp("^Remove item " + index + ",") });
+      await remove(1).focus();
+      await peer.getByRole("button", { name: /^Move first, item 2,/ }).click();
+      await owner
+        .getByRole("region", { name: "Waiting imports" })
+        .locator("div")
+        .filter({ has: remove(1) })
+        .last()
+        .getByText("1 selected releases")
+        .waitFor();
+      assert.equal(
+        await remove(2).evaluate((button) => button === document.activeElement),
+        true,
+        "A peer reorder retargeted keyboard removal",
+      );
+      await owner.keyboard.press("Enter");
+      await remove(2).waitFor({ state: "hidden" });
+      assert.deepEqual((await stored(owner)).rows, [selected]);
+      await remove(1).click();
+      await remove(1).waitFor({ state: "hidden" });
+      console.log(
+        "PASS keyboard removal stayed on the original request after a peer reordered two matching URLs.",
+      );
       // A nested join and a held page contain the first two originals.
       // An original on a different shelf uses the third URL. It cannot
       // satisfy this chapter's gap, even inside a join on the right shelf.
@@ -177,6 +211,8 @@ async function restart(bundle, queue, submit, drift, versionchange = false) {
             page("inner", null, "s", [page("second", 1)]),
           ]);
           const held = page("hidden", null, "t", [page("first", 0)]);
+          held.joinedIds = ["retired-join"];
+          held.relinkedIds = ["retired-page"];
           await window.vitrine.restoreCabinetCopy(
             {
               shelves: ["unsorted", "s", "t"].map((id) => ({ id, name: id, createdAt: 0 })),
@@ -242,6 +278,86 @@ async function restart(bundle, queue, submit, drift, versionchange = false) {
       assert.deepEqual([...errors, ...actual.issues], []);
       console.log(
         "PASS cold audit and repair agree on nested originals and held pages by shelf, two gaps downloaded and zero findings after restart.",
+      );
+      // Pause a reimport after the cabinet refresh, before it reads the
+      // journal. A peer must not move the hold between those two reads.
+      await after.tab.keyboard.press("Escape");
+      const reviewer = await open(true);
+      const held = reviewer.getByText("Held for review (1)", { exact: true });
+      await held.click();
+      const restore = reviewer.getByRole("button", { name: "Restore", exact: true });
+      await after.tab.evaluate((job) => {
+        const discover = window.discover;
+        window.discover = async (url) => {
+          await new Promise((resolve) => {
+            window.resumeDiscovery = resolve;
+          });
+          return discover(url);
+        };
+        localStorage.setItem(
+          "vitrine-waiting-v1",
+          JSON.stringify([{ ...job, selected: [job.url] }]),
+        );
+        window.dispatchEvent(new Event("focus"));
+      }, queue[0]);
+      await after.tab.getByRole("button", { name: "Resume queue" }).click();
+      await after.tab.waitForFunction(() => !!window.resumeDiscovery);
+      const refused = async (message) => {
+        await restore.click();
+        await reviewer.waitForFunction(
+          (text) =>
+            window.vitrine
+              .notices()
+              .some((value) => typeof value === "string" && value.includes(text)),
+          message,
+        );
+      };
+      await refused("Another tab is importing");
+      await after.tab.evaluate(() => window.resumeDiscovery());
+      await after.tab.waitForFunction(async () => {
+        const { held } = await navigator.locks.query();
+        return (
+          localStorage.getItem("vitrine-waiting-v1") === "[]" &&
+          !held.some((lock) => lock.name === "vitrine-restore")
+        );
+      });
+      assert.deepEqual(requests, [first.slice(2)], "reimport downloaded a transferred original");
+      assert.deepEqual(
+        (await stored(reviewer)).quarantine.map((row) => row.id),
+        ["hold"],
+      );
+      // A newer notebook link can occupy an alias of this held join.
+      // Keep both records until the conflicting link is removed.
+      const edit = (unlink) =>
+        after.tab.evaluate(async (unlink) => {
+          const api = window.vitrine;
+          const joined = (await api.readRawCabinet()).pages.find((p) => p.id === "joined");
+          await api.changePageLink(joined, "retired-page", unlink);
+        }, unlink);
+      await edit(false);
+      await refused("page ID is already in use");
+      const conflict = await stored(reviewer);
+      assert.deepEqual(
+        conflict.quarantine.map((row) => row.id),
+        ["hold"],
+      );
+      assert.deepEqual(conflict.saved, actual.saved);
+      await edit(true);
+      await restore.click();
+      await held.waitFor({ state: "hidden" });
+      const final = await audit();
+      assert.match(final.summary, /\b0 findings/);
+      const copies = await final.tab.evaluate(async () => {
+        const { pages } = await window.vitrine.readRawCabinet();
+        return pages
+          .filter((p) => p.title === "hidden")
+          .map((p) => [p.originals[0].id, p.joinedIds, p.relinkedIds]);
+      });
+      assert.deepEqual(copies, [["first", ["retired-join"], ["retired-page"]]]);
+      assert.deepEqual((await stored(final.tab)).quarantine, []);
+      assert.deepEqual(errors, []);
+      console.log(
+        "PASS reimport and peer link conflicts kept the held page. Retry preserved its original and both aliases once after restart.",
       );
       return;
     }

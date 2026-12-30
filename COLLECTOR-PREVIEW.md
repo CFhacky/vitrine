@@ -164,6 +164,8 @@ The normal developer server binds to IPv4 loopback. The existing Windows launche
 
 To test isolated samples, run `node --test scripts/start-check.test.mjs` and `VITRINE_BROWSER=chromium node scripts/privacy-browser.mjs` from a disposable checkout. The privacy check starts a temporary loopback server. For ZIP64 offset testing, use `VITRINE_BROWSER=chromium node scripts/book-browser.mjs --sparse` with Python 3 and a sparse filesystem. This checks selection past 4 GiB using zero padding. Use the separate `--large` case for physical writes on a test drive with 6 GiB free.
 
+Remote imports send the requested address to its destination, including its query. The separate Referer header omits query strings and fragments. It can include the chapter path for the same origin. Other origins receive at most the source origin. A request from an HTTPS chapter to an HTTP image omits the header. An image provider requiring the full chapter address may refuse the request. Try an authorized local file in that case.
+
 ### Earlier backups and repeated imports
 
 Restore an older backup into an empty cabinet in a disposable profile. Older archives may omit settings introduced later. Vitrine leaves those settings and notebooks in place. A setting explicitly cleared in the archive is also cleared on restore. Both the full backup and any incremental update must pass verification.

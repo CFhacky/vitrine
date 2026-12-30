@@ -91,3 +91,10 @@ body:has(.vr) [data-sonner-toast][data-styled="true"] [data-close-button] {
   width: 32px;
   height: 32px;
 }
+
+@media (forced-colors: active) {
+  /* ARIA-disabled zoom controls stay focusable. Use the system disabled
+     color and keep a note location visible after focus moves to the editor. */
+  .vr .vr-zoom button[aria-disabled=true] { color:GrayText; }
+  .vn-sheet button[aria-pressed=true] { text-decoration:underline 2px; text-underline-offset:.2em; }
+}

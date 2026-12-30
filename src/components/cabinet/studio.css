@@ -110,3 +110,11 @@
   .vs-work .vs-line, .vs-entry { flex-wrap:wrap; }
   .vs-entry > div { flex-basis:100%; }
 }
+
+/* Keep keyboard focus outlines inside the scrollable Studio panes. */
+.vs-window, .vs-grid { scroll-padding-block: 4px; }
+/* Leave room for enlarged page captions in a short contact sheet. */
+@media(max-width:700px) and (max-height:360px) {
+  .vs-grid { grid-template-columns:repeat(auto-fill,minmax(min(100%,8rem),1fr)); }
+  .vs-grid :is(img,span,.vs-cropped) { max-height:32dvh; }
+}

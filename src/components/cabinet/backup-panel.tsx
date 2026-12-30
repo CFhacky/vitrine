@@ -255,9 +255,10 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  {issues.length>0 && <ol className="text-sm space-y-2">
   {issues.map(({severity,detail,repairUrl,replacement:target},index)=>(
     <li key={index} className="break-words">
-      <b>{severity}</b> {detail}
+      <span id={"finding-" + index}><b>{severity}</b> {detail}</span>
       {target && <label className="block mt-2">Choose a local replacement
-        <input type="file" disabled={busy || disabled} accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,image/avif"
+        <input type="file" id={"replacement-" + index} aria-describedby={"finding-" + index}
+          disabled={busy || disabled} accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,image/avif"
           className="block max-w-full p-2 border border-line" onChange={e=>{
             const file=e.target.files?.[0];
             if(file) setReplacement({...target,file});
@@ -265,16 +266,19 @@ export function BackupPanel({disabled=false, held, onRepair}: {
           }}/>
       </label>}
       {target && replacement?.page.id===target.page.id && <div className="my-2">
-        <p>Replace {target.page.title} with {replacement.file.name} ({formatBytes(replacement.file.size)})? The original stays available for undo.</p>
+        <p id={"confirm-" + index}>Replace {target.page.title} with {replacement.file.name} ({formatBytes(replacement.file.size)})? The original stays available for undo.</p>
         <div className="flex flex-wrap gap-2 mt-2">
-          <Button disabled={busy || disabled} onClick={()=>void run(applyReplacement)}>Replace image</Button>
-          <Button tone="quiet" disabled={busy} onClick={()=>setReplacement(null)}>Cancel</Button>
+          <Button aria-describedby={"confirm-" + index} disabled={busy || disabled} onClick={()=>void run(applyReplacement)}>Replace image</Button>
+          <Button tone="quiet" disabled={busy} onClick={()=>{
+            setReplacement(null);
+            document.getElementById("replacement-" + index)?.focus();
+          }}>Cancel</Button>
         </div>
       </div>}
       {repairUrl && onRepair && (
         <div className="mt-1">
           <Dialog.Close asChild>
-            <Button tone="quiet" disabled={busy || disabled} onClick={()=>onRepair(repairUrl)}>
+            <Button tone="quiet" aria-describedby={"finding-" + index} disabled={busy || disabled} onClick={()=>onRepair(repairUrl)}>
               Repair missing pages
             </Button>
           </Dialog.Close>
@@ -286,9 +290,9 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  {edited.length>0 && <details>
    <summary className="cursor-pointer">Image replacements ({edited.length})</summary>
    <ol className="text-sm space-y-2 mt-2">
-     {edited.map(page=><li key={page.id} className="break-words">
-       <p>{cabinet.shelves.find(s=>s.id===page.shelfId)?.name} / {page.title}</p>
-       <Button disabled={busy || disabled} tone="quiet" onClick={()=>{
+     {edited.map((page,index)=><li key={page.id} className="break-words">
+       <p id={"edited-page-" + index}>{cabinet.shelves.find(s=>s.id===page.shelfId)?.name} / {page.title}</p>
+       <Button aria-describedby={"edited-page-" + index} disabled={busy || disabled} tone="quiet" onClick={()=>{
          if(window.confirm("Restore the previous image for " + page.title + "? It may be damaged. This removes the current replacement.")) void run(()=>rollback(page));
        }}>Undo replacement</Button>
      </li>)}

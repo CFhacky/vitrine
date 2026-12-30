@@ -1,4 +1,4 @@
-// VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-memory.mjs [32|64|128]
+// VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-memory.mjs [32|64|128] [--restart]
 // Separate browsers for full and incremental. No archive bytes cross CDP.
 // PSS is sampled across the fresh browser and its children, not the generator.
 import assert from "node:assert/strict";
@@ -13,7 +13,11 @@ import { encodeBackup } from "../src/lib/backup.ts";
 import { makePage } from "./synthetic-bmp.mjs";
 import { heap, measure } from "./publish-memory.mjs";
 
-const size = Number(process.argv[2] ?? 32);
+const args = process.argv.slice(2);
+const restart = args.includes("--restart");
+const sizes = args.filter((arg) => arg !== "--restart");
+assert.ok(sizes.length <= 1);
+const size = Number(sizes[0] ?? 32);
 assert.ok([32, 64, 128].includes(size));
 const mib = 1024 ** 2;
 const disk = await statfs(tmpdir());
@@ -75,12 +79,24 @@ async function generate() {
   console.log({ payloadMiB: size, baseBytes: base.size, deltaBytes: edits.size });
 }
 
+async function browserPid(cdp) {
+  const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
+  const pid = processInfo.find((row) => row.type === "browser")?.id;
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  return pid;
+}
+
 async function trial(incremental) {
-  const browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
-  try {
-    const tab = await browser.newPage();
-    const origin = "https://vitrine.test/";
-    const errors = [];
+  const origin = "https://vitrine.test/";
+  const profile = join(root, incremental ? "delta-profile" : "full-profile");
+  const errors = [];
+  let instance;
+  async function launch() {
+    const options = { channel: process.env.VITRINE_BROWSER || "chrome" };
+    instance = restart
+      ? await chromium.launchPersistentContext(profile, options)
+      : await chromium.launch(options);
+    const tab = (restart && instance.pages()[0]) || (await instance.newPage());
     tab.on("pageerror", (error) => errors.push(error.name));
     await tab.route("**/*", (route) =>
       route.request().url() === origin
@@ -90,6 +106,10 @@ async function trial(incremental) {
           })
         : route.abort(),
     );
+    return tab;
+  }
+  try {
+    let tab = await launch();
     async function open() {
       await tab.goto(origin);
       await tab.addScriptTag({ content: code });
@@ -97,7 +117,8 @@ async function trial(incremental) {
     }
     await open();
     await tab.locator("input").setInputFiles(incremental ? [delta, full] : [full]);
-    const cdp = await browser.newBrowserCDPSession();
+    const cdp = await tab.context().browser().newBrowserCDPSession();
+    const pid = restart ? await browserPid(cdp) : undefined;
     const renderer = await tab.context().newCDPSession(tab);
     const sample = async () => ({ ...(await heap(renderer)), ...(await measure(cdp)) });
     const before = await sample();
@@ -146,8 +167,18 @@ async function trial(incremental) {
     const peak = {};
     for (const record of samples)
       for (const [k, v] of Object.entries(record)) peak[k] = Math.max(peak[k] ?? 0, v);
-    // Reopen in a fresh document with no selected input files.
+    // End sampling before verification. Optional clean shutdown and restart
+    // reuse only this trial's disposable profile, with the inputs still absent.
+    if (restart) {
+      await instance.close();
+      instance = undefined;
+      tab = await launch();
+      const fresh = await tab.context().browser().newBrowserCDPSession();
+      assert.notEqual(await browserPid(fresh), pid, "Expected a new browser process");
+      await fresh.detach();
+    }
     await open();
+    assert.equal(await tab.locator("input").evaluate((el) => el.files.length), 0);
     const report = await tab.evaluate(async () => {
       const { pages, issues } = await window.vitrine.readRawCabinet();
       if (issues.length) throw Error("Cabinet audit failed");
@@ -173,6 +204,7 @@ async function trial(incremental) {
     console.log(
       JSON.stringify({
         mode: incremental ? "delta" : "full",
+        reopen: restart ? "process" : "document",
         verified: report.length,
         ...times,
         before,
@@ -182,7 +214,7 @@ async function trial(incremental) {
       }),
     );
   } finally {
-    await browser.close();
+    await instance?.close();
   }
 }
 try {

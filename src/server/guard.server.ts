@@ -190,12 +190,18 @@ function imageHeader(contentType: string, finalUrl: string): boolean {
   return /\.(?:jpe?g|png|gif|webp|avif)(?:$|\?)/i.test(finalUrl);
 }
 
-function safeReferer(referer: string | undefined, fallbackOrigin: string): string {
-  if (!referer) return `${fallbackOrigin}/`;
+// Calculate the header again at each redirect. The destination may need
+// the chapter path on its own origin, never its query or fragment.
+function safeReferer(referer: string | undefined, destination: URL) {
+  if (!referer) return { Referer: destination.origin + "/" };
   try {
-    return parsePublicUrl(referer).href;
+    const source = parsePublicUrl(referer);
+    if (source.protocol === "https:" && destination.protocol === "http:") return {};
+    return {
+      Referer: source.origin + (source.origin === destination.origin ? source.pathname : "/"),
+    };
   } catch {
-    return `${fallbackOrigin}/`;
+    return {};
   }
 }
 
@@ -282,7 +288,7 @@ function sendOnce(
               Accept: options.accept,
               "Accept-Language": "en",
               "Accept-Encoding": options.prefer === "image" ? "identity" : "gzip, deflate, br",
-              Referer: safeReferer(options.referer, url.origin),
+              ...safeReferer(options.referer, url),
             },
             lookup: pinLookup(resolved.address, resolved.family),
           },

@@ -17,7 +17,8 @@ const origin = "https://vitrine.test";
 const runList = process.argv.includes("--read-later");
 const runNotes = process.argv.includes("--notes");
 const largeHistory = process.argv.includes("--progress");
-const full = !runList && !runNotes && !largeHistory;
+const forced = process.argv.includes("--forced-colors");
+const full = !runList && !runNotes && !largeHistory && !forced;
 let browser;
 try {
   await writeFile(
@@ -166,6 +167,7 @@ try {
     }
   }, pairs);
   const fixture = { freshCabinet, button, seed, errors };
+  if (full || forced) await checkForcedColors(fixture);
   if (largeHistory) await checkProgress(fixture);
   if (full || runNotes) await checkNotes(fixture);
   if (full) await checkNotebook(fixture);
@@ -176,6 +178,55 @@ try {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// Chromium emulates the light and dark forced palettes. Use real joined pages
+// so an invisible note location could send an annotation to the wrong page.
+async function checkForcedColors({ freshCabinet, button, seed, errors }) {
+  const p = await freshCabinet({ forcedColors: "active", reducedMotion: "reduce" });
+  const press = name => button(p, name).press("Enter");
+  await seed(p, true);
+  await p.reload();
+  await p.locator(".vt-volume").first().press("Enter");
+  await p.getByRole("button", { name: /Chapter 1 4 pages/ }).press("Enter");
+  await press("Stitch 2 split pages");
+  await button(p, "Restore split originals").waitFor();
+  await press("Read");
+  await press("Reading settings");
+  await p.getByLabel("Layout").selectOption("spread");
+  await p.getByLabel("Cover alone").uncheck();
+  await press("Done");
+  assert.equal(await p.locator(".vr-pages img").count(), 2);
+  for (const colorScheme of ["light", "dark"]) {
+    await p.emulateMedia({ colorScheme, forcedColors: "active", reducedMotion: "reduce" });
+    assert(await p.evaluate(() => matchMedia("(forced-colors: active) and (prefers-reduced-motion: reduce)").matches));
+    const zoom = p.getByRole("group", { name: "Page zoom" });
+    const minus = button(zoom, "Zoom out");
+    const plus = button(zoom, "Zoom in");
+    const stroke = control => control.locator("svg").evaluate(icon => getComputedStyle(icon).stroke);
+    assert(await minus.isDisabled());
+    assert.notEqual(await stroke(minus), await stroke(plus), "Zoom limit must remain visible");
+    await plus.press("Enter");
+    assert.equal(await stroke(minus), await stroke(plus));
+    await minus.press("Enter");
+    assert(await minus.evaluate(el => el === document.activeElement));
+    assert.equal(await p.locator(".vr-stage").evaluate(el => getComputedStyle(el).scrollBehavior), "auto");
+    await press("Notebook");
+    const locations = p.getByRole("group", { name: "Note location" });
+    for (const name of ["Bottom", "Top"]) {
+      await button(locations, name).press("Enter");
+      await p.getByLabel("Page note").focus();
+      const marked = await locations.locator("button").evaluateAll(nodes => nodes
+        .filter(el => getComputedStyle(el).textDecorationLine.includes("underline"))
+        .map(el => [el.textContent, el.getAttribute("aria-pressed")]));
+      assert.deepEqual(marked, [[name, "true"]], "Note location after leaving the button");
+    }
+    await p.keyboard.press("Escape");
+    await locations.waitFor({ state: "hidden" });
+  }
+  assert.deepEqual(errors, []);
+  await p.context().close();
+  console.log("PASS forced colors and reduced motion in light and dark facing pages, zoom and note locations.");
 }
 
 async function checkNotebook({ freshCabinet, button, seed, errors }) {

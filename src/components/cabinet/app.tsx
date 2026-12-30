@@ -1,7 +1,7 @@
 import { useModalFocus } from "./use-modal-focus";
 import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
-import { recoverInterruptedRestore } from "@/lib/restore-recovery";
+import { recoverInterruptedRestore, withImportAccess } from "@/lib/restore-recovery";
 import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
 import { type WaitingImport } from "@/lib/waiting-imports";
 import { pagePlacements } from "@/lib/cabinet-audit";
@@ -66,6 +66,7 @@ import {
   pieceBlob,
   pieceObjectUrl,
   removePieces,
+  refreshForImport,
   restorePieces,
   useCabinet,
   type Piece,
@@ -720,15 +721,20 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
 
   async function restoreQuarantined(item: QuarantinedPage) {
     try {
-      const input = await copyHeldPage(item.input);
-      await confirmHeldPage(item.id, item.revision);
-      const [saved] = await addPiecesBatch([input]);
-      // A duplicate URL says nothing about the saved bytes, history or PDF.
-      // Release only after this restore actually committed its own record.
-      if (!saved) {
-        throw new Error("Another page already uses this address. Move it to another shelf, then retry. The held page is safe.");
-      }
-      await releasePage(item.id, item.revision);
+      // Keep the move out of a peer's cabinet/journal read pair. Refresh
+      // the active placements inside the lock before checking for duplicates.
+      await withImportAccess(async () => {
+        await refreshForImport();
+        const input = await copyHeldPage(item.input);
+        await confirmHeldPage(item.id, item.revision);
+        const [saved] = await addPiecesBatch([input]);
+        // A duplicate URL says nothing about the saved bytes, history or PDF.
+        // Release only after this restore actually committed its own record.
+        if (!saved) {
+          throw new Error("Another page already uses this address. Move it to another shelf, then retry. The held page is safe.");
+        }
+        await releasePage(item.id, item.revision);
+      }, true);
       URL.revokeObjectURL(item.previewUrl);
       heldUrls.current.delete(item.previewUrl);
       setQuarantined(current => ({
@@ -2195,6 +2201,23 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     setSelectedChapters(new Set());
   }
 
+  // A retry removes its own button while running. Keep the result available
+  // and move keyboard focus only if the user has not moved elsewhere.
+  const importFeedback = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (!importing && importFeedback.current === document.activeElement)
+      importFeedback.current?.scrollIntoView({ block: "start" });
+  }, [importing]);
+
+  function revealRetryStatus(trigger: HTMLButtonElement) {
+    setShowImports(true);
+    if (trigger !== document.activeElement) return;
+    requestAnimationFrame(() => {
+      if (document.activeElement === trigger || document.activeElement === document.body)
+        importFeedback.current?.focus();
+    });
+  }
+
   function onSubmitImport(event: FormEvent) {
     event.preventDefault();
     if (!folderBusy) void runImport(url);
@@ -2408,7 +2431,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
 
             <div className="flex flex-col gap-1 text-sm text-muted">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p>
+                <p ref={importFeedback} tabIndex={-1} aria-live="polite" aria-atomic="true" aria-busy={importing}>
                   {importStatus
                     ? `${importStatus}${importDetail ? ` — ${importDetail}` : ""}`
                     : "Imports from this chapter through the end of the series, skipping credits and saved chapters."}
@@ -2436,7 +2459,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
               {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}
             </div>
             {waiting.map((job,i)=>(
-              <div key={i} className="flex flex-wrap items-center gap-2 py-1">
+              <div key={JSON.stringify([job.url, job.from, job.to, job.selected])} className="flex flex-wrap items-center gap-2 py-1">
                 <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
                 <span>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
                 {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first").catch(queueError)}>Move first</Button>}
@@ -2451,18 +2474,24 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
             {[...new Set(failedChapters.map(job => job.shelfId))].map(id => {
               const queue = failedChapters.filter(job => job.shelfId === id).map(job => job.url);
               return queue.length > 1 ? (
-                <Button key={id} tone="quiet" onClick={() => void runImport(queue[0], queue)}>
+                <Button key={id} tone="quiet" onClick={event => {
+                  revealRetryStatus(event.currentTarget);
+                  void runImport(queue[0], queue);
+                }}>
                   Resume {shelfNames.get(id)} ({queue.length})
                 </Button>
               ) : null;
             })}
             <ul className="max-h-64 overflow-auto text-sm">
-              {failedChapters.map(job => (
+              {failedChapters.map((job, index) => (
                 <li key={job.url} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                  <span className="min-w-0 flex-1 break-words" title={job.url}>
+                  <span id={"failed-job-" + index} className="min-w-0 flex-1 break-words" title={job.url}>
                     {shelfNames.get(job.shelfId)} / {job.label} · {job.reason}
                   </span>
-                  <Button tone="quiet" onClick={() => void runImport(job.url, [job.url])}>Retry</Button>
+                  <Button tone="quiet" aria-describedby={"failed-job-" + index} onClick={event => {
+                    revealRetryStatus(event.currentTarget);
+                    void runImport(job.url, [job.url]);
+                  }}>Retry</Button>
                 </li>
               ))}
             </ul>
@@ -2472,12 +2501,13 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
           <details className="rounded-md border border-line p-3">
             <summary className="cursor-pointer">Held for review ({Object.values(quarantined).flat().length})</summary>
             <div className="mt-2 grid max-h-96 grid-cols-2 gap-2 overflow-auto sm:grid-cols-4 md:grid-cols-6">
-              {Object.values(quarantined).flat().map(entry => (
+              {Object.values(quarantined).flat().map((entry, index) => (
                 <div key={entry.id} className="flex flex-col gap-1 text-xs">
                   <img loading="lazy" src={entry.previewUrl} alt={entry.input.title} className="aspect-[3/4] w-full object-contain" />
-                  <span>{shelfNames.get(entry.input.shelfId)} · {entry.input.title}</span>
-                  <span>{entry.reason}</span>
-                  <Button tone="quiet" onClick={() => void restoreQuarantined(entry)}>Restore</Button>
+                  <span id={"held-page-" + index}>{shelfNames.get(entry.input.shelfId)} · {entry.input.title}</span>
+                  <span id={"held-reason-" + index}>{entry.reason}</span>
+                  <Button tone="quiet" aria-describedby={"held-page-" + index + " held-reason-" + index}
+                    onClick={() => void restoreQuarantined(entry)}>Restore</Button>
                 </div>
               ))}
             </div>

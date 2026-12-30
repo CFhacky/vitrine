@@ -61,17 +61,20 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
+function relativeFilename(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    !isAbsolute(name) &&
+    name.split("/").every((p) => !!p && p !== ".." && p !== "." && !/[\\:\0]/.test(p))
+  );
+}
+
 async function withRegular<T>(
   root: string,
   name: string,
   consume: (handle: FileHandle, info: Stats) => Promise<T>,
 ) {
-  if (
-    !name ||
-    isAbsolute(name) ||
-    name.split("/").some((p) => !p || p === ".." || p === "." || /[\\:\0]/.test(p))
-  )
-    throw Error("Invalid relative filename.");
+  if (!relativeFilename(name)) throw Error("Invalid relative filename.");
   const file = join(root, name);
   if (!inside(root, file) || (await realpath(file)) !== file)
     throw Error("Linked files are unsupported.");
@@ -242,6 +245,43 @@ function hasCopyQueue(db: DatabaseSync) {
   return true;
 }
 
+// A catalog digest identifies a byte stream. It cannot tell us whether
+// the saved jobs can be resumed safely. Check only the frozen metadata,
+// including superseded prior revisions, without touching external inputs.
+async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
+  if (!hasCopyQueue(db)) return 0;
+  // node:sqlite may truncate text at NUL. Check the original SQL values
+  // before accepting a shortened path, job key or checksum.
+  const jobs = db.prepare(`
+    SELECT q.id, q.name, q.digest,
+      instr(q.id, char(0)) OR instr(q.name, char(0)) OR instr(q.digest, char(0)) AS truncated,
+      q.prior IS NULL OR q.name = h.name COLLATE BINARY AS validPrior
+    FROM copy_queue AS q LEFT JOIN history AS h ON h.revision = q.prior
+    ORDER BY q.id COLLATE BINARY
+  `);
+  let previous: string | undefined;
+  let batch = 0;
+  let pages = 0;
+  for (const row of jobs.iterate()) {
+    if (previous !== row.id) batch = 0;
+    if (
+      typeof row.id !== "string" ||
+      !row.id ||
+      ++batch > 4096 ||
+      !relativeFilename(row.name) ||
+      typeof row.digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(row.digest) ||
+      row.truncated ||
+      !row.validPrior
+    )
+      throw Error("Invalid snapshot queue entry.");
+    previous = row.id;
+    if (++pages % 256 === 0) await setImmediate(undefined, { signal });
+    signal?.throwIfAborted();
+  }
+  return pages;
+}
+
 function checkBinding(db: DatabaseSync, key?: string) {
   const binding = db
     .prepare("SELECT fingerprint FROM source_binding WHERE slot=1")
@@ -252,6 +292,7 @@ function checkBinding(db: DatabaseSync, key?: string) {
     throw Error(
       "This catalog belongs to a different source. Reopen without a source to read managed copies.",
     );
+  return binding;
 }
 
 // V1 did not store the root. Only migrate when all current files match their
@@ -365,12 +406,13 @@ export async function openLocalLibrary(
   if (!existing) {
     if (intent === "resume") throw Error("Missing desktop catalog. Reconnect before resuming.");
     await connectedSource();
-    // A copied object tree without its index must not appear to be a new library.
-    const orphaned = await lstat(objects).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      return undefined;
-    });
-    if (orphaned) throw Error("Missing desktop catalog. Recover the index before importing.");
+    // A partial transfer can leave just the object tree or just the
+    // unpublished SQLite image. Neither directory is a new library.
+    const pending = join(root, ".pending.sqlite");
+    for (const path of [objects, pending, pending + "-wal", pending + "-shm", pending + "-journal"]) {
+      if (lstatSync(path, { throwIfNoEntry: false }))
+        throw Error("Missing desktop catalog. Recover the index before importing.");
+    }
   }
   const db = new DatabaseSync(catalog, { readOnly: !input });
   try {
@@ -388,7 +430,7 @@ export async function openLocalLibrary(
       // needs recovery. Validate before attaching a source or migrating v1.
       if (input) hasCopyQueue(db);
     }
-    if (version === 2) checkBinding(db, key);
+    const binding = version === 2 ? checkBinding(db, key) : key;
     const catalogFile = await lstat(catalog);
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
     const legacy = version === 1 && input ? await verifyLegacySource(db, input) : undefined;
@@ -702,7 +744,7 @@ export async function openLocalLibrary(
         checkDestination();
       }
       check();
-      await backup(db, stage);
+      await backup(db, stage, { progress: check });
       check();
       const staged = await lstat(stage);
       if (!staged.isFile()) throw Error("Invalid snapshot catalog.");
@@ -721,12 +763,21 @@ export async function openLocalLibrary(
       try {
         if (copied.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
           throw Error("Snapshot catalog failed verification.");
+        // The connected host binds to v2. Disconnected v1 must stay v1.
+        const expectedVersion = input ? 2 : version;
+        if (copied.prepare("PRAGMA user_version").get()?.user_version !== expectedVersion)
+          throw Error("Snapshot catalog version changed. Reopen the catalog.");
+        if (expectedVersion === 2) checkBinding(copied, binding);
         checkHistory(copied);
-        if (hasCopyQueue(copied))
-          queued = Number(copied.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n);
+        queued = await snapshotQueueSize(copied, signal);
         // Walk frozen history, including superseded revisions.
         for (const row of copied.prepare("SELECT * FROM history ORDER BY revision").iterate()) {
           signal?.throwIfAborted();
+          // References and repeated digests can skip all file I/O.
+          if (revisions && revisions % 512 === 0) {
+            await setImmediate(undefined, { signal });
+            check();
+          }
           const { revision, mode, digest } = row;
           if (
             typeof revision !== "number" ||
@@ -822,7 +873,7 @@ export async function openLocalLibrary(
       cancelCopy,
       resumeCopy,
       inventory(signal?: AbortSignal) {
-        return inspectObjects(db, objects, () => hasCopyQueue(db), checkInventoryRoots, signal);
+        return inspectObjects(db, objects, hasCopyQueue, checkInventoryRoots, signal);
       },
       verifyCopies(signal?: AbortSignal, progress?: (checked: number) => void) {
         return verifyManaged(db, objects, checkInventoryRoots, signal, progress);
@@ -881,7 +932,7 @@ async function verifyManaged(
   const report = await inspectObjects(
     db,
     objects,
-    () => hasCopyQueue(db),
+    hasCopyQueue,
     checkInventoryRoots,
     signal,
     verify,
@@ -946,9 +997,7 @@ export async function verifyRecoverySnapshot(
         "SELECT count(*) AS revisions, count(*) FILTER (WHERE mode='reference') AS refs FROM history",
       )
       .get()!;
-    const queued = hasCopyQueue(db)
-      ? Number(db.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n)
-      : 0;
+    const queued = await snapshotQueueSize(db, signal);
     const files = new Map<string, Stats>();
     const report = await verifyManaged(db, objects, checkRoots, signal, onVerified, files);
     // In-place writes do not update the directory timestamp. Recheck files

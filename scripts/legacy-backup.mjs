@@ -55,17 +55,25 @@ function archive(variant) {
     preferences,
   };
   if (variant) variant(data);
-  const json = JSON.stringify(data);
+  // Match the v1 writer for derived multi-page cases. Each image
+  // occurrence gets its own part, even when all PNG bytes are identical.
+  const images = [];
+  const json = JSON.stringify(data, (_, value) => {
+    if (!value || typeof value !== "object" || !Object.hasOwn(value, "imagePart")) return value;
+    const imagePart = images.length;
+    images.push({ size: png.length, type: "image/png", hash: hash(png) });
+    return { imagePart };
+  });
   const manifest = Buffer.from(
     JSON.stringify({
       format: "vitrine-1",
-      images: [{ size: 68, type: "image/png", hash: hash(png) }],
+      images,
       json,
     }),
   );
   const size = Buffer.alloc(4);
   size.writeUInt32BE(manifest.length);
-  const file = Buffer.concat([size, Buffer.from(hash(manifest)), manifest, png]);
+  const file = Buffer.concat([size, Buffer.from(hash(manifest)), manifest, ...images.map(() => png)]);
   if (!variant)
     assert.equal(hash(file), "1c557f3c28a661aae1a35ea631a599609e1a3cc08cf07cff4c40dff6fafb50b8");
   return file;

@@ -13,7 +13,7 @@ const stageName = /^\.incoming-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 export async function inspectObjects(
   db: DatabaseSync,
   root: string,
-  hasQueue: () => boolean,
+  hasCopyQueue: (db: DatabaseSync) => boolean,
   checkRoots: () => void,
   signal?: AbortSignal,
   onManaged?: (digest: string) => Promise<void>,
@@ -32,7 +32,7 @@ export async function inspectObjects(
   }
   // Do not keep a live SQLite cursor across a yield. A concurrent host
   // action may use this handle or close it while cancellation is delivered.
-  // Seek by rowid so advancing through a large history never rescans a prefix.
+  // Seek by key so advancing through a large history never rescans a prefix.
   async function readClaims(
     start: string,
     table: "history" | "copy_queue",
@@ -40,10 +40,11 @@ export async function inspectObjects(
   ) {
     const limit = 512;
     const columns = table === "history" ? "digest,mode" : "digest";
-    const select = `SELECT rowid,${columns} FROM ${table}`;
-    const order = `ORDER BY rowid LIMIT ${limit}`;
+    const cursor = table === "history" ? "revision" : "rowid";
+    const select = `SELECT ${cursor},${columns} FROM ${table}`;
+    const order = `ORDER BY ${cursor} LIMIT ${limit}`;
     const first = db.prepare(`${select} ${order}`);
-    const next = db.prepare(`${select} WHERE rowid > ? ${order}`);
+    const next = db.prepare(`${select} WHERE ${cursor} > ? ${order}`);
     // Avoid allocating a dictionary per revision. Keep 64-bit cursor
     // values exact even across gaps or imported high revision numbers.
     for (const statement of [first, next]) {
@@ -85,7 +86,7 @@ export async function inspectObjects(
       claims.set(digest, mode === "copy" ? "managed" : "referenceOnly");
     });
     signal?.throwIfAborted();
-    if (hasQueue()) {
+    if (hasCopyQueue(db)) {
       await readClaims(start, "copy_queue", (digest) => {
         if (claims.get(digest) !== "managed") claims.set(digest, "queued");
       });
