@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { Piece } from "./cabinet-store.ts";
 import { pageDigest } from "./page-digest.ts";
-import { applyTransfer, deleteAndRetain, prepareTransfers } from "./pdf-retention.ts";
+import { applyTransfer, copyHeldPage, deleteAndRetain, prepareTransfers } from "./pdf-retention.ts";
 
 function page(id: string): Piece & { blob: Blob } {
   return {
@@ -132,4 +132,22 @@ test("a vanished recipient cannot silently turn a transfer into final PDF deleti
     if (source.pdfSource) scan.onsuccess();
     assert.equal(aborted, shouldAbort, label);
   }
+});
+
+test("releasing a held spread detaches images, damaged history and PDF without changing the journal", async () => {
+  const row = await fixture();
+  const copy = await copyHeldPage(row);
+  assert.notEqual(copy.blob, row.blob);
+  const [legacy, repaired] = copy.originals!;
+  const original = row.originals![1];
+  assert.notEqual(legacy.blob, row.originals![0].blob);
+  assert.notEqual(repaired.blob, original.blob);
+  assert.notEqual(repaired.imageHistory![0].blob, original.imageHistory![0].blob);
+  assert.notEqual(repaired.pdfSource!.blob, original.pdfSource!.blob);
+  assert.equal(await repaired.imageHistory![0].blob!.text(), "!");
+  assert.equal(await repaired.pdfSource!.blob.text(), "PDF");
+  assert.equal(repaired.imageHistory![0].sourceDigest, original.sourceDigest);
+  original.pdfSource!.digest = "0".repeat(64);
+  await assert.rejects(copyHeldPage(row), /checksum/);
+  assert.equal(await original.pdfSource!.blob.text(), "PDF");
 });

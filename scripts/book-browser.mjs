@@ -520,7 +520,7 @@ try {
     assert.deepEqual(await imported(restored), [(await imported())[0]]);
     console.log("PASS concurrent removal of PDF recipient retained the original owner after reload.");
     // A held page can own the last copy of a PDF.
-    await restored.evaluate(async () => {
+    const heldImageDigest = await restored.evaluate(async () => {
       const { getCabinetSnapshot, removePieces, pieceBlob } = window.cabinet;
       const owner = getCabinetSnapshot().pieces.find((p) => p.pdfSource);
       const copy = async (blob) => new Blob([await blob.arrayBuffer()], { type: blob.type });
@@ -536,6 +536,7 @@ try {
       };
       await window.journal.holdPage({ id: "held-pdf", input, rowKey: "review", reason: "Review" });
       await removePieces([owner.id]);
+      return owner.sourceDigest;
     });
     await restored.reload();
     await restored.getByText("Held for review (1)", { exact: true }).waitFor();
@@ -595,14 +596,26 @@ try {
     await restored.reload();
     await restored.waitForFunction(() => window.cabinet.getCabinetSnapshot().ready);
     const retry = await restored.evaluate(async () => {
-      const owner = window.cabinet.getCabinetSnapshot().pieces.find(p => p.pdfSource);
-      return [
-        (await window.journal.readImportArchive()).quarantine.length,
-        await owner.imageHistory[0].blob.text(),
-        Array.from(new Uint8Array(await owner.pdfSource.blob.arrayBuffer())),
-      ];
+      const { pieces } = window.cabinet.getCabinetSnapshot();
+      const owner = pieces.find((p) => p.pdfSource);
+      const moved = pieces.find((p) => p.title === "Different render");
+      const image = async (piece) =>
+        Array.from(new Uint8Array(await window.cabinet.pieceBlob(piece.id).arrayBuffer()));
+      return {
+        held: (await window.journal.readImportArchive()).quarantine.length,
+        revision: owner.imageRevision,
+        history: await owner.imageHistory[0].blob.text(),
+        moved: await image(moved),
+        restored: await image(owner),
+        pdf: Array.from(new Uint8Array(await owner.pdfSource.blob.arrayBuffer())),
+      };
     });
-    assert.deepEqual(retry, [0, "prior", Array.from(book.buffer)]);
+    assert.equal(retry.held, 0);
+    assert.equal(retry.revision, "held-repair");
+    assert.equal(retry.history, "prior");
+    assert.deepEqual(retry.moved, Array.from(bytes));
+    assert.equal(createHash("sha256").update(Buffer.from(retry.restored)).digest("hex"), heldImageDigest);
+    assert.deepEqual(retry.pdf, Array.from(book.buffer));
     console.log("PASS duplicate URL kept both versions, held history and PDF. Retry after moving succeeded.");
     await restored.close();
     console.log(

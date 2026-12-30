@@ -251,3 +251,11 @@ Run 560eb813-790c-8330-bace-bdf8161371bf, group 39ba from [7f2cac3](https://gith
 ### Concurrent holds, 2026-12-30
 
 Run 560eb813-790c-8330-bace-bdf8161371bf, source [2d01195](https://github.com/CFhacky/vitrine/commit/2d0119598c63cf02916c36eb21af91bc6d7d3b66). **39ba/storage** 16:29:15–16:30:43 UTC reproduced a stale release across two Chromium tabs. [Journal tests](scripts/journal-browser.mjs) now cover replacement, restore and old records. [Review](src/components/cabinet/app.tsx) checks the held revision before copying and removes only that revision afterward. Chromium journal and book fixtures, TypeScript and scoped lint passed. Two writes from old builds that both lack revisions remain indistinguishable. **39ba/root** observed through 16:31:18 UTC, reviewed release callers and applied the tested patch. Next exercise long-render PDF picker recovery.
+
+### Long renders and held image lifetime, 2026-12-30
+
+Run 560eb813-790c-8330-bace-bdf8161371bf group 39ba, [5127cf8](https://github.com/CFhacky/vitrine/commit/5127cf86c05c096bf3c365906b993328428acf66). UTC observations.
+
+- **39ba/qa** 16:29:18–16:32:02. Reproduced WebKit NotFoundError after a previously held page was restored and reloaded. [Restore](src/lib/pdf-retention.ts) now detaches current bytes, nested originals, history and PDFs before releasing the journal record. [Browser checks](scripts/book-browser.mjs) passed on Firefox and WebKit, including independent comparison of the moved and restored images. Five focused tests passed.
+- **39ba/ux** 16:30:29–16:30:57 reviewed picker expiry, small screens and fixture assumptions. **39ba/root** through 16:33:17 integrated the parallel [activation fixture](scripts/pdf-activation.mjs), capped dialog height and made [picker trials](scripts/pdf-destination.mjs) handle an expired gesture. VITRINE_BROWSER=chromium node scripts/library-browser.mjs --mupdf --pdf-batches passed cancellation, 14-sheet save, failure and retry, 55 rendered sheets and all batch destinations. Typecheck, 237 Node tests and scoped lint passed.
+- **39ba/root** ran [repeated export study](scripts/split-study.mjs) with VITRINE_SPLIT_BENCH=12 using 20,799,364 source bytes. Three exports checked 120 embedded JPEGs each. Sampled process PSS peaks 254, 331, 332 MiB with concurrent tests. Repeat after URL retirement and test a larger corpus before setting limits.

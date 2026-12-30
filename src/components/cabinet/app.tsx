@@ -4,6 +4,7 @@ import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore } from "@/lib/restore-recovery";
 import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
 import { type WaitingImport } from "@/lib/waiting-imports";
+import { copyHeldPage } from "@/lib/pdf-retention";
 import { pageDigest } from "@/lib/page-digest";
 import type { StudioChapter } from "@/lib/studio";
 import { renderSpread, spreadLookup } from "@/lib/volume-spreads";
@@ -22,7 +23,7 @@ import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
 import { holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
-import { fileSave } from "browser-fs-access";
+import { fileSave, supported as supportsFilePicker } from "browser-fs-access";
 import {
   Ban,
   ArrowLeft, Keyboard, LibraryBig, List, Plus,
@@ -667,8 +668,9 @@ function ReadyCabinet() {
 
   async function restoreQuarantined(item: QuarantinedPage) {
     try {
+      const input = await copyHeldPage(item.input);
       await confirmHeldPage(item.id, item.revision);
-      const [saved] = await addPiecesBatch([item.input]);
+      const [saved] = await addPiecesBatch([input]);
       // A duplicate URL says nothing about the saved bytes, history or PDF.
       // Release only after this restore actually committed its own record.
       if (!saved) {
@@ -1650,6 +1652,18 @@ function ReadyCabinet() {
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
         signal.throwIfAborted();
+        // Large renders can outlast the transient activation required by
+        // the picker. Keep this exact PDF in memory until a fresh gesture.
+        if (supportsFilePicker && navigator.userActivation?.isActive === false) {
+          await new Promise<void>((resolve, reject) => {
+            setPdfProgress({
+              done: total,
+              total,
+              ready: { fileName, choose: resolve },
+              cancel: () => reject(new DOMException("Save cancelled", "AbortError")),
+            });
+          });
+        }
         setPdfProgress({done:total,total});
         const outcome = await savePdfBlob(pdf, fileName);
         recordExport({title:volume?.title ?? fileName, format:"PDF", count:total, outcome});

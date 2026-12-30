@@ -1,6 +1,6 @@
 import { checkedBlob } from "./page-digest.ts";
 import type { HeldPage } from "./import-journal.ts";
-import type { Piece } from "./cabinet-store.ts";
+import type { Piece, PieceInput } from "./cabinet-store.ts";
 type Source = NonNullable<Piece["pdfSource"]>;
 
 // Holding a page can leave its PDF in the import journal after its last
@@ -28,6 +28,28 @@ export function collectPdfOriginals(pages: Piece[], held: Record<string, HeldPag
     for (const row of rows) visit(row.input, true);
   }
   return originals;
+}
+
+// An IndexedDB Blob may still depend on its journal record. Detach every
+// payload before committing to the cabinet and deleting the held record.
+export async function copyHeldPage(input: PieceInput): Promise<PieceInput> {
+  const page = structuredClone(input);
+  const copy = async (blob: Blob) => new Blob([await blob.arrayBuffer()], { type: blob.type });
+  async function detach(part: PieceInput) {
+    part.blob = part.sourceDigest
+      ? await checkedBlob(part.blob, part.sourceDigest)
+      : await copy(part.blob);
+    if (part.pdfSource) {
+      part.pdfSource.blob = await checkedBlob(part.pdfSource.blob, part.pdfSource.digest);
+    }
+    // History may intentionally retain damaged originals.
+    for (const item of part.imageHistory ?? []) {
+      if (item.blob) item.blob = await copy(item.blob);
+    }
+    for (const child of part.originals ?? []) await detach(child);
+  }
+  await detach(page);
+  return page;
 }
 
 export function walkPages(page: Piece, visit: (part: Piece) => void) {

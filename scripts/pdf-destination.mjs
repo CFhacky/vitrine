@@ -48,6 +48,13 @@ export async function checkPdfDestination(page, snapshot) {
   for (let pick = 1; pick <= 7; pick++) {
     await button("Studio").click();
     await button("Export PDF").click();
+    await page.waitForFunction(
+      (n) => window.pdfPicks === n ||
+        document.querySelector('[role="dialog"]')?.textContent.includes("PDF ready"),
+      pick,
+    );
+    if ((await page.evaluate(() => window.pdfPicks)) < pick)
+      await button("Choose where to save").click();
     await page.waitForFunction((n) => window.pdfPicks === n, pick);
     await button("Cancel PDF export").waitFor({ state: "hidden" });
     if (pick < 7) {

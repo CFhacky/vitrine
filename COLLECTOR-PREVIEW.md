@@ -147,3 +147,7 @@ Choose **Stop backup** while preparing or verifying a backup to cancel before do
 In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. The preview recognizes those two files by their contents. A renamed file from another version may be refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image.
 
 If a held page and a visible page share a source address, move the visible page to another shelf before retrying Restore. The review queue keeps the held copy until the restore adds its own page.
+
+## Saving large PDFs
+
+If **PDF ready** appears after a long render, choose **Choose where to save** to open the picker. Cancelling discards the prepared PDF without adding an export history entry. If a chosen file fails, check permissions and free space before retrying. Browsers without a picker use a normal download.
