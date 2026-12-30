@@ -413,7 +413,7 @@ For an automated Linux check, substitute `--check-snapshot`. It opens offscreen,
 
 ### Keep a position in a separate Linux trial
 
-Choose a trusted, closed test snapshot and a new folder outside the backup and any live catalog. Allow space for a full copy. Create it once, then use the second command on each launch.
+Choose a trusted, closed test snapshot and a new folder outside the backup and any live catalog. Keep trial copies, transfers and new backups in separate sibling folders. Writing inside an existing snapshot can invalidate its receipt. If an unexpected file appears during copying, keep that partial copy separate and retry in a clean folder. Allow space for a full copy. Create it once, then use the second command on each launch.
 
 ```sh
 node --experimental-strip-types scripts/reader-trial.mjs "Backups/vitrine-snapshot-EXAMPLE" SAVED_DIGEST "ReaderTrial"

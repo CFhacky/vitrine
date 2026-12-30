@@ -6,6 +6,7 @@ import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep, isAbsolute } from "node:path";
 import {
+  checkCatalogDestination,
   checkCatalogPin,
   openLocalLibrary,
   pinCatalog,
@@ -33,6 +34,7 @@ function requireOutside(parent, target) {
 // either pass and check it before creating, publishing or removing files.
 async function destinationParent(path) {
   const parent = await realpath(dirname(path));
+  checkCatalogDestination(parent);
   const before = await lstat(parent, { bigint: true });
   function check() {
     const now = lstatSync(parent, { bigint: true });

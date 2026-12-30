@@ -3,7 +3,7 @@
 import { constants } from "node:fs";
 import { copyFile, mkdir, opendir, realpath, writeFile } from "node:fs/promises";
 import { join, relative, sep, isAbsolute } from "node:path";
-import { verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
+import { checkCatalogDestination, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 
 // Check the temporary volume before mkdtemp can alter the backup.
 export async function readerTemporaryRoot(directory, temp) {
@@ -11,6 +11,7 @@ export async function readerTemporaryRoot(directory, temp) {
   const rel = relative(await realpath(directory), parent);
   if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep))
     throw Error("Choose a separate temporary directory.");
+  checkCatalogDestination(parent);
   return parent;
 }
 
