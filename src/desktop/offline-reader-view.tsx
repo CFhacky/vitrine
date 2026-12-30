@@ -64,6 +64,7 @@ export function OfflineReaderView({
   const [message, setMessage] = useState("");
   const [state, setState] = useState<"shown" | "unavailable" | "offline">("offline");
   const retry = useRef<HTMLButtonElement>(null);
+  const status = useRef<HTMLParagraphElement>(null);
   const [loading, setLoading] = useState(false);
   const issue = useMemo(() => pageListIssue(pages), [pages]);
 
@@ -125,12 +126,22 @@ export function OfflineReaderView({
     if (loading || !area) return;
     if (state !== "shown") {
       if (document.activeElement === area) (retry.current ?? region.current)?.focus();
-      return;
+      // There is no image to scroll to on a disconnected page. Keep the
+      // notice visible on reflow without scrolling away from Retry or Go.
+      const text = status.current;
+      if (!text || document.activeElement !== region.current) return;
+      const reveal = () => {
+        if (document.activeElement === region.current) text.scrollIntoView({ block: "start" });
+      };
+      reveal();
+      const observer = new ResizeObserver(reveal);
+      observer.observe(text);
+      return () => observer.disconnect();
     }
     area.scrollTop = 0;
     if (document.activeElement === region.current || document.activeElement === area)
       area.scrollIntoView({ block: "nearest" });
-  }, [loading, state, position, fitWidth]);
+  }, [loading, state, position, fitWidth, closed]);
 
   useEffect(() => {
     if (closed || !canvas.current) return;
@@ -338,7 +349,7 @@ export function OfflineReaderView({
               Go
             </button>
           </form>
-          <p role="status" aria-atomic="true">
+          <p ref={status} role="status" aria-atomic="true">
             {loading
               ? "Loading page…"
               : [position, notice, message.trim()].filter(Boolean).join(" ")}

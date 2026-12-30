@@ -5,6 +5,7 @@ import { openAsBlob } from "node:fs";
 import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { detachStoredBlobs } from "./page-digest.ts";
 import { collectPdfOriginals } from "./pdf-retention.ts";
 import {
   encodeBackup,
@@ -231,6 +232,174 @@ test("full and delta restore reject payloads lost through missing or repeated pa
   }
 });
 
+test("each repeated image gets a distinct part across editions, originals, PDF and history", async () => {
+  const copy = structuredClone(source);
+  const page = copy.pages[0];
+  const original = page.originals![0];
+  const pdf = "%PDF-1.7";
+  page.pdfSource = {
+    name: "reference.pdf",
+    digest: createHash("sha256").update(pdf).digest("hex"),
+    blob: new Blob([pdf], { type: "application/pdf" }),
+  };
+  page.imageRevision = "repair";
+  page.imageHistory = [
+    { revision: "empty", width: 1, height: 1, bytes: 0, mime: "image/png", emptyType: "image/png" },
+    { revision: "repair", width: 1, height: 1, bytes: 6, mime: "image/png", blob: new Blob(["before"]) },
+  ];
+  Object.assign(page, { extension: { label: "future metadata" } });
+  const repeat = [
+    (data: CabinetCopy) => {
+      const edition = { ...data.pages[0], id: "edition", order: 1 };
+      delete edition.originals;
+      delete edition.pdfSource;
+      delete edition.imageRevision;
+      delete edition.imageHistory;
+      data.pages.push(edition);
+    },
+    (data: CabinetCopy) => {
+      const old = data.pages[0].originals![0];
+      old.originals = [{ ...old, id: "nested" }];
+    },
+    (data: CabinetCopy) => {
+      data.pages[0].originals![0].pdfSource = data.pages[0].pdfSource;
+    },
+    (data: CabinetCopy) => {
+      const old = data.pages[0].originals![0];
+      old.imageRevision = data.pages[0].imageRevision;
+      old.imageHistory = data.pages[0].imageHistory;
+    },
+  ];
+  const initial = await encodeBackup(copy);
+  const update = await encodeBackup(copy, initial);
+  for (const [file, base] of [[initial, undefined], [update, initial]] as const) {
+    // A checksummed manifest that reuses the existing part IDs is malformed.
+    for (const duplicate of repeat)
+      await assert.rejects(decodeBackup(await rewrite(file, duplicate), base), /Invalid/);
+  }
+
+  // The v1 writer gives every occurrence its own slot even for the same
+  // immutable Blob. Deltas may still reuse the bytes from the full file.
+  for (const duplicate of repeat) duplicate(copy);
+  assert.equal(original.originals![0].blob, original.blob);
+  const full = await encodeBackup(copy);
+  const delta = await encodeBackup(copy, initial);
+  for (const [file, base] of [[full, undefined], [delta, initial]] as const) {
+    const restored = await decodeBackup(file, base);
+    assert.equal(await restored.pages[1].blob.text(), "joined");
+    const old = restored.pages[0].originals![0];
+    assert.equal(await old.pdfSource!.blob.text(), pdf);
+    assert.equal(await old.imageHistory![1].blob!.text(), "before");
+    assert.equal(await old.originals![0].blob.text(), "original");
+    assert.deepEqual(Reflect.get(restored.pages[1], "extension"), { label: "future metadata" });
+  }
+});
+
+test("a binary part cannot disappear into unrelated metadata even when referenced once", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const move of [
+    (copy: CabinetCopy) => {
+      const page = copy.pages[0];
+      Object.assign(page, { extension: { preview: page.originals![0].blob } });
+      delete page.originals;
+    },
+    (copy: CabinetCopy) => {
+      const held = copy.journal.quarantine.pop()!;
+      Object.assign(copy.pages[0], { extension: { preview: held.input.blob } });
+    },
+  ]) {
+    const invalid = await rewrite(full, move);
+    await assert.rejects(decodeBackup(invalid), /Invalid/);
+    await assert.rejects(encodeBackup(source, invalid), /Invalid/);
+    await assert.rejects(decodeBackup(await rewrite(delta, move), full), /Invalid/);
+    const copy = structuredClone(source);
+    move(copy);
+    await assert.rejects(encodeBackup(copy), /Invalid/);
+  }
+});
+
+test("a second nested reference cannot alias an otherwise complete part inventory", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [
+    [full, undefined],
+    [delta, full],
+  ] as const) {
+    // All three legitimate references still exist. A presence check alone
+    // would allow a fourth reference to reuse the held image.
+    const extra = await rewrite(file, (copy) => {
+      Object.assign(copy.pages[0], { extension: { thumbnail: { imagePart: 2 } } });
+    });
+    const error = { message: "Invalid, damaged or unsupported Vitrine backup." };
+    await assert.rejects(inspectBackup(extra, base), error);
+    if (!base) {
+      await assert.rejects(encodeBackup(source, extra), error);
+      await assert.rejects(verifyTransferBackup(extra, []), error);
+    }
+  }
+});
+
+test("a null part descriptor fails index validation before reading the base or payload", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [
+    [full, undefined],
+    [delta, full],
+  ] as const) {
+    const length = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    const index = JSON.parse(await file.slice(68, length + 68).text());
+    index.images[1] = null;
+    const damaged = archive(Buffer.from(JSON.stringify(index)), file.slice(length + 68));
+    const events: BackupProgress[] = [];
+    await assert.rejects(inspectBackup(damaged, base, { onProgress: (e) => events.push(e) }), {
+      message: "Invalid, damaged or unsupported Vitrine backup.",
+    });
+    assert.deepEqual(events, []);
+  }
+});
+
+test("queued cancellation prevents the next detached original read", async () => {
+  const full = await encodeBackup(source);
+  const copy = structuredClone(source);
+  const original = copy.pages[0].originals![0];
+  let reads = 0;
+  class Probe extends Blob {
+    override async arrayBuffer() {
+      reads++;
+      return super.arrayBuffer();
+    }
+  }
+  original.blob = new Probe([original.blob]);
+  // Node's unknown browser agent with a window exercises the same defensive
+  // detachment path as WebKit. Keep the override local to this test.
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  try {
+    assert.ok(detachStoredBlobs());
+    for (const base of [undefined, full]) {
+      const controller = new AbortController();
+      const reason = Error("Stop before the original");
+      await assert.rejects(
+        encodeBackup(copy, base, {
+          signal: controller.signal,
+          onProgress({ phase, completed }) {
+            if (phase === "encode" && completed === 1)
+              queueMicrotask(() => controller.abort(reason));
+          },
+        }),
+        reason,
+      );
+      assert.equal(reads, 0);
+    }
+    await encodeBackup(copy);
+    assert.equal(reads, 1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
 test("reject malformed jobs and held page metadata even with intact checksums", async () => {
   const full = await encodeBackup(source);
   const delta = await encodeBackup(source, full);
@@ -384,6 +553,26 @@ test("history-aware archives require a newer writer across nested and held repai
     assert.equal(plain.pages[0].originals![0].imageHistory, undefined);
     assert.equal(plain.journal.quarantine[0].input.imageHistory, undefined);
     assert.equal(await plain.pages[0].originals![0].blob.text(), "original");
+  }
+});
+
+test("unknown and wrong-kind archive versions are refused even with a valid manifest digest", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base, prefix] of [
+    [full, undefined, "vitrine-"],
+    [delta, full, "vitrine-delta-"],
+  ] as const) {
+    const size = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    const manifest = JSON.parse(await file.slice(68, 68 + size).text());
+    const other = base ? "vitrine-2" : "vitrine-delta-2";
+    for (const format of [prefix + "0", prefix + "3", prefix + "02", other, null]) {
+      const changed = archive(
+        Buffer.from(JSON.stringify({ ...manifest, format })),
+        file.slice(68 + size),
+      );
+      await assert.rejects(decodeBackup(changed, base), /unsupported/);
+    }
   }
 });
 
@@ -750,12 +939,12 @@ test("transfer verification requires all source digests in order and checks ever
     bytes: text.length,
   }));
   const full = await encodeBackup(copy);
-  const order = copy.pages.map(({notes,sourceDigest}) => ({notes,sourceDigest}));
-  await verifyTransferBackup(full, order);
-  await assert.rejects(verifyTransferBackup(full, [...order].reverse()), /Incomplete/);
-  await assert.rejects(verifyTransferBackup(full, order.slice(1)), /Incomplete/);
+  const expected = copy.pages.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
+  await verifyTransferBackup(full, expected);
+  await assert.rejects(verifyTransferBackup(full, [...expected].reverse()), /Incomplete/);
+  await assert.rejects(verifyTransferBackup(full, expected.slice(1)), /Incomplete/);
   const damaged = new Blob([full.slice(0, -1), "!"]);
-  await assert.rejects(verifyTransferBackup(damaged, order), /Invalid/);
+  await assert.rejects(verifyTransferBackup(damaged, expected), /Invalid/);
   copy.pages[0].sourceDigest = digests[1];
   await assert.rejects(
     verifyTransferBackup(await encodeBackup(copy), copy.pages),
@@ -880,6 +1069,39 @@ test("a deferred stop at the last verification report wins before metadata valid
       reason,
     );
     await inspectBackup(file, base);
+  }
+});
+
+test("a paired delta rechecks every base byte without copying live verified images twice", async () => {
+  let damaged = false;
+  class Medium extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      const bytes = super.slice(start, end, type);
+      // Only damage a payload. Leave the checksummed index intact.
+      return damaged && start && start > 68 ? new Blob([new Uint8Array(bytes.size)]) : bytes;
+    }
+  }
+  const full = new Medium([await encodeBackup(source)]);
+  const delta = await encodeBackup(source, full);
+  const prior = await decodeBackup(full);
+  Object.defineProperty(prior.pages[0].blob, "slice", { value: () => new Blob(["edited"]) });
+  const Original = globalThis.Blob;
+  let detached = 0;
+  globalThis.Blob = new Proxy(Original, {
+    construct(ctor, args, target) {
+      for (const part of args[0] ?? []) if (part instanceof ArrayBuffer) detached += part.byteLength;
+      return Reflect.construct(ctor, args, target);
+    },
+  });
+  try {
+    const result = await decodeBackup(delta, full);
+    assert.equal(await result.pages[0].blob.text(), "joined");
+    assert.equal(await prior.pages[0].blob.text(), "joined");
+    damaged = true;
+    await assert.rejects(decodeBackup(delta, full), /damaged/);
+    assert.equal(detached, 0);
+  } finally {
+    globalThis.Blob = Original;
   }
 });
 

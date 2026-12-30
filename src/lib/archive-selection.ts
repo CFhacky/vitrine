@@ -1,3 +1,4 @@
+import { readPart } from "./read-part.ts";
 import { MAX_ENTRIES, MAX_IMAGE, isBookArchive, readImportData } from "./book-import.ts";
 import type { FolderFile } from "./folder-import.ts";
 
@@ -6,7 +7,7 @@ const MiB = 1024 * 1024;
 // Bound the directory before asking the ZIP reader to allocate or parse it.
 // Only single-disk classic and ZIP64 archives with conventional trailers.
 async function entryCount(file: Blob, signal?: AbortSignal) {
-  const tail = new DataView(await readImportData(() => file.slice(-65633).arrayBuffer(), signal));
+  const tail = new DataView(await readImportData(() => readPart(file, file.slice(-65633), signal), signal));
   const end = tail.byteLength;
   const u16 = (i: number) => tail.getUint16(i, true);
   const u32 = (i: number) => tail.getUint32(i, true);

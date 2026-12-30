@@ -83,7 +83,7 @@ export async function openResumableBook(directory: string) {
   const book = await openOfflineBook(directory);
   const path = join(directory, ".vitrine-resume-v1");
   let closed = false;
-  let lastRead = 0;
+  let lastRead: { ordinal: number; signal?: AbortSignal } | undefined;
   let generation = 0;
   function markerFor(ordinal: number) {
     const page = book.identity(ordinal);
@@ -106,6 +106,10 @@ export async function openResumableBook(directory: string) {
     if (!/^[1-9][0-9]{0,15} [0-9a-f]{64}$/.test(value)) throw Error("Invalid marker.");
     return markerState(value, file);
   }
+  function resolveMarker(value: string) {
+    const ordinal = book.ordinalForRevision(Number.parseInt(value, 10));
+    return ordinal && markerFor(ordinal) === value ? ordinal : null;
+  }
 
   // Remember what this session observed. A second window may advance
   // progress while the first one is still decoding.
@@ -125,12 +129,12 @@ export async function openResumableBook(directory: string) {
         // pending decode and any unconfirmed paint from the old position.
         if (!sameMarker(observed, saved)) {
           generation++;
-          lastRead = 0;
+          lastRead = undefined;
           observed = saved;
         }
         if (saved === null) return { status: "none" };
-        const ordinal = book.ordinalForRevision(Number.parseInt(saved.value, 10));
-        if (ordinal && markerFor(ordinal) === saved.value) return { status: "ready", ordinal };
+        const ordinal = resolveMarker(saved.value);
+        if (ordinal) return { status: "ready", ordinal };
       } catch {
         // Corrupt or unavailable progress must not block manual reading.
       }
@@ -138,15 +142,18 @@ export async function openResumableBook(directory: string) {
     },
     async read(ordinal: number, signal?: AbortSignal) {
       const turn = ++generation;
-      lastRead = 0;
+      lastRead = undefined;
       const result = await book.read(ordinal, signal);
-      if (turn === generation) lastRead = ordinal;
+      // A native read can finish before a slow decode. Keep the turn's
+      // cancellation signal until paint confirmation or supersession.
+      if (turn === generation && !closed) lastRead = { ordinal, signal };
       return result;
     },
     // The caller confirms a successful paint. Reads never move progress.
     remember(ordinal: number) {
       if (closed) throw Error("Offline book closed.");
-      if (!lastRead || ordinal !== lastRead) throw Error("Read this page before saving progress.");
+      if (!lastRead || ordinal !== lastRead.ordinal || lastRead.signal?.aborted)
+        throw Error("Read this page before saving progress.");
       const temp = path + "-" + randomUUID();
       try {
         const marker = markerFor(ordinal);
@@ -156,7 +163,10 @@ export async function openResumableBook(directory: string) {
           observed = prior;
           return;
         }
-        if (!sameMarker(prior, observed)) throw Error("Progress changed.");
+        // A well-formed marker can belong to another catalog or a newer
+        // revision outside this snapshot. Keep manual reading read-only.
+        if (!sameMarker(prior, observed) || (prior !== null && !resolveMarker(prior.value)))
+          throw Error("Progress changed.");
         // Keep the created inode pinned through publication and cleanup.
         // A file moved into the staging path belongs to another writer.
         const fd = openSync(temp, "wx", 0o600);
@@ -199,6 +209,7 @@ export async function openResumableBook(directory: string) {
     },
     close() {
       closed = true;
+      lastRead = undefined;
       book.close();
     },
   };

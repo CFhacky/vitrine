@@ -1,3 +1,4 @@
+import { readPart } from "./read-part.ts";
 import {
   MAX_BOOK,
   MAX_ENTRIES,
@@ -21,7 +22,9 @@ export type FolderFile = Pick<File, "name" | "size" | "webkitRelativePath"> & {
 
 async function readBytes(file: FolderFile, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const bytes = new Uint8Array(await readImportData(() => file.arrayBuffer(signal), signal));
+  // Catalog and ZIP entry adapters supply their own cancellable reader.
+  const read = () => file instanceof Blob ? readPart(file, file, signal) : file.arrayBuffer(signal);
+  const bytes = new Uint8Array(await readImportData(read, signal));
   signal?.throwIfAborted();
   if (bytes.length !== file.size) throw Error("File changed during import. Select it again.");
   return bytes;

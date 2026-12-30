@@ -59,11 +59,24 @@ previous.pageText = {
   source: "pdf",
   boxes: [{ text: "Original", x: 0, y: 0, w: 1, h: 1 }],
 };
-const full = await encodeBackup(copy);
+// A preview could carry unfamiliar revision fields through a v1 file.
+// Read those files without loss, then protect them on the next export.
+const carried = await earlier.encodeBackup(copy);
+const recovered = await decodeBackup(carried);
+await check(recovered);
+await check(await decodeBackup(await earlier.encodeBackup(copy, old), old));
+const full = await encodeBackup(recovered);
 await check(await decodeBackup(full));
 await assert.rejects(earlier.decodeBackup(full), /unsupported/);
 for (const base of [old, full]) {
-  const delta = await encodeBackup(copy, base);
+  // A concurrent edit cannot downgrade the already captured manifest.
+  const changing = structuredClone(copy);
+  const delta = await encodeBackup(changing, base, {
+    onProgress() {
+      delete changing.pages[0].imageHistory[0].pageText;
+    },
+  });
+  assert.equal(changing.pages[0].imageHistory[0].pageText, undefined);
   await check(await decodeBackup(delta, base));
   await assert.rejects(earlier.decodeBackup(delta, base), /unsupported/);
 }

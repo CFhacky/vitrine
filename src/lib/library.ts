@@ -13,6 +13,7 @@ function extensionFor(mime: string): string {
 
 export type LibraryPiece = {
   id: string;
+  imageRevision?: string;
   shelfId: string;
   title: string;
   sourcePage: string;

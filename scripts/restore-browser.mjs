@@ -58,6 +58,11 @@ try {
   if (process.argv.includes("--text-history")) {
     cases.splice(0, cases.length, ...["source", "full", "delta"].map((boundary) => ({ mode: "text", boundary })));
   }
+  const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);
+  if (profile !== undefined) {
+    assert.ok(Number.isInteger(Number(profile)) && Number(profile) >= 2 && Number(profile) <= 255);
+    cases.splice(0, cases.length, ...["full", "delta"].map((boundary) => ({ mode: "profile", boundary })));
+  }
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -97,6 +102,16 @@ try {
       const { captureLayers, restoreLayers } = await import("./repair-text.mjs");
       if (boundary === "source") layers = await captureLayers(open);
       else await restoreLayers(open, layers, boundary);
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
+    }
+    if (mode === "profile") {
+      const { profileRestore } = await import("./restore-profile.mjs");
+      await profileRestore(await open(), root, Number(profile), boundary, async () => {
+        await launch();
+        return open();
+      });
       assert.deepEqual(errors, []);
       await context.close();
       continue;

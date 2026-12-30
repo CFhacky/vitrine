@@ -332,6 +332,28 @@ test("a sliced native buffer transfers only the selected image bytes", async () 
   ]);
 });
 
+test("transfer verification checks order, source digests and actual payload bytes", async (t) => {
+  const { db } = await fixture(t);
+  const full = await previewTransfer(db, "Shelf");
+  const copy = await decodeBackup(full);
+  const expected = copy.pages.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
+  await verifyTransferBackup(full, expected);
+  await assert.rejects(verifyTransferBackup(full, expected.slice().reverse()), /Incomplete/);
+  await assert.rejects(
+    verifyTransferBackup(full, [expected[0], { ...expected[1], sourceDigest: expected[0].sourceDigest }]),
+    /Incomplete/,
+  );
+  await assert.rejects(verifyTransferBackup(full, expected.slice(1)), /Incomplete/);
+  const damaged = new Uint8Array(await full.arrayBuffer());
+  damaged[damaged.length - 1] ^= 1;
+  await assert.rejects(verifyTransferBackup(new Blob([damaged]), expected), /damaged/);
+  copy.pages[1].order = 0;
+  await assert.rejects(verifyTransferBackup(await encodeBackup(copy), expected), /Incomplete/);
+  copy.pages[1].order = 1;
+  copy.pages[1].sourceDigest = expected[0].sourceDigest;
+  await assert.rejects(verifyTransferBackup(await encodeBackup(copy), copy.pages), /Incomplete/);
+});
+
 test("transfer verification distinguishes identical images by their source paths", async (t) => {
   const { db, source } = await fixture(t);
   await writeFile(join(source, "10.png"), first);

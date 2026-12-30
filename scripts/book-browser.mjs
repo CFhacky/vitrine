@@ -299,17 +299,26 @@ try {
       page.evaluate(
         ({ name, size }) => {
           window.pendingRead = null;
-          const read = Blob.prototype.arrayBuffer;
-          Blob.prototype.arrayBuffer = function (signal) {
-            if (this.name !== name || (size !== undefined && this.size !== size))
-              return read.call(this, signal);
-            Blob.prototype.arrayBuffer = read;
-            return new Promise((resolve) => {
-              window.pendingRead = {
-                signal,
-                release: () => resolve(new ArrayBuffer(1)),
-              };
-            });
+          const read = FileReader.prototype.readAsArrayBuffer;
+          FileReader.prototype.readAsArrayBuffer = function (blob) {
+            if (blob.name !== name || (size !== undefined && blob.size !== size))
+              return read.call(this, blob);
+            FileReader.prototype.readAsArrayBuffer = read;
+            const abort = this.abort.bind(this);
+            this.abort = () => {
+              window.pendingRead.aborted = true;
+              abort();
+            };
+            window.pendingRead = {
+              aborted: false,
+              release: () => read.call(this, new Blob(["x"])),
+              deny: () => {
+                Object.defineProperty(this, "error", {
+                  value: new DOMException("private-fixture/folio", "NotAllowedError"),
+                });
+                this.dispatchEvent(new ProgressEvent("loadend"));
+              },
+            };
           };
         },
         { name, size },
@@ -349,7 +358,7 @@ try {
     await page.waitForFunction(() => window.pendingRead);
     await order.selectOption("1");
     await preview.getByAltText("Preview of 2.png").waitFor();
-    assert.ok(await page.evaluate(() => window.pendingRead.signal.aborted));
+    assert.ok(await page.evaluate(() => window.pendingRead.aborted));
     await page.evaluate(() => window.pendingRead.release());
     assert.equal(await preview.getByRole("alert").count(), 0);
     await pauseRead("1.png");
@@ -367,6 +376,19 @@ try {
     await button("Cancel").click();
     assert.deepEqual(await bookRows(), []);
     await selectFolder();
+    // The first page passed decoding. Losing access to the next file must
+    // not save a prefix, and choosing the same directory again must work.
+    await pauseRead("2.png");
+    await button("Import selected").click();
+    await page.waitForFunction(() => window.pendingRead);
+    await page.evaluate(() => window.pendingRead.deny());
+    const alert = preview.getByRole("alert");
+    await alert.waitFor();
+    assert.match(await alert.innerText(), /Check access and select it again/);
+    assert.doesNotMatch(await alert.innerText(), /private-fixture/);
+    await button("Cancel").click();
+    assert.deepEqual(await bookRows(), []);
+    await selectFolder();
     await pauseRead("1.png");
     await page.setViewportSize({ width: 320, height: 480 });
     await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
@@ -377,18 +399,20 @@ try {
     assert.match(await status.innerText(), /Checking images/);
     assert(await button("Cancel import").evaluate((el) => el === document.activeElement));
     await page.keyboard.press("Space");
-    assert.equal(await status.innerText(), "Cancelling import…");
-    assert.ok(await page.evaluate(() => window.pendingRead.signal.aborted));
-    await page.evaluate(() => window.pendingRead.release());
+    assert.ok(await page.evaluate(() => window.pendingRead.aborted));
+    // The operating system has not completed the read. Retry before allowing
+    // the first attempt's permission error to arrive.
     await preview.getByText("Cancelled before saving. Your cabinet is unchanged.").waitFor();
     assert.deepEqual(await bookRows(), []);
     assert(await button("Import selected").evaluate((el) => el === document.activeElement));
     await page.keyboard.press("Enter");
     await page.getByText(/6 pages added/).waitFor();
+    await page.evaluate(() => window.pendingRead.deny());
+    assert.equal(await preview.getByRole("alert").count(), 0);
     assert(await button("Done").evaluate((el) => el === document.activeElement));
     await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
     await page.setViewportSize({ width: 1280, height: 800 });
-    console.log("PASS preview switching, short-read alert, cancellation without writes and retry.");
+    console.log("PASS preview switching, denied file, reselection and retry before a cancelled read settles.");
     await button("Done").click();
     await page.reload();
     await page.locator(".vt-volume").filter({ hasText: "Stories" }).click();
@@ -518,6 +542,51 @@ try {
         );
       });
     await page.setViewportSize({ width: 1280, height: 844 });
+    for (const [source, kind] of [[file, "Archive"], [book, "PDF"]]) {
+      const stalled = { ...source, name: "Detached-" + source.name };
+      await pauseRead(stalled.name);
+      await input.setInputFiles(stalled);
+      await page.waitForFunction(() => window.pendingRead);
+      await button("Stop").click();
+      await page.getByText(kind + " import cancelled", { exact: true }).waitFor();
+      await button("Stop").waitFor({ state: "hidden" });
+      assert.ok(await page.evaluate(() => window.pendingRead.aborted));
+      await page.evaluate(() => window.pendingRead.deny());
+      assert.doesNotMatch(await page.locator("body").innerText(), /private-fixture/);
+    }
+    assert.deepEqual(await imported(), []);
+    assert.deepEqual(errors, []);
+    console.log("PASS Stop released stalled CBZ and PDF reads before late permission errors.");
+    // Stop while the new shelf write is in flight. The transaction may
+    // already have scheduled both rendered pages, but none may survive.
+    const storedIds = () => page.evaluate(async () => {
+      const { shelves, pages } = await window.cabinet.readRawCabinet();
+      return [shelves, pages].map(rows => rows.map(row => row.id).sort());
+    });
+    const beforeCommit = await storedIds();
+    await page.evaluate(() => {
+      const add = IDBObjectStore.prototype.add;
+      IDBObjectStore.prototype.add = function (...args) {
+        const result = add.apply(this, args);
+        if (this.name === "shelves") {
+          IDBObjectStore.prototype.add = add;
+          const stop = Array.from(document.querySelectorAll("button"))
+            .find(el => el.textContent.trim() === "Stop");
+          if (stop) {
+            window.stoppedAtShelf = true;
+            stop.click();
+          }
+        }
+        return result;
+      };
+    });
+    await input.setInputFiles(book);
+    await page.waitForFunction(() => window.stoppedAtShelf);
+    await button("Stop").waitFor({ state: "hidden" });
+    await page.getByText("PDF import cancelled", { exact: true }).waitFor();
+    assert.deepEqual(await storedIds(), beforeCommit);
+    assert.deepEqual(errors, []);
+    console.log("PASS cancellation during the shelf write rolled back both shelf and pages.");
     await input.setInputFiles(book);
     await page
       .getByText(/2 pages saved/)
@@ -909,6 +978,7 @@ try {
     await panel.getByText("Reading archive directory…").waitFor();
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "hidden" });
+    assert.ok(await page.evaluate(() => window.pendingRead.aborted));
     await page.waitForFunction((el) => document.activeElement === el, await button("Large ZIP").elementHandle());
     assert.deepEqual(await bookRows("archive"), []);
     const start = performance.now();

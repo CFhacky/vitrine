@@ -1,10 +1,11 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { revealDialogFocus } from "./dialog-focus";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { dialogFocus } from "./dialog-focus";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter, Series } from "@/lib/library";
 import type { SeriesRecords } from "@/lib/series-metadata";
+import { createVisualIndex } from "@/lib/visual-match";
 import { EditionLookup } from "./edition-lookup";
 import "./edition-comparison.css";
 
@@ -29,9 +30,22 @@ function Pair({ current, alternatives, records }: Props) {
 
   const preview = useRef<HTMLDivElement>(null);
   const directions = useId();
+  const instructions = useRef<HTMLParagraphElement>(null);
   const previous = useRef<HTMLButtonElement>(null);
   const next = useRef<HTMLButtonElement>(null);
   const pressed = useRef<HTMLButtonElement | null>(null);
+
+  function revealPreview() {
+    if (preview.current === document.activeElement)
+      preview.current?.scrollIntoView({ block: "nearest" });
+  }
+  // Text zoom can reflow the instructions without resizing the dialog.
+  useLayoutEffect(() => {
+    if (!instructions.current) return;
+    const observer = new ResizeObserver(revealPreview);
+    observer.observe(instructions.current);
+    return () => observer.disconnect();
+  }, []);
 
   // At either end the last turn disables its own button. Keep keyboard
   // navigation on the available turn without moving focus from the preview.
@@ -41,6 +55,9 @@ function Pair({ current, alternatives, records }: Props) {
       reverse.current?.focus();
     }
     pressed.current = null;
+    // A turn clears the suggestions above the preview. WebKit can leave
+    // part of the focused pair clipped after that shift.
+    revealPreview();
   }, [leftPage, rightPage]);
 
   const name = (book: Series) => {
@@ -50,6 +67,14 @@ function Pair({ current, alternatives, records }: Props) {
   const other = alternatives.find((book) => book.shelfId === otherId);
   const left = current.chapters.find((ch) => ch.key === leftId);
   const right = other?.chapters.find((ch) => ch.key === rightId);
+  const visualIndex = useMemo(() => right && createVisualIndex(), [right]);
+  // A repair or undo keeps the page ID. Invalidate suggestions and any
+  // pending search when the images or their order change, but not when
+  // the reader merely selects another suggested page.
+  const candidateKey = useMemo(
+    () => JSON.stringify(right?.pieces.map(({ id, imageRevision }) => [id, imageRevision])),
+    [right],
+  );
   const first = left?.pieces[leftPage];
   const second = right?.pieces[rightPage];
   if (!other || !left || !right || !first || !second)
@@ -183,7 +208,8 @@ function Pair({ current, alternatives, records }: Props) {
         )}
       </div>
       <EditionLookup
-        key={JSON.stringify([first.id, other.shelfId, right.key])}
+        key={JSON.stringify([first.id, first.imageRevision, other.shelfId, right.key]) + candidateKey}
+        index={visualIndex}
         query={first.id}
         chapter={right}
         selected={rightPage}
@@ -193,7 +219,9 @@ function Pair({ current, alternatives, records }: Props) {
           preview.current?.scrollIntoView({ block: "nearest" });
         }}
       />
-      <p id={directions}>With the images in focus, use the left and right arrows to turn both pages.</p>
+      <p id={directions} ref={instructions}>
+        With the images in focus, use the left and right arrows to turn both pages.
+      </p>
       <div
         ref={preview}
         role="group"
@@ -235,7 +263,7 @@ export function EditionComparison(props: Props) {
         <Dialog.Overlay className="vm-mask" />
         <Dialog.Content
           className="ve-compare scroll-py-1"
-          onFocusCapture={revealDialogFocus}
+          {...dialogFocus}
           onKeyDown={(event) => event.stopPropagation()}
         >
           <div className="ve-bar">

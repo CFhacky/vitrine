@@ -225,9 +225,13 @@ export function bootCabinet() {
 
 const pendingShelves = new Map<string, Promise<Shelf>>();
 
+function importShelfName(name: string) {
+  return name.trim().replace(/\s+/g, " ").slice(0, 40) || "Series";
+}
+
 export async function ensureShelf(name: string): Promise<Shelf> {
   if (bootPromise) await bootPromise;
-  const clean = name.trim().replace(/\s+/g, " ").slice(0, 40) || "Series";
+  const clean = importShelfName(name);
   const key = clean.toLowerCase();
   const existing = snapshot.shelves.find((shelf) => shelf.name.toLowerCase() === key);
   if (existing) return existing;
@@ -370,7 +374,27 @@ function guardReplacement(store: IDBObjectStore, expected: Piece) {
   };
 }
 
-export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[] = []): Promise<Piece[]> {
+// A new book shelf and its pages have one commit point. A cancelled
+// import must not leave an empty shelf or publish the prepared pages later.
+export async function saveLocalBook(name: string, pages: Omit<PieceInput, "shelfId">[], signal?: AbortSignal) {
+  if (bootPromise) await bootPromise;
+  signal?.throwIfAborted();
+  const clean = importShelfName(name);
+  const existing = snapshot.shelves.find(s => s.name.toLowerCase() === clean.toLowerCase());
+  const shelf = existing ?? { id: crypto.randomUUID(), name: clean, createdAt: Date.now() };
+  const inputs = pages.map(page => ({ ...page, shelfId: shelf.id }));
+  const added = await writeBatch(inputs, [], { shelf, create: !existing, signal });
+  return { shelf, added };
+}
+
+export function addPiecesBatch(inputs: PieceInput[], replacedIds: string[] = []): Promise<Piece[]> {
+  return writeBatch(inputs, replacedIds);
+}
+
+async function writeBatch(
+  inputs: PieceInput[], replacedIds: string[],
+  book?: { shelf: Shelf; create: boolean; signal?: AbortSignal },
+): Promise<Piece[]> {
   if (inputs.length === 0) return [];
   if (bootPromise) await bootPromise;
   const replaced = new Set(replacedIds);
@@ -384,7 +408,7 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
   for (let index = 0; index < inputs.length; index += 1) {
     const input = inputs[index];
     if (!input) continue;
-    const shelfId = knownShelf(input.shelfId, snapshot.shelves);
+    const shelfId = book?.shelf.id ?? knownShelf(input.shelfId, snapshot.shelves);
     if (input.imageUrl) {
       const key = `${shelfId}\n${input.sourcePage}\n${input.imageUrl}`;
       if (existingKeys.has(key)) continue;
@@ -437,10 +461,26 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
     }
   }
   const database = await openDb();
+  const signal = book?.signal;
+  signal?.throwIfAborted();
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
   const store = tx.objectStore("pieces");
   const shelves = tx.objectStore("shelves");
   let failure: Error | undefined;
+  if (book) {
+    // A peer may have added, removed or renamed the destination while
+    // rendering. Never redirect this batch or create another same-name shelf.
+    const current = shelves.getAll();
+    current.onsuccess = () => {
+      const matches = current.result.filter(s =>
+        typeof s?.name === "string" && s.name.toLowerCase() === book.shelf.name.toLowerCase());
+      if (book.create ? matches.length !== 0 : matches.length !== 1 || matches[0].id !== book.shelf.id) {
+        failure = Error("Shelf changed. Reload the cabinet and try again.");
+        tx.abort();
+      } else if (book.create) shelves.add(book.shelf);
+    };
+    destinations.delete(book.shelf.id);
+  }
   for (const id of destinations) {
     const target = shelves.getKey(id);
     target.onsuccess = () => {
@@ -463,16 +503,36 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
     failure = explain(error);
     tx.abort();
   });
-  else write();
+  else {
+    try { write(); }
+    catch (error) {
+      tx.abort();
+      throw error;
+    }
+  }
+  const stop = () => {
+    // A transaction that has already committed cannot be cancelled. Report
+    // that successful save normally, even before oncomplete is dispatched.
+    try { tx.abort(); } catch { /* already committed or aborted */ }
+  };
+  if (signal?.aborted) stop();
+  else signal?.addEventListener("abort", stop, { once: true });
   try {
     await transactionDone(tx);
   } catch (error) {
+    signal?.throwIfAborted();
     throw explain(failure ?? error);
+  } finally {
+    signal?.removeEventListener("abort", stop);
   }
   for (const id of replaced) releaseBlob(id);
   for (const row of created) blobs.set(row.piece.id, row.blob);
   const added = created.map((row) => row.piece);
-  publish({ ...snapshot, pieces: [...added, ...snapshot.pieces.filter(p => !replaced.has(p.id))] });
+  publish({
+    ...snapshot,
+    shelves: book?.create ? [...snapshot.shelves, book.shelf] : snapshot.shelves,
+    pieces: [...added, ...snapshot.pieces.filter(p => !replaced.has(p.id))],
+  });
   void navigator.storage?.persist?.();
   return added;
 }

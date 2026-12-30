@@ -65,7 +65,12 @@ await withOfflineFixture(async (page, fixture) => {
   assert.deepEqual(await view(2), { error: "offline" });
   assert.deepEqual(await view(3), [3, 2, 0, 0, 255, 255]);
   assert.deepEqual(await view(4), [4096, 2, 0, 255, 0, 255]);
-  for (const bad of [0, 5, 1.5, "1", "private-2.png", { revision: 1 }])
+  for (const ordinal of [5, 6]) {
+    assert.deepEqual(await view(ordinal), { error: "unavailable" });
+    assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
+  }
+  assert.deepEqual(await view(7), [3, 2, 255, 0, 0, 255]);
+  for (const bad of [0, 8, 1.5, "1", "private-2.png", { revision: 1 }])
     assert.deepEqual(await page.evaluate((value) => window.readFixturePage(value), bad), {
       error: "invalid",
     });
@@ -97,9 +102,23 @@ await withOfflineFixture(async (page, fixture) => {
   });
   assert.equal(turns.skipped, 13);
   assert.deepEqual(turns.latest, [3, 2, 0, 0, 255, 255]);
-  assert.deepEqual(turns.stats, { peak: 1, live: 0, decoded: 5 });
+  assert.deepEqual(turns.stats, { peak: 1, live: 0, decoded: 6 });
   await page.evaluate(() => window.reader.cancel());
   assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(await view(1), [3, 2, 255, 0, 0, 255]);
+  assert.deepEqual(await view(0), { error: "Invalid page number." });
+  assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
+  await delayDecode(3);
+  assert.deepEqual(await view(-1), { error: "Invalid page number." });
+  const rejected = await page.evaluate(async () => {
+    window.releaseDecode();
+    return [await window.pending, window.screenState(), window.stats];
+  });
+  assert.deepEqual(rejected, [
+    { error: "cancelled" },
+    [0, 0, 0, 0, 0, 0],
+    { peak: 1, live: 0, decoded: 8 },
+  ]);
   await fixture.damage();
   assert.deepEqual(await view(1), { error: "unavailable" });
   assert.deepEqual(await view(3), [3, 2, 0, 0, 255, 255]);
@@ -117,11 +136,11 @@ await withOfflineFixture(async (page, fixture) => {
   assert.deepEqual(cancelled, [
     { error: "cancelled" },
     [0, 0, 0, 0, 0, 0],
-    { peak: 1, live: 0, decoded: 7 },
+    { peak: 1, live: 0, decoded: 10 },
   ]);
   assert.deepEqual(await view(3), { error: "Offline renderer closed." });
   await checkOfflineOrientation(page);
-});
+}, { damagedImages: true });
 console.log(
-  "PASS disconnected page pixels, reference gap, frame and ordinal validation, damage isolation, rapid turns, bitmap release, late read and decode cancellation, zero requests.",
+  "PASS disconnected page pixels, reference gap, frame and ordinal validation, GIF and PNG damage isolation, rapid and rejected turns, bitmap release, late read and decode cancellation, zero requests.",
 );

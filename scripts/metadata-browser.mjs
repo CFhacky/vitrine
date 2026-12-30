@@ -28,6 +28,14 @@ try {
     `
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
+    import {getCabinetSnapshot, pieceBlob, replaceDamagedImage, undoImageReplacement} from "../src/lib/cabinet-store";
+    import {pageDigest} from "../src/lib/page-digest";
+    window.toggleBlank = async (id) => {
+      const page = getCabinetSnapshot().pieces.find(piece => piece.id === id);
+      if (page.imageRevision) return undoImageReplacement(page);
+      const blank = new File([pieceBlob("1-6-1")], "blank.png", {type:"image/png"});
+      await replaceDamagedImage(page, await pageDigest(pieceBlob(id)), blank);
+    };
     import {CabinetApp} from "../src/components/cabinet/app";
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
@@ -481,10 +489,11 @@ try {
   }
   // Enlarge both inherited text and rem units. Keep the selectors
   // readable while preserving the two-up image comparison.
-  await restored.evaluate(() => {
-    document.documentElement.style.fontSize = "200%";
-    document.body.style.fontSize = "1rem";
-  });
+  const enlargeText = large => restored.evaluate(large => {
+    document.documentElement.style.fontSize = large ? "200%" : "";
+    document.body.style.fontSize = large ? "1rem" : "";
+  }, large);
+  await enlargeText(true);
   for (const [width, height] of [[320, 240], [375, 240], [320, 480], [568, 320]]) {
     await restored.setViewportSize({ width, height });
     const close = button(pair, "Close comparison");
@@ -522,10 +531,7 @@ try {
     assert.ok(await pairImages.evaluateAll(([a,b]) =>
       a.getBoundingClientRect().right <= b.getBoundingClientRect().left));
   }
-  await restored.evaluate(() => {
-    document.documentElement.style.removeProperty("font-size");
-    document.body.style.removeProperty("font-size");
-  });
+  await enlargeText(false);
   console.log("PASS full-width keyboard selectors and paired images at 200% text in portrait and landscape.");
   const find=button(pair,"Find similar pages");
   await restored.setViewportSize({width:320,height:700});
@@ -568,18 +574,76 @@ try {
   assert.equal(await pair.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
   const preview = pair.getByRole("group", { name: "Compared pages" });
   await preview.waitFor();
-  assert.ok(await focused(preview));
-  assert.ok(await preview.evaluate(el => {
-    const rect = el.getBoundingClientRect();
-    return rect.top >= -1 && rect.bottom <= innerHeight + 1;
-  }), "Compared images must be in view after choosing a suggestion");
+  async function checkPreview(action) {
+    assert.ok(await preview.evaluate(async el => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const rect = el.getBoundingClientRect();
+      return el === document.activeElement && rect.top >= -1 && rect.bottom <= innerHeight + 1;
+    }), "Compared images must remain focused and in view after " + action);
+  }
+  await checkPreview("choosing a suggestion");
   await restored.keyboard.press("Shift+Tab");
   assert.ok(await focused(button(pair,"Hide suggestions")));
   await restored.keyboard.press("Enter");
   assert.equal(await find.evaluate(el=>el===document.activeElement),true);
   await restored.setViewportSize({width:320,height:700});
+  // Repeat the same search without leaving the open comparison. Only
+  // the query needs another bitmap while the chapter is unchanged.
+  await restored.evaluate(() => {
+    const decode = window.createImageBitmap;
+    window.comparisonDecodes = 0;
+    window.createImageBitmap = (...args) => {
+      window.comparisonDecodes++;
+      return decode(...args);
+    };
+    window.finishComparisonProbe = () => {
+      window.createImageBitmap = decode;
+      return window.comparisonDecodes;
+    };
+  });
   await find.click();
   await matches.waitFor();
+  assert.equal(await restored.evaluate(() => window.finishComparisonProbe()), 1);
+  // Repair the best match while results are visible. IDs and dimensions
+  // stay unchanged. Undo during a held decode must also drop that search.
+  const repair = id => restored.evaluate(id => window.toggleBlank(id), id);
+  await repair("2-4-2");
+  await matches.waitFor({state:"hidden"});
+  await find.click();
+  await matches.waitFor();
+  assert.equal(await matches.getByRole("button", {name:/^Page 2 · distance/}).count(),0);
+  await holdLookup();
+  await repair("2-4-2");
+  await find.waitFor();
+  await releaseLookup();
+  assert.equal(await matches.count(),0);
+  await find.click();
+  await matches.waitFor();
+  assert.match(await rank.first().textContent(),/^Page 2 · distance/);
+  await repair("1-6-3");
+  await matches.waitFor({state:"hidden"});
+  await find.click();
+  await pair.getByText("Choose a more detailed page to compare.").waitFor();
+  await repair("1-6-3");
+  await find.click();
+  await matches.waitFor();
+  assert.match(await rank.first().textContent(),/^Page 2 · distance/);
+  console.log("PASS same-ID repairs and undo cleared stale suggestions and interrupted a pending match.");
+  await enlargeText(true);
+  await restored.setViewportSize({ width: 320, height: 240 });
+  await rank.first().press("Enter");
+  await checkPreview("a suggestion at 200% text");
+  await restored.keyboard.press("ArrowRight");
+  await matches.waitFor({ state: "hidden" });
+  await checkPreview("turning both pages and clearing suggestions");
+  for (const [width, height] of [[568, 320], [320, 240]]) {
+    await restored.setViewportSize({ width, height });
+    await checkPreview("resizing to " + width + " × " + height);
+  }
+  await enlargeText(false);
+  await checkPreview("resetting text size");
+  await restored.setViewportSize({ width: 320, height: 700 });
+  console.log("PASS comparison preview after keyboard turns, rotation and text zoom.");
   await choose("Second chapter",{index:2});
   await matches.waitFor({state:"hidden"});
   await choose("First page","0");

@@ -1,0 +1,243 @@
+// Offline development host. No web endpoint, network provider or implicit roots.
+// The operator supplies a private scratch input and an unused catalog path.
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, realpathSync, unlinkSync } from "node:fs";
+import { link, lstat, mkdir, open, opendir, realpath } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep, isAbsolute } from "node:path";
+import {
+  openLocalLibrary,
+  selectionPaths,
+  verifyRecoverySnapshot,
+} from "../src/desktop/local-library.ts";
+import { runQueuedCopies } from "../src/desktop/copy-worker.ts";
+import { storageFailure } from "../src/desktop/storage-failure.ts";
+import { previewTransfer } from "../src/desktop/transfer.ts";
+import { MAX_ENTRIES, natural, picture } from "../src/lib/book-import.ts";
+
+const [action, ...args] = process.argv.slice(2);
+const control = new AbortController();
+const { signal } = control;
+process.on("SIGINT", () => control.abort());
+const output = (value) => console.log(JSON.stringify(value));
+class Guidance extends Error {}
+function requireOutside(parent, target) {
+  const path = relative(parent, target);
+  if (!(isAbsolute(path) || path === ".." || path.startsWith(".." + sep)))
+    throw new Guidance("Choose a location outside the input and catalog.");
+}
+
+// Selection and verification can take minutes. Pin the parent before
+// either pass and check it before creating, publishing or removing files.
+async function destinationParent(path) {
+  const parent = await realpath(dirname(path));
+  const before = await lstat(parent, { bigint: true });
+  function check() {
+    const now = lstatSync(parent, { bigint: true });
+    if (
+      !now.isDirectory() ||
+      now.dev !== before.dev ||
+      now.ino !== before.ino ||
+      realpathSync.native(parent) !== parent
+    )
+      throw new Guidance("Destination folder changed. Check the location and retry.");
+  }
+  return { parent, check };
+}
+
+async function select(root) {
+  const names = [];
+  let ignored = 0,
+    visited = 0;
+  const distinct = new Set();
+  const dirs = [""];
+  while (dirs.length) {
+    signal.throwIfAborted();
+    const prefix = dirs.pop();
+    const dir = resolve(root, prefix);
+    if ((await realpath(dir)) !== dir) throw new Guidance("A folder link changed the selection.");
+    for await (const item of await opendir(dir)) {
+      signal.throwIfAborted();
+      if (++visited > MAX_ENTRIES * 4)
+        throw new Guidance("Choose a smaller folder with fewer than 16,384 entries.");
+      const name = prefix + item.name;
+      if (item.name.startsWith(".") || item.isSymbolicLink()) ignored++;
+      else if (item.isDirectory()) dirs.push(name + "/");
+      else if (!item.isFile() || !picture.test(item.name)) ignored++;
+      else {
+        if (names.length === MAX_ENTRIES) throw new Guidance("Choose at most 4,096 images.");
+        const key = name.normalize("NFC").toLowerCase();
+        if (distinct.has(key)) throw new Guidance("Resolve duplicate image paths before staging.");
+        distinct.add(key);
+        names.push(name);
+      }
+    }
+  }
+  if (!names.length) throw new Guidance("Choose a folder containing supported images.");
+  names.sort((a, b) => natural.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0));
+  return { names, ignored };
+}
+
+async function stage(input, destination) {
+  const source = await realpath(input);
+  const identity = await lstat(source, { bigint: true });
+  const root = resolve(destination);
+  const { parent, check } = await destinationParent(root);
+  const directory = join(parent, basename(root));
+  requireOutside(source, directory);
+  const { names, ignored } = await select(source);
+  selectionPaths(names);
+  signal.throwIfAborted();
+  check();
+  // No reuse, automatic migration or cleanup of an existing catalog.
+  await mkdir(directory, { mode: 0o700 });
+  check();
+  const db = await openLocalLibrary(directory, source, "open", identity);
+  try {
+    await db.queueCopy(names, signal);
+    output({ state: "queued", pages: names.length, ignored });
+  } finally {
+    db.close();
+  }
+}
+
+async function resume(input, directory) {
+  const source = await realpath(input);
+  const results = await runQueuedCopies({ directory, source }, signal, (event) => {
+    if (event.state !== "preparing" || event.pages === event.total || event.pages % 32 === 0)
+      output(event);
+  });
+  const pending = results.filter((r) => r.state === "pending").length;
+  output({ state: "finished", saved: results.reduce((n, r) => n + r.pages, 0), pending });
+  if (pending) process.exitCode = 1;
+}
+
+async function transfer(db, directory, name, title) {
+  const path = resolve(name);
+  if (!/\.vitrine$/i.test(path)) throw new Guidance("Use a new .vitrine filename.");
+  const { parent, check } = await destinationParent(path);
+  requireOutside(await realpath(directory), parent);
+  const file = join(parent, basename(path));
+  const data = await previewTransfer(db, title, signal);
+  signal.throwIfAborted();
+  const pending = join(parent, ".vitrine-export-" + randomUUID());
+  check();
+  const handle = await open(pending, "wx+", 0o600);
+  let stat;
+  function owned(path) {
+    check();
+    const info = lstatSync(path, { bigint: true });
+    if (!info.isFile() || stat.dev !== info.dev || stat.ino !== info.ino)
+      throw new Guidance("Transfer location changed. Keep the catalog and check the destination.");
+    return info;
+  }
+  try {
+    stat = await handle.stat({ bigint: true });
+    owned(pending);
+    const hash = createHash("sha256");
+    for await (const part of data.stream()) {
+      signal.throwIfAborted();
+      hash.update(part);
+      await handle.writeFile(part, { signal });
+    }
+    await handle.sync();
+    signal.throwIfAborted();
+    const written = owned(pending);
+    const readback = createHash("sha256");
+    for await (const part of handle.createReadStream({ start: 0, autoClose: false, signal }))
+      readback.update(part);
+    const verified = owned(pending);
+    if (
+      hash.digest("hex") !== readback.digest("hex") ||
+      verified.size !== BigInt(data.size) ||
+      verified.mtimeNs !== written.mtimeNs ||
+      verified.ctimeNs !== written.ctimeNs
+    )
+      throw new Guidance("Transfer readback failed. Keep the catalog.");
+    signal.throwIfAborted();
+    await link(pending, file);
+    // Linking changes ctime. Size and mtime must still match the verified bytes.
+    const published = owned(file);
+    if (published.size !== verified.size || published.mtimeNs !== verified.mtimeNs) {
+      unlinkSync(file);
+      throw new Guidance("Transfer changed during publication. Keep the catalog.");
+    }
+  } finally {
+    try {
+      if (stat) {
+        owned(pending);
+        unlinkSync(pending);
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+  output({ state: "transferred", bytes: data.size });
+}
+
+async function inspect(directory, destination, title) {
+  const db = await openLocalLibrary(directory);
+  try {
+    if (action === "check") {
+      const { verified, missing, mismatched, unreadable } = await db.verifyCopies(signal);
+      const pending = db.pendingCopies().reduce((n, row) => n + Number(row.pages), 0);
+      const references = db.list().filter((row) => row.mode === "reference").length;
+      const ok = !missing && !mismatched && !unreadable;
+      output({
+        state: "checked",
+        managedIntact: ok,
+        verified,
+        missing,
+        mismatched,
+        unreadable,
+        pending,
+        references,
+      });
+      if (!ok) process.exitCode = 1;
+      return;
+    }
+    if (action === "snapshot") {
+      const saved = await db.snapshot(destination, { signal });
+      const result = await verifyRecoverySnapshot(saved.directory, saved.catalogDigest, { signal });
+      output({
+        state: "verified",
+        folder: basename(saved.directory),
+        catalogDigest: saved.catalogDigest,
+        ...result,
+      });
+      return;
+    }
+    if (db.pendingCopies().length) throw new Guidance("Finish pending work before transferring.");
+    await transfer(db, directory, destination, title);
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  const usage = new Map([
+    ["stage", 2],
+    ["resume", 2],
+    ["check", 1],
+    ["snapshot", 2],
+    ["transfer", 3],
+  ]);
+  if (usage.get(action) !== args.length || args.some((value) => !value.trim()))
+    throw new Guidance(
+      "Use stage INPUT NEW_CATALOG, resume INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer CATALOG NEW.vitrine TITLE.",
+    );
+  if (action === "stage") await stage(...args);
+  else if (action === "resume") await resume(...args);
+  else await inspect(...args);
+} catch (error) {
+  const message = signal.aborted
+    ? "Stopped. Check the catalog before retrying."
+    : error instanceof Guidance
+      ? error.message
+      : error.code === "EEXIST"
+        ? "Destination already exists. Choose a new name."
+        : storageFailure(error) === "capacity"
+          ? "Not enough storage. Free space before trying again."
+          : "Operation failed. Check input, catalog, permissions and available space. Preserve all existing copies.";
+  console.error(message);
+  process.exitCode = signal.aborted ? 130 : 1;
+}

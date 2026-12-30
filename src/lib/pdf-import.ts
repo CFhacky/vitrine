@@ -1,7 +1,9 @@
+import { readPart } from "./read-part.ts";
+import { readImportData } from "./book-import";
 import { addTextBox, type TextBox } from "./page-text";
 import { Util, getDocument, GlobalWorkerOptions, AnnotationMode } from "pdfjs-dist";
 import worker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { addPiecesBatch, ensureShelf, type PieceInput } from "./cabinet-store";
+import { saveLocalBook, type PieceInput } from "./cabinet-store";
 import { chapterLabel, seriesTitle } from "./library";
 import { pageDigest } from "./page-digest";
 
@@ -14,7 +16,7 @@ export async function importPdf(
   progress: (page: number, total: number) => void,
 ) {
   if (!file.size || file.size > 128 * MiB) throw Error("Choose a PDF up to 128 MiB.");
-  const data = await file.arrayBuffer();
+  const data = await readImportData(() => readPart(file, file, signal), signal);
   if (!new TextDecoder().decode(data.slice(0, 1024)).includes("%PDF-"))
     throw Error("Invalid PDF header.");
   const original = new Blob([data], { type: "application/pdf" });
@@ -152,8 +154,9 @@ export async function importPdf(
   // Do not change the cabinet until every page has rendered successfully.
   signal.throwIfAborted();
   const title = seriesTitle(base) || base;
-  const shelf = await ensureShelf(title.toLowerCase() === "unsorted" ? "Unsorted (PDF)" : title);
-  const saved = await addPiecesBatch(pages.map((page) => ({ ...page, shelfId: shelf.id })));
+  const { shelf, added: saved } = await saveLocalBook(
+    title.toLowerCase() === "unsorted" ? "Unsorted (PDF)" : title, pages, signal,
+  );
   return {
     title: shelf.name,
     chapters: 1,

@@ -44,8 +44,12 @@ async function planStore<T>(run: (db: IDBDatabase) => Promise<T>) {
   }
 }
 
+// Only app-authored recovery guidance may be shown at startup. Storage
+// exceptions can include database paths and other private diagnostics.
+export class RestoreRecoveryError extends Error {}
+
 function checkedPlan(plan: Plan): Plan {
-  const damaged = () => Error("Unreadable restore checkpoint. No changes made.");
+  const damaged = () => new RestoreRecoveryError("Unreadable restore checkpoint. No changes made.");
   if (!plan || typeof plan.id !== "string" || !plan.id.trim() || !Array.isArray(plan.changes))
     throw damaged();
   const intended = new Map<string, string | null>();
@@ -119,7 +123,7 @@ async function recover(db: IDBDatabase) {
   const plan = await loadPlan(db);
   if (!plan) return "none" as const;
   if (!navigator.locks)
-    throw Error("Open this cabinet in a browser with Web Locks to finish restore recovery.");
+    throw new RestoreRecoveryError("Open this cabinet in a browser with Web Locks to finish restore recovery.");
   const committed = await hasCabinetCommit(plan.id);
   if (committed) {
     // Rollback opens the journal itself. A committed recovery must also

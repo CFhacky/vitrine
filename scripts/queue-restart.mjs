@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { fallbackProbe } from "./queue-fallback.mjs";
 
 export async function partialChapterRestart(bundle, queue, submit) {
   // node scripts/queue-browser.mjs --stop-stream exercises keyboard cancellation.
@@ -40,14 +41,23 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
   const [first, second] = Object.values(inventory).map((images) => images.map(({ url }) => url));
   const all = [...first, ...second];
   const bytes = new Map();
+  const fallback = mode === "stop" ? fallbackProbe(bytes) : null;
   const errors = [];
   const requests = [];
   const server = createServer(async (request, response) => {
+    // Load the fixture like a normal script. Sending the full bundle as
+    // an evaluation argument duplicated it in every renderer during restarts.
+    if (request.url === "/fixture.js") {
+      response.writeHead(200, { "Content-Type": "text/javascript" });
+      response.end(bundle);
+      return;
+    }
     if (request.url === "/") {
       response.writeHead(200, { "Content-Type": "text/html" });
       response.end('<!doctype html><div id="root"></div>');
       return;
     }
+    if (fallback && request.url.startsWith("/api/image?")) return fallback.image(request, response);
     if (request.url !== "/api/chapter-stream" || request.method !== "POST") {
       response.writeHead(404).end();
       return;
@@ -57,6 +67,7 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
       for await (const chunk of request) body += chunk;
       const { urls } = JSON.parse(body);
       requests.push(urls);
+      if (fallback?.rejectStream) return response.writeHead(503).end();
       response.writeHead(200, { "Content-Type": "application/octet-stream" });
       const frames = urls.map((url, index) => {
         const data = bytes.get(url);
@@ -104,7 +115,7 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
       const tab = await context.newPage();
       tab.on("pageerror", (error) => errors.push(error.message));
       await tab.goto(origin);
-      await tab.addScriptTag({ content: bundle });
+      await tab.addScriptTag({ url: origin + "/fixture.js" });
       if (reopening) await tab.getByRole("button", { name: "Add titles" }).click();
       await tab.locator("#page-url").waitFor();
       return tab;
@@ -386,7 +397,7 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
     assert.equal(before.jobs[0].state, "pending");
     assert.deepEqual(before.jobs[0].expected, first);
     assert.deepEqual(requests, [first]);
-    if (mode === "stop") {
+    if (fallback) {
       // Keep the HTTP response open mid-frame. Only the browser can close it.
       await Promise.all([
         once(interrupted, "close", { signal: AbortSignal.timeout(8000) }),
@@ -394,13 +405,17 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
       ]);
       assert.equal(interrupted.writableEnded, false);
       await owner.getByRole("button", { name: "Resume queue", exact: true }).waitFor();
-      const partial = await stored(peer);
       const gaps = first.filter((url) => !committed.includes(url));
-      assert.deepEqual(partial.rows, [queue[1]]);
-      assert.deepEqual(partial.saved, before.saved);
-      assert.equal(partial.jobs[0].state, "incomplete");
-      assert.deepEqual(partial.jobs[0].missing, gaps);
+      const verifyPartial = async () => {
+        const partial = await stored(peer);
+        assert.deepEqual(partial.rows, [queue[1]]);
+        assert.deepEqual(partial.saved, before.saved);
+        assert.equal(partial.jobs[0].state, "incomplete");
+        assert.deepEqual(partial.jobs[0].missing, gaps);
+      };
+      await verifyPartial();
       assert.deepEqual(requests, [first]);
+      await fallback.check(owner, queue[0].url, gaps, verifyPartial);
       const incomplete = owner.getByRole("region", { name: "Incomplete imports" });
       await incomplete.getByRole("button", { name: "Retry", exact: true }).press("Enter");
       await owner
@@ -408,7 +423,7 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
         .filter({ hasText: "Import finished" })
         .waitFor();
       const fixed = await stored(peer);
-      assert.deepEqual(requests, [first, gaps]);
+      assert.deepEqual(requests, [first, gaps, gaps, gaps]);
       assert.deepEqual(fixed.rows, [queue[1]]);
       assert.deepEqual(
         fixed.saved.map((p) => p.imageUrl),

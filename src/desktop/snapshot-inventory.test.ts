@@ -98,12 +98,22 @@ for (const mode of ["reference", "copy"] as const) {
       await db.ingest(["a.png"], "copy");
       const writer = new DatabaseSync(join(library, "catalog.sqlite"));
       try {
-        // After one real copy there is no further object I/O. A stop queued
-        // from its progress callback must run before inspecting the bad row.
+        // Even the last revision must pass preflight before any copy.
         writer.exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4096)
         INSERT INTO history(name,digest,mode,bytes,width,height)
         SELECT name,CASE WHEN x=4096 THEN 'invalid' ELSE digest END,'${mode}',bytes,width,height
         FROM c CROSS JOIN history WHERE revision=1`);
+        let copied = 0;
+        await assert.rejects(
+          db.snapshot(backup, { onCopy: () => copied++ }),
+          /Invalid snapshot revision/,
+        );
+        assert.equal(copied, 0);
+        // A duplicate with a conflicting shape passes the metadata scan but
+        // fails during copying. A stop queued on the first copy must run
+        // before the conflict even when no further object I/O is needed.
+        writer.exec(`UPDATE history SET digest=(SELECT digest FROM history WHERE revision=1),
+          mode='copy',width=width+1 WHERE digest='invalid'`);
         const stop = new AbortController();
         await assert.rejects(
           db.snapshot(backup, {
@@ -114,10 +124,10 @@ for (const mode of ["reference", "copy"] as const) {
           }),
           { name: "AbortError" },
         );
-        await assert.rejects(db.snapshot(backup), /Invalid snapshot revision/);
+        await assert.rejects(db.snapshot(backup), /Conflicting snapshot metadata/);
         for (const folder of await readdir(backup))
           assert.equal((await readdir(join(backup, folder))).includes("catalog.sqlite"), false);
-        writer.exec("DELETE FROM history WHERE digest='invalid'");
+        writer.exec("DELETE FROM history WHERE revision=4097");
         const copy = await db.snapshot(backup);
         assert.equal(copy.revisions, 4096);
         assert.equal(copy.objects, 1);

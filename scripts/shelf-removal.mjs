@@ -62,6 +62,24 @@ try {
   const shelf = await first.evaluate(async () => (await window.db.addShelf("Shared")).id);
   const removed = await first.evaluate((id) => window.add(id, "removed"), shelf);
   const second = await tab();
+  // A local book may finish rendering after another tab renamed its
+  // destination. Neither the stale ID nor a same-name replacement is safe.
+  await first.evaluate((id) => window.db.renameShelf(id, "Peer shelf"), shelf);
+  const renamed = await inventory();
+  for (const name of ["Shared", "Peer shelf"]) {
+    const message = await second.evaluate(async (name) => {
+      const page = await window.input("unsorted", "incoming");
+      delete page.originals;
+      return window.db.saveLocalBook(name, [page]).then(
+        () => "unexpected success",
+        (error) => error.message,
+      );
+    }, name);
+    assert.match(message, /shelf.*changed/i);
+    assert.deepEqual(await inventory(), renamed);
+  }
+  await first.evaluate((id) => window.db.renameShelf(id, "Shared"), shelf);
+  console.log("PASS peer rename blocked stale book placement and a duplicate destination shelf.");
   await second.evaluate((id) => window.db.removePiece(id), removed);
   await second.evaluate((id) => window.add(id, "new"), shelf);
   await first.evaluate((id) => window.db.removeShelf(id), shelf);

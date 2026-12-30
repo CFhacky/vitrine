@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { pieceBlob } from "@/lib/cabinet-store";
 import type { Chapter } from "@/lib/library";
-import { closestPage } from "@/lib/visual-match";
+import { closestPage, type createVisualIndex } from "@/lib/visual-match";
 
 type Props = {
+  index?: ReturnType<typeof createVisualIndex>;
   query: string;
   chapter: Chapter;
   selected: number;
@@ -12,7 +13,7 @@ type Props = {
 
 type Match = { id: string; index: number; distance: number };
 
-export function EditionLookup({ query, chapter, selected, show }: Props) {
+export function EditionLookup({ index, query, chapter, selected, show }: Props) {
   const request = useRef<AbortController | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [results, setResults] = useState<Match[]>([]);
@@ -40,7 +41,7 @@ export function EditionLookup({ query, chapter, selected, show }: Props) {
         const blob = pieceBlob(id);
         return blob ? [{ id, blob }] : [];
       });
-      const ranked = await closestPage(reference, candidates, task.signal);
+      const ranked = await closestPage(reference, candidates, task.signal, index);
       task.signal.throwIfAborted();
       setResults(
         ranked.map((hit) => ({

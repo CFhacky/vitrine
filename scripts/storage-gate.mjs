@@ -13,16 +13,27 @@ export async function checkStorageGate(freshCabinet) {
     return window.dispatchEvent(event);
   }, url);
   const stored = (page) => page.evaluate(() => Object.entries(localStorage).sort());
+  const narrow = async page => {
+    await page.setViewportSize({ width: 320, height: 240 });
+    await page.evaluate(() => document.documentElement.style.fontSize = "200%");
+    await page.addInitScript(() => document.addEventListener("DOMContentLoaded", () => {
+      document.documentElement.style.fontSize = "200%";
+    }));
+  };
   const check = async (page, guidance, action = "Reload Vitrine") => {
     const alert = page.getByRole("alert");
     await alert.waitFor({ timeout: 5000 });
     assert.match(await alert.innerText(), guidance);
-    assert.match(await alert.innerText(), /Do not clear site data/);
-    assert(await alert.evaluate(el => {
-      const heading = el.querySelector("h1").getBoundingClientRect();
-      return el === document.activeElement && heading.top >= -1 &&
-        heading.bottom <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth;
-    }), "Library warning starts outside the viewport");
+    assert(await alert.evaluate(el => el === document.activeElement));
+    if (page.viewportSize().width === 320) {
+      assert(await alert.evaluate(el => {
+        const box = el.querySelector("h1").getBoundingClientRect();
+        return box.top >= -1 && box.bottom <= innerHeight + 1 &&
+          getComputedStyle(el.querySelector("p")).fontSize === "32px" &&
+          document.documentElement.scrollWidth <= innerWidth;
+      }), "Start the enlarged recovery notice at the heading, including after reload.");
+      assert.match(await alert.innerText(), /Do not clear site data/);
+    }
     assert.equal(await page.getByRole("dialog").count(), 0);
     assert.equal(await page.getByRole("button").count(), 1);
     assert.doesNotMatch(await page.locator("body").innerText(), /Start your collection|cabinet is empty|private-fixture/);
@@ -33,7 +44,7 @@ export async function checkStorageGate(freshCabinet) {
     const retry = page.getByRole("button", { name: action });
     assert(await retry.evaluate(el => {
       const rect = el.getBoundingClientRect();
-      return el === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight;
+      return el === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight + 1 && el.scrollHeight <= el.clientHeight + 1;
     }));
     assert.match(await retry.evaluate(el =>
       document.getElementById(el.getAttribute("aria-describedby"))?.innerText), guidance);
@@ -47,10 +58,12 @@ export async function checkStorageGate(freshCabinet) {
   for (const name of ["vitrine", "vitrine-imports"]) {
     const page = await freshCabinet();
     const peer = await freshCabinet(page.context());
-    await page.setViewportSize({ width: 320, height: 240 });
-    await page.evaluate(() => document.documentElement.style.fontSize = "200%");
+    await narrow(page);
     await page.getByRole("button", { name: "Cabinet backup" }).press("Enter");
-    await page.getByRole("dialog").waitFor();
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    await page.keyboard.press("Tab");
+    assert(await dialog.evaluate(el => el.contains(document.activeElement)));
     await peer.evaluate(() => { window.holdImport = true; });
     assert.equal(await paste(peer, "https://example.invalid/active"), false);
     await peer.waitForFunction(() => window.pendingImport && localStorage.getItem("vitrine-url"));
@@ -76,6 +89,7 @@ export async function checkStorageGate(freshCabinet) {
   }
 
   const failed = await freshCabinet();
+  await narrow(failed);
   await failed.addInitScript(() => {
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (name, ...options) {
@@ -85,8 +99,19 @@ export async function checkStorageGate(freshCabinet) {
   });
   await failed.reload();
   await check(failed, /could not open your library/);
+  // Reload by keyboard into a failure in the restore checkpoint store,
+  // before either library database can open. Keep raw errors out of the UI.
+  await failed.addInitScript(() => {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, ...options) {
+      if (name === "vitrine-restore") throw Error("private-fixture/restore.db");
+      return open.call(this, name, ...options);
+    };
+  });
+  await Promise.all([failed.waitForEvent("load"), failed.keyboard.press("Enter")]);
+  await check(failed, /could not check for an interrupted restore/);
   await failed.context().close();
-  console.log("PASS cabinet boot failure shows recovery guidance without private diagnostics.");
+  console.log("PASS cabinet and recovery store failures keep enlarged guidance and keyboard reload without private diagnostics.");
   await checkPendingRestore(freshCabinet);
 }
 
