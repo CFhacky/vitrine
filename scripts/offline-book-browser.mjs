@@ -46,10 +46,20 @@ try {
   await writeFile(join(source, "private-3.png"), blue);
   await writeFile(join(source, "private-10.png"), blue);
   await writeFile(join(source, "private-11.png"), wide);
+  // The GIF's real frame is 3×2. Some decoders enlarge a forged 1×1
+  // canvas to match it. Others tolerate a PNG missing its final IEND.
+  const gif = Buffer.from("R0lGODdhAwACAIEAAP8AAAAAAAAAAAAAACwAAAAAAwACAAAIBgABCBwYEAA7", "base64");
+  const undersized = Buffer.from(gif);
+  undersized.writeUInt16LE(1, 6);
+  undersized.writeUInt16LE(1, 8);
+  await writeFile(join(source, "private-12.gif"), undersized);
+  await writeFile(join(source, "private-13.png"), red.subarray(0, -12));
+  await writeFile(join(source, "private-14.gif"), gif);
   const writer = await openLocalLibrary(storage, source);
   try {
     await writer.ingest(["private-10.png", "private-2.png", "private-11.png"], "copy");
     await writer.ingest(["private-3.png"], "reference");
+    await writer.ingest(["private-12.gif", "private-13.png", "private-14.gif"], "copy");
   } finally {
     writer.close();
   }
@@ -57,7 +67,7 @@ try {
   book = await openOfflineBook(storage);
   assert.deepEqual(
     book.pages.map((p) => p.requiresSource),
-    [false, true, false, false],
+    [false, true, false, false, false, false, false],
   );
 
   // Only this top frame, only one numeric ordinal. No arbitrary paths,
@@ -131,7 +141,10 @@ try {
     window.reader = window.renderer.createOfflineRenderer(canvas, async (ordinal) => {
       const response = await window.readFixturePage(ordinal);
       if (response.error) throw Error(response.error);
-      if (Object.keys(response).sort().join() !== "data,mime" || response.mime !== "image/png")
+      if (
+        Object.keys(response).sort().join() !== "data,mime" ||
+        response.mime !== (ordinal === 7 ? "image/gif" : "image/png")
+      )
         throw Error("Unexpected fixture response");
       const bytes = Uint8Array.from(atob(response.data), (char) => char.charCodeAt(0));
       return new Blob([bytes], { type: response.mime });
@@ -150,7 +163,12 @@ try {
   assert.deepEqual(await view(2), { error: "offline" });
   assert.deepEqual(await view(3), [3, 2, 0, 0, 255, 255]);
   assert.deepEqual(await view(4), [4096, 2, 0, 255, 0, 255]);
-  for (const bad of [0, 5, 1.5, "1", "private-2.png", { revision: 1 }])
+  for (const ordinal of [5, 6]) {
+    assert.deepEqual(await view(ordinal), { error: "unavailable" });
+    assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
+  }
+  assert.deepEqual(await view(7), [3, 2, 255, 0, 0, 255]);
+  for (const bad of [0, 8, 1.5, "1", "private-2.png", { revision: 1 }])
     assert.deepEqual(await page.evaluate((value) => window.readFixturePage(value), bad), {
       error: "invalid",
     });
@@ -182,9 +200,23 @@ try {
   });
   assert.equal(turns.skipped, 13);
   assert.deepEqual(turns.latest, [3, 2, 0, 0, 255, 255]);
-  assert.deepEqual(turns.stats, { peak: 1, live: 0, decoded: 5 });
+  assert.deepEqual(turns.stats, { peak: 1, live: 0, decoded: 6 });
   await page.evaluate(() => window.reader.cancel());
   assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(await view(1), [3, 2, 255, 0, 0, 255]);
+  assert.deepEqual(await view(0), { error: "Invalid page number." });
+  assert.deepEqual(await page.evaluate(() => window.screenState()), [0, 0, 0, 0, 0, 0]);
+  await delayDecode(3);
+  assert.deepEqual(await view(-1), { error: "Invalid page number." });
+  const rejected = await page.evaluate(async () => {
+    window.releaseDecode();
+    return [await window.pending, window.screenState(), window.stats];
+  });
+  assert.deepEqual(rejected, [
+    { error: "cancelled" },
+    [0, 0, 0, 0, 0, 0],
+    { peak: 1, live: 0, decoded: 8 },
+  ]);
   const digest = createHash("sha256").update(red).digest("hex");
   await writeFile(join(storage, "objects", digest), blue);
   assert.deepEqual(await view(1), { error: "unavailable" });
@@ -204,12 +236,12 @@ try {
   assert.deepEqual(cancelled, [
     { error: "cancelled" },
     [0, 0, 0, 0, 0, 0],
-    { peak: 1, live: 0, decoded: 7 },
+    { peak: 1, live: 0, decoded: 10 },
   ]);
   assert.deepEqual(await view(3), { error: "Offline renderer closed." });
   assert.equal(requests, 0);
   console.log(
-    "PASS disconnected page pixels, reference gap, frame and ordinal validation, damage isolation, rapid turns, bitmap release, late read and decode cancellation, zero requests.",
+    "PASS disconnected page pixels, reference gap, frame and ordinal validation, GIF and PNG damage isolation, rapid and rejected turns, bitmap release, late read and decode cancellation, zero requests.",
   );
 } finally {
   book?.close();

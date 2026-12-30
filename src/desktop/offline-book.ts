@@ -3,22 +3,26 @@
 import { createHash } from "node:crypto";
 import { natural } from "../lib/book-import.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
+import { withinOfflineBounds } from "./offline-image.ts";
 import { openLocalLibrary } from "./local-library.ts";
 
 function compare(a: string, b: string) {
   return natural.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 
+function catalogFailure(error: unknown): never {
+  // Path validation and SQLite diagnostics can include private input even
+  // without a filesystem error's path property. Keep local recovery guidance.
+  if (error instanceof Error && ("code" in error || "path" in error))
+    throw Error("Offline catalog unavailable. Check the managed library.");
+  throw error;
+}
+
 // Pin latest revisions once. Do not materialize a backup or silently replace
 // a disconnected reference with an older copy. Folder boundaries and page
 // ordinals survive a missing source. All public ordinals are one-based.
 export async function openOfflineBook(directory: string) {
-  const catalog = await openLocalLibrary(directory).catch((error: unknown) => {
-    // A removed drive or missing directory can put its full path in the message.
-    if (error instanceof Error && "path" in error)
-      throw Error("Offline catalog unavailable. Check the managed library.");
-    throw error;
-  });
+  const catalog = await openLocalLibrary(directory).catch(catalogFailure);
   try {
     const rows = catalog.list().map(({ name, revision, digest, mode }) => {
       if (
@@ -53,32 +57,34 @@ export async function openOfflineBook(directory: string) {
       }
       return Object.freeze({ chapter, page: ++page, requiresSource: row.mode === "reference" });
     });
-    let closed = false,
-      busy = false;
+    const lifetime = new AbortController();
+    let busy = false;
     return {
       pages: Object.freeze(pages),
       async read(ordinal: number, signal?: AbortSignal) {
         signal?.throwIfAborted();
-        if (closed) throw Error("Offline book closed.");
+        lifetime.signal.throwIfAborted();
         if (!Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > rows.length)
           throw Error("Unknown offline page.");
         const row = rows[ordinal - 1];
         if (row.mode === "reference") throw Error("Reconnect the source to read this page.");
         if (busy) throw Error("A page is already loading.");
+        // Closing the catalog does not stop an open file handle. Forward
+        // both the book and turn lifetimes to the native chunk reader.
+        const stop = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
         busy = true;
         try {
-          const bytes = await catalog.read(row.revision, signal).catch(() => {
-            signal?.throwIfAborted();
+          const bytes = await catalog.read(row.revision, stop).catch(() => {
+            stop.throwIfAborted();
             // File system errors may contain private storage paths.
             throw Error("Offline page unavailable. Check the managed copy.");
           });
-          signal?.throwIfAborted();
-          if (closed) throw Error("Offline book closed.");
+          stop.throwIfAborted();
           const mime = sniffImageMime(bytes);
           // A legacy catalog can agree with the object's dimensions even
           // when it exceeds the desktop importer's pixel budget.
           const size = imageDimensions(bytes);
-          if (!mime || !size || size.width * size.height > 48_000_000)
+          if (!mime || !size || !withinOfflineBounds(bytes, mime, size))
             throw Error("Offline page unavailable. Check the managed copy.");
           // read verifies the current catalog entry. Also bind the bytes to
           // this snapshot if the catalog was repaired during the session.
@@ -90,12 +96,13 @@ export async function openOfflineBook(directory: string) {
         }
       },
       close() {
-        if (!closed) catalog.close();
-        closed = true;
+        if (lifetime.signal.aborted) return;
+        lifetime.abort(Error("Offline book closed."));
+        catalog.close();
       },
     };
   } catch (error) {
     catalog.close();
-    throw error;
+    catalogFailure(error);
   }
 }

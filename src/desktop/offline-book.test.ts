@@ -203,11 +203,105 @@ test("Offline reads isolate oversized and non-image objects and use bytes over f
   }
 });
 
+test("offline reads preserve ordinals around malformed images and wrong catalog dimensions", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  // Two 3×2 frames with a loop extension and a local palette in the second.
+  const gif = Buffer.from(
+    "R0lGODlhAwACAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAAAwACAAAIBgABCBwYEAAh+QQBCgABACwAAAAAAwACAIEAAP8AAAAAAAAAAAAIBgABCBwYEAA7",
+    "base64",
+  );
+  const shifted = Buffer.from(gif);
+  shifted.writeUInt16LE(1, shifted.lastIndexOf(0x2c) + 1);
+  const brokenLength = Buffer.from(png);
+  brokenLength.writeUInt32BE(0xffffffff, 33);
+  // A 3×2 PNG carrying EXIF orientation 6 and bytes beyond its IEND.
+  const oriented = Buffer.concat([
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAGmVYSWZNTQAqAAAACAABARIAAwAAAAEABgAAAAAAANZnS2kAAAAQSURBVHicY/zPAAVMMAYDABMpAQPw2AeEAAAAAElFTkSuQmCC",
+      "base64",
+    ),
+    Buffer.from("tail"),
+  ]);
+  const files: Record<string, Buffer> = {
+    "1.gif": gif,
+    "2.gif": shifted,
+    "3.gif": gif.subarray(0, -4),
+    "4.png": png.subarray(0, 24),
+    "5.png": png.subarray(0, -12),
+    "6.png": brokenLength,
+    "7.png": png,
+    "8.png": oriented,
+  };
+  for (const [name, bytes] of Object.entries(files)) await writeFile(join(source, name), bytes);
+  await writer.ingest(Object.keys(files), "copy");
+  const db = new DatabaseSync(join(storage, "catalog.sqlite"));
+  try {
+    db.exec("UPDATE history SET width=2 WHERE name='7.png'");
+  } finally {
+    db.close();
+  }
+  const book = await openOfflineBook(storage);
+  try {
+    assert.equal(book.pages.length, 8);
+    assert.deepEqual(await book.read(1), { bytes: gif, mime: "image/gif" });
+    for (let i = 2; i <= 7; i++)
+      await assert.rejects(book.read(i), {
+        message: "Offline page unavailable. Check the managed copy.",
+      });
+    assert.deepEqual(await book.read(8), { bytes: oriented, mime: "image/png" });
+  } finally {
+    book.close();
+  }
+});
+
 test("Offline catalog open errors do not reveal the private directory", async (t) => {
   const { storage } = await fixture(t);
   await assert.rejects(openOfflineBook(join(storage, "private-title")), {
     message: "Offline catalog unavailable. Check the managed library.",
   });
+});
+
+test("offline startup hides path validation errors without a path property", async () => {
+  await assert.rejects(openOfflineBook("private-title\0offline"), {
+    message: "Offline catalog unavailable. Check the managed library.",
+  });
+});
+
+test("failed native open and listing keep SQLite details private and close both handles", async (t) => {
+  const { storage, source, writer } = await fixture(t);
+  await writeFile(join(source, "1.png"), png);
+  await writer.ingest(["1.png"], "copy");
+  const sql = new DatabaseSync(join(storage, "catalog.sqlite"));
+  const closed: DatabaseSync[] = [];
+  const close = DatabaseSync.prototype.close;
+  const hook = t.mock.method(DatabaseSync.prototype, "close", function (this: DatabaseSync) {
+    close.call(this);
+    closed.push(this);
+  });
+  const unavailable = { message: "Offline catalog unavailable. Check the managed library." };
+  try {
+    // A broken view includes the missing table's name in SQLite's error.
+    sql.exec(`ALTER TABLE source_binding RENAME TO saved_binding;
+      CREATE VIEW source_binding AS SELECT * FROM "missing/private-title"`);
+    await assert.rejects(openOfflineBook(storage), unavailable);
+    sql.exec("DROP VIEW source_binding; ALTER TABLE saved_binding RENAME TO source_binding");
+
+    // Reading an out-of-range SQLite integer fails after opening the catalog.
+    sql.exec("UPDATE history SET revision=9223372036854775807");
+    await assert.rejects(openOfflineBook(storage), unavailable);
+    sql.exec("UPDATE history SET revision=1");
+    assert.equal(closed.length, 2);
+    assert.ok(closed.every((handle) => !handle.isOpen));
+  } finally {
+    hook.mock.restore();
+    sql.close();
+  }
+  const retry = await openOfflineBook(storage);
+  try {
+    assert.deepEqual((await retry.read(1)).bytes, png);
+  } finally {
+    retry.close();
+  }
 });
 
 test("a pinned book never substitutes a changed object or falls back to an aliased source", async (t) => {
@@ -266,7 +360,12 @@ test("a replacement directory with identical bytes cannot retarget a pinned book
   }
 });
 
-test("an aborted offline turn stops after the first native chunk and can retry", async (t) => {
+test("an aborted offline turn stops after the first native chunk and can retry", (t) =>
+  checkStoppedRead(t, "abort"));
+test("closing an offline book stops after the first native chunk and releases the handle", (t) =>
+  checkStoppedRead(t, "close"));
+
+async function checkStoppedRead(t: TestContext, action: "abort" | "close") {
   const { source, storage, writer } = await fixture(t);
   const path = join(source, "1.png");
   const padded = Buffer.concat([png, Buffer.alloc(256 * 1024)]);
@@ -286,16 +385,21 @@ test("an aborted offline turn stops after the first native chunk and can retry",
       async function (this: FileHandle, ...args: unknown[]) {
         const result = await Reflect.apply(read, this, args);
         handles.push(this);
-        cancel.abort();
+        if (action === "close") book.close();
+        else cancel.abort();
         return result;
       },
     );
-    await assert.rejects(book.read(1, cancel.signal), { name: "AbortError" });
+    await assert.rejects(
+      book.read(1, cancel.signal),
+      action === "close" ? { message: "Offline book closed." } : { name: "AbortError" },
+    );
     hook.mock.restore();
     assert.equal(handles.length, 1);
     assert.equal(handles[0].fd, -1);
-    assert.deepEqual((await book.read(1)).bytes, padded);
+    if (action === "close") await assert.rejects(book.read(1), /closed/);
+    else assert.deepEqual((await book.read(1)).bytes, padded);
   } finally {
     book.close();
   }
-});
+}

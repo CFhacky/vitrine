@@ -2395,7 +2395,7 @@ function ReadyCabinet() {
               {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}
             </div>
             {waiting.map((job,i)=>(
-              <div key={i} className="flex flex-wrap items-center gap-2 py-1">
+              <div key={JSON.stringify([job.url,job.from,job.to,job.selected])} className="flex flex-wrap items-center gap-2 py-1">
                 <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
                 <span>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
                 {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first").catch(queueError)}>Move first</Button>}

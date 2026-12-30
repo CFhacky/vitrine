@@ -156,18 +156,35 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
   return integrity;
 }
 
-function readRecords(json: string, blobs: Blob[]): CabinetCopy {
+function readRecords(json: string, blobs: Blob[], hashes: Map<Blob, string>) {
   // Both v1 writers assign a distinct part for each occurrence, even
   // when bytes or digests are shared. Never drop a verified original.
   const used = new Uint8Array(blobs.length);
+  const aliases = new Map<Blob, number>();
   const data: CabinetCopy = parseBackup(json, (_, v) => {
     if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
     if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
+    const part = blobs[v.imagePart] ?? invalid();
+    if (used[v.imagePart]) aliases.set(part, (aliases.get(part) ?? 1) + 1);
     used[v.imagePart] = 1;
-    return blobs[v.imagePart] ?? invalid();
+    return part;
   });
   if (used.includes(0)) invalid();
-  return data;
+  // Preserve specific record errors before rejecting additional aliases,
+  // including references hidden in otherwise unvalidated extension fields.
+  const integrity = validateRecords(data, hashes);
+  // The v1 edition fixture shares a single checked part across visible
+  // pages. Every use of an aliased part must be accounted for by those
+  // page slots. A reference hidden in extension metadata cannot qualify.
+  if (aliases.size) {
+    for (const { blob } of data.pages) {
+      const count = aliases.get(blob);
+      if (count === 1) aliases.delete(blob);
+      else if (count) aliases.set(blob, count - 1);
+    }
+    if (aliases.size) invalid();
+  }
+  return { data, integrity };
 }
 
 // Deltas are relative to one independently verified full backup. Preserve a
@@ -196,6 +213,8 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
   const report = track(options, "encode", parts.length);
   await report(0);
   for (const part of parts) {
+    // Detachment reads the source before sum() can check a deferred stop.
+    options.signal?.throwIfAborted();
     if (!part.size) throw Error("Cannot back up an empty image.");
     const bytes = owned && !hashes.has(part) ? await part.arrayBuffer() : undefined;
     const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
@@ -210,7 +229,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     await report(images.length);
   }
   options.signal?.throwIfAborted();
-  validateRecords(readRecords(json, parts), hashes);
+  readRecords(json, parts, hashes);
   const manifest = new Blob([
     JSON.stringify({
       format: base ? "vitrine-delta-1" : "vitrine-1",
@@ -250,16 +269,20 @@ export async function inspectBackup(file: Blob, full?: Blob, options: BackupOpti
 // to a caller that might persist file-backed bytes after a drive disconnects.
 export async function verifyTransferBackup(
   file: Blob,
-  expected: readonly (string | undefined)[],
+  expected: readonly { notes: string; sourceDigest?: string }[],
   signal?: AbortSignal,
-) {
+): Promise<void> {
+  const order = expected.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
   const index = await readIndex(file, false, signal);
   const { data, integrity } = await unpack(file, index, { signal }, undefined, new Set());
+  signal?.throwIfAborted();
   if (
     integrity.mismatched ||
     integrity.unverified ||
-    data.pages.length !== expected.length ||
-    data.pages.some((page, i) => page.sourceDigest !== expected[i])
+    data.pages.length !== order.length ||
+    data.pages.some((page, i) =>
+      page.sourceDigest !== order[i].sourceDigest || page.notes !== order[i].notes || page.order !== i
+    )
   )
     throw Error("Incomplete desktop transfer.");
 }
@@ -298,6 +321,7 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   if (
     format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
     !Array.isArray(images) ||
+    images.some((part) => !part || typeof part !== "object" || Array.isArray(part)) ||
     typeof json !== "string"
   )
     invalid();
@@ -375,7 +399,6 @@ async function unpack(
   }
   options.signal?.throwIfAborted();
   if (offset !== file.size) invalid();
-  const data = readRecords(json, blobs);
-  const integrity = validateRecords(data, hashes);
+  const { data, integrity } = readRecords(json, blobs, hashes);
   return { data, byHash, integrity };
 }
