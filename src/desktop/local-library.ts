@@ -17,7 +17,7 @@ import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { inspectObjects } from "./object-inventory.ts";
 import { ignoreObserverRejection } from "./observer.ts";
-import { storageFailure } from "./storage-failure.ts";
+import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
 
 type Mode = "copy" | "reference";
@@ -69,11 +69,22 @@ function relativeFilename(name: unknown): name is string {
   );
 }
 
-async function withRegular<T>(
-  root: string,
-  name: string,
-  consume: (handle: FileHandle, info: Stats) => Promise<T>,
-) {
+// Native pickers use platform separators. Catalogs, transfers and
+// queued work always use forward slashes, preserving exact Unicode names.
+export function selectionPaths(names: string[], separator = sep) {
+  if (names.length > 4096) throw Error("Invalid batch.");
+  const paths = Array.from(names, (name) => {
+    if (typeof name !== "string" || /[\uD800-\uDFFF]/u.test(name))
+      throw Error("Invalid relative filename.");
+    const path = separator === "\\" ? name.replaceAll("\\", "/") : name;
+    if (!relativeFilename(path)) throw Error("Invalid relative filename.");
+    return path;
+  });
+  if (new Set(paths).size !== paths.length) throw Error("Invalid batch.");
+  return paths;
+}
+
+async function regularInfo(root: string, name: string) {
   if (!relativeFilename(name)) throw Error("Invalid relative filename.");
   const file = join(root, name);
   if (!inside(root, file) || (await realpath(file)) !== file)
@@ -81,6 +92,33 @@ async function withRegular<T>(
   const info = await lstat(file);
   if (!info.isFile() || info.size < 1 || info.size > maxImage)
     throw Error("Expected a regular image up to 32 MiB.");
+  return { file, info };
+}
+
+// Pin every page before copying the first one. A missing later path should
+// leave no objects, and a replacement during the scan must require a retry.
+async function prepareSelection(root: string, names: string[], signal?: AbortSignal) {
+  const scanned = new Map<string, Stats>();
+  if (names.length > 1) {
+    for (const name of names) {
+      signal?.throwIfAborted();
+      scanned.set(name, (await regularInfo(root, name)).info);
+    }
+  }
+  async function read(name: string) {
+    const { bytes, info } = await readRegular(root, name, signal, scanned.get(name));
+    scanned.set(name, info);
+    return bytes;
+  }
+  return { scanned, read };
+}
+
+async function withRegular<T>(
+  root: string,
+  name: string,
+  consume: (handle: FileHandle, info: Stats) => Promise<T>,
+) {
+  const { file, info } = await regularInfo(root, name);
   const handle = await open(file, "r");
   try {
     const result = await consume(handle, info);
@@ -91,8 +129,10 @@ async function withRegular<T>(
   }
 }
 
-function readRegular(root: string, name: string, signal?: AbortSignal) {
+function readRegular(root: string, name: string, signal?: AbortSignal, prior?: Stats) {
   return withRegular(root, name, async (handle, info) => {
+    if (prior && !sameFile(prior, info))
+      throw Error("Source changed during import. Retry the batch.");
     const bytes = Buffer.alloc(info.size);
     let n = 0;
     while (n < bytes.length) {
@@ -245,6 +285,40 @@ function hasCopyQueue(db: DatabaseSync) {
   return true;
 }
 
+// References have no local bytes to probe. Check their metadata by the
+// same rules as managed revisions, including retired entries. Detect NUL
+// in SQLite before the driver can truncate it to a valid-looking prefix.
+function* snapshotHistory(db: DatabaseSync) {
+  const rows = db.prepare(`
+    SELECT revision, name, digest, mode, bytes, width, height,
+      instr(name, char(0)) OR instr(digest, char(0)) OR instr(mode, char(0)) AS truncated
+    FROM history ORDER BY revision
+  `);
+  for (const row of rows.iterate()) {
+    const { revision, name, digest, mode, bytes, width, height } = row;
+    if (
+      row.truncated ||
+      typeof revision !== "number" ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1 ||
+      !relativeFilename(name) ||
+      typeof digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(digest) ||
+      (mode !== "copy" && mode !== "reference") ||
+      typeof bytes !== "number" ||
+      bytes < 1 ||
+      bytes > maxImage ||
+      typeof width !== "number" ||
+      width < 1 ||
+      typeof height !== "number" ||
+      height < 1 ||
+      width * height > 48_000_000
+    )
+      throw Error("Invalid snapshot revision.");
+    yield { mode, digest, bytes, width, height };
+  }
+}
+
 // A catalog digest identifies a byte stream. It cannot tell us whether
 // the saved jobs can be resumed safely. Check only the frozen metadata,
 // including superseded prior revisions, without touching external inputs.
@@ -346,7 +420,8 @@ function bindCatalog(
     recheckSource();
     db.exec("PRAGMA user_version=2; COMMIT");
   } catch (error) {
-    db.exec("ROLLBACK");
+    // A WAL write failure can end the transaction inside COMMIT.
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
 }
@@ -381,10 +456,9 @@ export async function openLocalLibrary(
       ? sha(Buffer.from(JSON.stringify([input, String(sourceRoot.dev), String(sourceRoot.ino)])))
       : undefined;
   async function connectedSource() {
-    if (!input || !sourceRoot)
-      throw Error("Source volume unavailable. Reconnect it and reopen the catalog.");
-    if (!sameIdentity(sourceRoot, await lstat(input, { bigint: true })))
-      throw Error("Source volume changed. Reopen the catalog.");
+    if (!input || !sourceRoot) throwSourceUnavailable();
+    if (!sameIdentity(sourceRoot, await lstat(input, { bigint: true }).catch(throwSourceUnavailable)))
+      throw new SourceUnavailable("Source volume changed. Reopen the catalog.");
     return input;
   }
   if (input && (inside(root, input) || inside(input, root)))
@@ -500,27 +574,25 @@ export async function openLocalLibrary(
           throw Error("Source changed during import. Retry the batch.");
       }
       if (!sourceRoot || !sameIdentity(sourceRoot, lstatSync(source, { bigint: true })))
-        throw Error("Source volume changed. Reopen the catalog.");
+        throw new SourceUnavailable("Source volume changed. Reopen the catalog.");
     }
     async function queueCopy(names: string[], signal?: AbortSignal) {
-      if (!names.length || names.length > 4096 || new Set(names).size !== names.length)
-        throw Error("Invalid copy request.");
+      if (!names.length) throw Error("Invalid copy request.");
       signal?.throwIfAborted();
-      const selected = names.slice();
+      const selected = selectionPaths(names);
       const source = await connectedSource();
       const id = randomUUID();
-      const scanned = new Map<string, Stats>();
       // Pin paths, bytes and revisions before accepting deferred work.
       const entries = selected.map((name) => ({
         name,
         prior: latest.get(name)?.revision ?? null,
         digest: "",
       }));
+      const { scanned, read } = await prepareSelection(source, selected, signal);
       for (const entry of entries) {
         signal?.throwIfAborted();
-        const { bytes, info } = await readRegular(source, entry.name, signal);
+        const bytes = await read(entry.name);
         requireImage(bytes);
-        scanned.set(entry.name, info);
         entry.digest = sha(bytes);
       }
       signal?.throwIfAborted();
@@ -543,7 +615,8 @@ export async function openLocalLibrary(
         db.exec("COMMIT");
         return id;
       } catch (error) {
-        db.exec("ROLLBACK");
+        // SQLITE_FULL can already have rolled back the transaction.
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     }
@@ -598,9 +671,7 @@ export async function openLocalLibrary(
       },
     ) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
-      if (selection.length > 4096 || new Set(selection).size !== selection.length)
-        throw Error("Invalid batch.");
-      const names = selection.slice();
+      const names = queued ? selection : selectionPaths(selection);
       async function checkCatalog() {
         if (!sameIdentity(catalogFile, await lstat(catalog)))
           throw Error("Catalog file changed. Reopen the catalog.");
@@ -611,12 +682,11 @@ export async function openLocalLibrary(
       checkBinding(db, key);
       const priorRevisions = new Map(names.map((name) => [name, latest.get(name)?.revision]));
       const pending: Entry[] = [];
-      const scanned = new Map<string, Stats>();
+      const { scanned, read } = await prepareSelection(source, names, signal);
       const managed = new Map<string, Stats>();
       for (const name of names) {
         signal?.throwIfAborted();
-        const { bytes, info } = await readRegular(source, name, signal);
-        scanned.set(name, info);
+        const bytes = await read(name);
         const dimensions = requireImage(bytes);
         const digest = sha(bytes);
         if (queued && queued.expected.get(name)?.digest !== digest)
@@ -672,7 +742,8 @@ export async function openLocalLibrary(
         db.exec("COMMIT");
         return saved;
       } catch (error) {
-        db.exec("ROLLBACK");
+        // SQLITE_FULL can already have rolled back the transaction.
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     }
@@ -771,22 +842,14 @@ export async function openLocalLibrary(
         checkHistory(copied);
         queued = await snapshotQueueSize(copied, signal);
         // Walk frozen history, including superseded revisions.
-        for (const row of copied.prepare("SELECT * FROM history ORDER BY revision").iterate()) {
+        for (const row of snapshotHistory(copied)) {
           signal?.throwIfAborted();
           // References and repeated digests can skip all file I/O.
           if (revisions && revisions % 512 === 0) {
             await setImmediate(undefined, { signal });
             check();
           }
-          const { revision, mode, digest } = row;
-          if (
-            typeof revision !== "number" ||
-            typeof row.name !== "string" ||
-            typeof digest !== "string" ||
-            !/^[a-f0-9]{64}$/.test(digest) ||
-            (mode !== "copy" && mode !== "reference")
-          )
-            throw Error("Invalid snapshot revision.");
+          const { mode, digest } = row;
           revisions++;
           if (mode === "reference") {
             references++;
@@ -992,11 +1055,12 @@ export async function verifyRecoverySnapshot(
     if (version === 2) checkBinding(db);
     else if (version !== 1) throw Error("Unsupported snapshot version.");
     checkHistory(db);
-    const counts = db
-      .prepare(
-        "SELECT count(*) AS revisions, count(*) FILTER (WHERE mode='reference') AS refs FROM history",
-      )
-      .get()!;
+    let revisions = 0,
+      references = 0;
+    for (const row of snapshotHistory(db)) {
+      if (row.mode === "reference") references++;
+      if (++revisions % 512 === 0) await setImmediate(undefined, { signal });
+    }
     const queued = await snapshotQueueSize(db, signal);
     const files = new Map<string, Stats>();
     const report = await verifyManaged(db, objects, checkRoots, signal, onVerified, files);
@@ -1020,8 +1084,8 @@ export async function verifyRecoverySnapshot(
     )
       throw Error("Unexpected files in snapshot objects. Preserve the copy and investigate.");
     return {
-      revisions: Number(counts.revisions),
-      references: Number(counts.refs),
+      revisions,
+      references,
       queued,
       objects: report.verified,
     };

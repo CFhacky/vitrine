@@ -95,6 +95,15 @@ test("detached verification rejects linked catalogs, object directories and leav
 });
 
 for (const [label, change] of [
+  ["reference traversal", "UPDATE history SET name='../lost.png' WHERE mode='reference'"],
+  ["reference with no bytes", "UPDATE history SET bytes=0 WHERE mode='reference'"],
+  ["oversized reference", "UPDATE history SET bytes=33554433 WHERE mode='reference'"],
+  ["impossible dimensions", "UPDATE history SET width=-1 WHERE mode='reference'"],
+  ["oversized dimensions", "UPDATE history SET width=8000,height=8000 WHERE mode='reference'"],
+  ["nonpositive revision", "UPDATE history SET revision=0 WHERE mode='reference'"],
+  ["NUL in reference name", "UPDATE history SET name=name||char(0)||'x' WHERE mode='reference'"],
+  ["NUL in managed digest", "UPDATE history SET digest=digest||char(0)||'x' WHERE mode='copy'"],
+  ["NUL in storage mode", "UPDATE history SET mode=mode||char(0)||'x' WHERE mode='reference'"],
   ["foreign prior", "UPDATE copy_queue SET prior=1"],
   ["missing prior", "UPDATE copy_queue SET prior=500"],
   ["invalid path", "UPDATE copy_queue SET name='../unknown.png'"],
@@ -108,8 +117,13 @@ for (const [label, change] of [
  INSERT INTO copy_queue SELECT 'test',i||'.png',printf('%064x',i),NULL FROM n`,
   ],
 ]) {
-  test("a byte-matched catalog still rejects a queued " + label, async (t) => {
-    const { writer, home, root, dest } = await fixture(t);
+  test("a byte-matched catalog still rejects " + label, async (t) => {
+    const { writer, home, root, dest, input } = await fixture(t);
+    const history = change.startsWith("UPDATE history");
+    if (history) {
+      await writer.ingest(["b.png"], "reference");
+      await rm(input, { recursive: true });
+    }
     const catalog = join(root, "catalog.sqlite");
     const db = new DatabaseSync(catalog);
     try {
@@ -130,8 +144,9 @@ for (const [label, change] of [
     const digest = createHash("sha256")
       .update(await readFile(join(detached, "catalog.sqlite")))
       .digest("hex");
-    await assert.rejects(verifyRecoverySnapshot(detached, digest), /snapshot queue/i);
-    await assert.rejects(writer.snapshot(dest), /snapshot queue/i);
+    const expected = history ? /snapshot revision/i : /snapshot queue/i;
+    await assert.rejects(verifyRecoverySnapshot(detached, digest), expected);
+    await assert.rejects(writer.snapshot(dest), expected);
   });
 }
 

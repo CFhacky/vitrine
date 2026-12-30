@@ -80,11 +80,11 @@ export function watchWaiting(
   };
 }
 
-export function changeWaiting(job: WaitingImport, action: "remove" | "first") {
+export function changeWaiting(job: WaitingImport, action: "remove" | "first", key: string) {
   return withImportAccess(() =>
     serial(async () => {
       const { active, waiting } = await view();
-      const next = editWaiting(waiting, job, action);
+      const next = editWaiting(waiting, job, action, key);
       if (next !== waiting) write(active ? [active, ...next] : next);
     }),
   );

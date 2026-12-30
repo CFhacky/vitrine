@@ -3,7 +3,7 @@
 import { build } from "vite";
 import react from "@vitejs/plugin-react";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -70,21 +70,25 @@ try {
     XDG_DATA_HOME: dir,
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  const result = spawnSync(
-    executable,
-    [
-      "--ozone-platform=headless",
-      "--disable-gpu",
-      "--user-data-dir=" + join(dir, "profile"),
-      join(dir, "main.cjs"),
-    ],
-    { env, encoding: "utf8", timeout: 60000 },
-  );
-  if (result.error) throw result.error;
-  if (result.status !== 0 || !result.stdout.includes("PASS Electron")) {
-    throw Error("Electron fixture failed: " + result.stderr.slice(-1600));
+  for (const phase of ["initial", "restore", "reopen"]) {
+    const result = spawnSync(
+      executable,
+      [
+        "--ozone-platform=headless",
+        "--disable-gpu",
+        "--user-data-dir=" + join(dir, "profile-" + phase),
+        join(dir, "main.cjs"),
+      ],
+      { env: { ...env, VITRINE_ELECTRON_FIXTURE: phase }, encoding: "utf8", timeout: 60000 },
+    );
+    if (result.error) throw result.error;
+    if (result.status !== 0 || !result.stdout.includes("PASS Electron")) {
+      throw Error("Electron fixture failed: " + result.stderr.slice(-1600));
+    }
+    console.log(result.stdout.trim());
+    if (phase === "initial")
+      await rename(join(dir, "fixture-catalog"), join(dir, "removed-original"));
   }
-  console.log(result.stdout.trim());
 } finally {
   await rm(dir, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -257,3 +257,29 @@ test("rejected watch notifications leave published scans intact and synchronous 
     offline.close();
   }
 });
+
+test("an interrupted watch reports the disconnected volume without leaking its path", async (t) => {
+  const { source, bytes, open, reports, errors } = await fixture(t);
+  await writeFile(join(source, "a.png"), bytes);
+  const watcher = await open();
+  try {
+    await watcher.rescan();
+    reports.length = 0;
+    await rename(source, source + "-away");
+    await watcher.rescan();
+    assert.equal(reports.length, 0);
+    assert.ok(errors.length);
+    for (const error of errors) {
+      assert.ok(error instanceof Error && !("path" in error));
+      assert.ok(!error.message.includes(source));
+      assert.match(error.message, /source.*unavailable/i);
+    }
+    await rename(source + "-away", source);
+    await writeFile(join(source, "絵.png"), bytes);
+    await watcher.rescan();
+    assert.equal(reports.reduce((count, report) => count + report.saved, 0), 1);
+    assert.ok(reports.every((report) => !report.failed.length && !report.missing.length));
+  } finally {
+    await watcher.close();
+  }
+});

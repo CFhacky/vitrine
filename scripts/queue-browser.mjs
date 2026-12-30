@@ -1,7 +1,7 @@
 // One isolated origin. Only discovery and image downloads are mocked.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { partialChapterRestart } from "./queue-restart.mjs";
@@ -65,7 +65,9 @@ const tail = job(9);
 const discoveries = [];
 const downloads = [];
 const errors = [];
-const browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
+// --queue-only omits the separate CDP renderer crash / restart suite.
+const queueOnly = process.argv.includes("--queue-only");
+const browser = await launchFixtureBrowser();
 const gate = Promise.withResolvers();
 try {
   const context = await browser.newContext();
@@ -81,10 +83,11 @@ try {
       ? route.fulfill({ body: '<!doctype html><div id="root"></div>', contentType: "text/html" })
       : route.abort(),
   );
-  async function open() {
+  async function open(reopening = false) {
     const tab = await context.newPage();
     await tab.goto(origin);
     await tab.addScriptTag({ content: output.find((item) => item.type === "chunk").code });
+    if (reopening) await tab.getByRole("button", { name: "Add titles" }).click();
     await tab.locator("#page-url").waitFor();
     return tab;
   }
@@ -98,7 +101,40 @@ try {
       row.url,
     );
   }
+  // Older backups can contain repeated requests. An intervening selection
+  // makes removing the wrong occurrence observable after opening a new tab.
+  const seed = await open();
+  const selected = { ...active, selected: [active.url] };
+  const repeated = [active, selected, active];
+  await seed.evaluate(async (jobs) => {
+    const api = window.vitrine;
+    const key = "vitrine-waiting-v1";
+    const copy = {
+      shelves: (await api.readRawCabinet()).shelves,
+      pages: [],
+      journal: { jobs: [], quarantine: [] },
+      preferences: { [key]: JSON.stringify(jobs.slice(0, 2)) },
+    };
+    const full = await api.encodeBackup(copy);
+    copy.preferences[key] = JSON.stringify(jobs);
+    const delta = await api.encodeBackup(copy, full);
+    await api.restoreCabinetCopy(await api.decodeBackup(delta, full), [key]);
+  }, repeated);
+  await seed.close();
   const owner = await open();
+  assert.deepEqual(await rows(owner), repeated);
+  const remove = (index) =>
+    owner.getByRole("button", { name: new RegExp("^Remove item " + index + ",") });
+  await remove(3).click();
+  await remove(3).waitFor({ state: "hidden" });
+  assert.deepEqual(await rows(owner), [active, selected]);
+  await remove(2).click();
+  await remove(2).waitFor({ state: "hidden" });
+  assert.deepEqual(await rows(owner), [active]);
+  console.log(
+    "PASS restored full and incremental queue, removed just the requested occurrence after reopening.",
+  );
+
   const peer = await open();
   const rival = await open();
   const resume = (tab) => tab.getByRole("button", { name: "Resume queue", exact: true });
@@ -113,7 +149,9 @@ try {
   console.log("PASS Stop interrupts stalled discovery, retains its range and releases ownership.");
   await submit(peer, next);
   await waitForRow(peer, next);
-  assert.deepEqual(await rows(peer), [active, next], "A second tab overwrote the active range");
+  await submit(peer, next);
+  await peer.waitForFunction(() => window.vitrine.notices().includes("Already queued."));
+  assert.deepEqual(await rows(peer), [active, next], "A second tab duplicated or replaced a range");
   const rejectRestore = (reason) =>
     assert.rejects(
       peer.evaluate(() =>
@@ -139,10 +177,14 @@ try {
     before.slice(2).sort((a, b) => a.from.localeCompare(b.from)),
     [removed, promoted],
   );
-  await Promise.all([
-    peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }).click(),
-    rival.getByRole("button", { name: /^Remove item .*ash-chapter-6\// }).click(),
-  ]);
+  // Both actions move the other tab's button. Dispatch to the actual
+  // elements so a pointer-up cannot land on a different row during reorder.
+  await Promise.all(
+    [
+      peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }),
+      rival.getByRole("button", { name: /^Remove item .*ash-chapter-6\// }),
+    ].map((button) => button.evaluate((element) => element.click())),
+  );
   await owner.waitForFunction(() => {
     const queue = JSON.parse(localStorage.getItem("vitrine-waiting-v1"));
     return queue.length === 3 && queue[1].from === "8";
@@ -218,13 +260,32 @@ try {
   console.log(
     "PASS closed discovery owner, competing resumes, append during streaming, six releases and six page downloads without duplicates.",
   );
+  const reopened = await open(true);
+  await submit(reopened, active);
+  await reopened.waitForFunction(
+    () =>
+      document.body.textContent.includes("Import finished") &&
+      localStorage.getItem("vitrine-waiting-v1") === "[]",
+  );
+  assert.deepEqual(downloads.slice().sort(), images);
+  assert.deepEqual(
+    await reopened.evaluate(async () =>
+      (await window.vitrine.readRawCabinet()).pages.map((page) => page.imageUrl).sort(),
+    ),
+    images,
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS resubmitted a completed range after reopening with no extra downloads or pages.",
+  );
 } finally {
   gate.resolve();
   await browser.close();
 }
 
-await partialChapterRestart(
-  output.find((item) => item.type === "chunk").code,
-  [job(1), job(2)],
-  submit,
-);
+if (!queueOnly)
+  await partialChapterRestart(
+    output.find((item) => item.type === "chunk").code,
+    [job(1), job(2)],
+    submit,
+  );

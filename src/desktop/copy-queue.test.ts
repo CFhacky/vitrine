@@ -842,3 +842,49 @@ test("a rejected progress notification cannot undo a saved copy or mask an expli
     db.close();
   }
 });
+
+test("a missing chapter pauses its job, but losing the volume pauses the whole drain", async (t) => {
+  const { db, source, output } = await fixture(t);
+  const parent = join(source, "本📚");
+  const task = { directory: output, source };
+  const page = "本📚/章/絵.png";
+  try {
+    await mkdir(join(parent, "章"), { recursive: true });
+    await writeFile(join(source, page), b);
+    const first = await db.queueCopy(["a.png", page]);
+    const second = await db.queueCopy(["b.png"]);
+    await rename(source, source + "-away");
+    const statuses: unknown[] = [];
+    assert.deepEqual(await runQueuedCopies(task, undefined, (status) => {
+      statuses.push(status);
+    }), [{ id: first, state: "pending", pages: 0, blockedBy: "storage" }]);
+    assert.deepEqual(statuses, [
+      { job: 1, jobs: 2, state: "pending", pages: 0, total: 2, blockedBy: "storage" },
+    ]);
+    assert.deepEqual(db.pendingCopies().map((row) => row.id), [first, second]);
+    await rename(source + "-away", source);
+    await rename(parent, parent + "-away");
+    assert.deepEqual(await runQueuedCopies(task), [
+      { id: first, state: "pending", pages: 0 },
+      { id: second, state: "saved", pages: 1 },
+    ]);
+    assert.deepEqual(db.list().map((row) => row.name), ["b.png"]);
+    assert.equal((await readdir(join(output, "objects"))).length, 1);
+    await rename(parent + "-away", parent);
+    await assert.rejects(
+      db.resumeCopy(first, undefined, (done) => {
+        if (done === 1) renameSync(parent, parent + "-away");
+      }),
+      { code: "ENOENT" },
+    );
+    assert.ok(db.hasPendingCopy(first));
+    assert.deepEqual(db.list().map((row) => row.name), ["b.png"]);
+    await rename(parent + "-away", parent);
+    assert.deepEqual(await runQueuedCopies(task), [{ id: first, state: "saved", pages: 2 }]);
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.deepEqual(await db.read(2), a);
+    assert.deepEqual(await db.read(3), b);
+  } finally {
+    db.close();
+  }
+});

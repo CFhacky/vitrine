@@ -110,6 +110,8 @@ Open linked editions from series details to align two chapters manually. Compare
 
 Use **Review seams** before stitching to inspect adjacent edges at full resolution. Uniform margins can be inconclusive. In Studio, insert or replace pages from another chapter of the same series. Keep donor pages in the library and resolve missing placements before exporting.
 
+If a queued address appears twice after restoring an older backup, check the selected releases and position before removing it. A stale button may no longer apply after another tab changes the queue. Review the current list before retrying.
+
 If a source changes its page count or ordering during recovery, Vitrine keeps the recorded inventory. Choose Retry when the original returns. A busy host may temporarily pause imports. Allow time before retrying.
 
 ## Large archives
@@ -190,9 +192,9 @@ Moving a page out of **Held for review** can change two storage records while a 
 
 These are disposable development fixtures. They generate their own images and do not open your cabinet. The offline preview is separate from the normal web reader.
 
-- Run `VITRINE_BROWSER=chromium npm run test:recovery` for a separate recovery drill. Repeat with `firefox` and `webkit`. The fixtures check stale tabs, interrupted restoration on startup, repeated profile restarts, repaired originals and stitch history. The regular Chromium suite also interrupts a queued chapter during a storage upgrade and verifies the missing pages after restart.
+- Run `VITRINE_BROWSER=chromium npm run test:recovery` for a separate recovery drill. Repeat with `firefox` and `webkit`. The fixtures check restored and repeated queue items, stale tabs, interrupted restoration on startup, repeated profile restarts, repaired originals and stitch history. The regular Chromium suite also interrupts a queued chapter during a storage upgrade and verifies the missing pages after restart.
 - Run `VITRINE_BROWSER=chromium VITRINE_VISUAL_PAGES=512 npm run test:reader` for the reader checks. Select `firefox` or `webkit` for the other Playwright engines. The quota case fills only an isolated browser profile. It checks the failure message, frees space and verifies the bookmark and reading position after reload.
-- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. The launcher removes the temporary directory when it exits.
+- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. In two more processes with separate browser profiles it verifies a moved recovery copy without the original catalog, saves an independent position and checks the next launch displays the expected chapter and pixel. The launcher removes the temporary directory when it exits.
 - To exercise the catalog and queue under the same Electron runtime, run `ELECTRON_RUN_AS_NODE=1 /absolute/path/to/electron --experimental-strip-types --test --test-concurrency=1 src/desktop/*.test.ts`.
 
 Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Direct jumps to missing references report that the source is needed. Normal page turns report how many references were skipped. A damaged managed page stops the turn and offers a retry. Escape closes the preview.

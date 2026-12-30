@@ -46,6 +46,7 @@ try {
   const context = await browser.newContext({ serviceWorkers: "block" });
   await context.route("**/*", (route) => {
     const url = new URL(route.request().url());
+    if (url.protocol === "blob:" && url.origin === origin) return route.continue();
     if (url.origin !== origin || !/^\/(assets\/[\w.-]+)?$/.test(url.pathname)) return route.abort();
     return route.fulfill({
       path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
@@ -256,7 +257,99 @@ try {
   console.log(
     "PASS undo, split and legacy restore retain bytes without orphaning active or nested pages.",
   );
+  await checkCoverRefresh(tab);
 } finally {
   await browser?.close();
   await rm(dir, { recursive: true, force: true });
+}
+
+async function checkCoverRefresh(open) {
+  const owner = await open();
+  const id = await owner.evaluate(async () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ff0000";
+    ctx.fillRect(0, 0, 1, 1);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+    const page = await window.db.addPiece({
+      shelfId: "unsorted",
+      title: "Preview",
+      artist: "",
+      notes: "",
+      tags: [],
+      sourcePage: "synthetic",
+      imageUrl: "preview",
+      host: "",
+      width: 1,
+      height: 1,
+      blob,
+      mime: blob.type,
+    });
+    return page.id;
+  });
+  const peer = await open();
+  const preview = (refresh) =>
+    owner.evaluate(
+      async ({ id, refresh }) => {
+        const db = window.db;
+        if (refresh) await db.refreshForImport();
+        const url = db.pieceObjectUrl(id);
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const context = document.createElement("canvas").getContext("2d");
+        context.drawImage(img, 0, 0);
+        return [url, ...context.getImageData(0, 0, 1, 1).data];
+      },
+      { id, refresh },
+    );
+  const [initial, ...red] = await preview(false);
+  assert.deepEqual(red, [255, 0, 0, 255]);
+  await peer.evaluate(async (id) => {
+    const db = window.db;
+    const page = db.getCabinetSnapshot().pieces.find((p) => p.id === id);
+    const bytes = await db.pieceBlob(id).arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const hash = Array.from(new Uint8Array(digest), (v) => v.toString(16).padStart(2, "0")).join(
+      "",
+    );
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#0000ff";
+    ctx.fillRect(0, 0, 1, 1);
+    const png = await new Promise((resolve) => canvas.toBlob(resolve));
+    await db.replaceDamagedImage(page, hash, new File([png], "new.png"));
+  }, id);
+  const [replacement, ...blue] = await preview(true);
+  assert.deepEqual(blue, [0, 0, 255, 255]);
+  assert.notEqual(initial, replacement);
+  await peer.evaluate(
+    (id) =>
+      window.db.undoImageReplacement(
+        window.db.getCabinetSnapshot().pieces.find((p) => p.id === id),
+      ),
+    id,
+  );
+  assert.deepEqual((await preview(true)).slice(1), red);
+  await peer.evaluate((id) => window.db.removePiece(id), id);
+  assert.deepEqual(
+    await owner.evaluate(async (id) => {
+      const db = window.db;
+      const url = db.pieceObjectUrl(id);
+      await db.refreshForImport();
+      return [
+        db.pieceObjectUrl(id),
+        await fetch(url).then(
+          () => true,
+          () => false,
+        ),
+      ];
+    }, id),
+    [null, false],
+  );
+  console.log(
+    "PASS peer repair, Undo and removal refreshed pixels and released the old preview URL.",
+  );
 }

@@ -546,6 +546,10 @@ export function SeriesDetails({
                 <button
                   type="button"
                   key={book.shelfId}
+                  onFocus={({ currentTarget }) => {
+                    if (currentTarget.matches(":focus-visible") && currentTarget.offsetHeight > window.innerHeight)
+                      currentTarget.scrollIntoView({ block: "start" });
+                  }}
                   onClick={() => onEdition(book.shelfId)}
                 >
                   {book.name}

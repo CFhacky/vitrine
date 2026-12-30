@@ -3,7 +3,7 @@ import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore, withImportAccess } from "@/lib/restore-recovery";
 import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
-import { type WaitingImport } from "@/lib/waiting-imports";
+import { waitingEntries, type WaitingImport } from "@/lib/waiting-imports";
 import { pagePlacements } from "@/lib/cabinet-audit";
 import { copyHeldPage } from "@/lib/pdf-retention";
 import { pageDigest } from "@/lib/page-digest";
@@ -416,6 +416,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   const [activeChapters, setActiveChapters] = useState<Record<string, ActiveChapter>>({});
   const [failedChapters, setFailedChapters] = useState<FailedChapter[]>([]);
   const [waiting, setWaiting] = useState<WaitingImport[]>([]);
+  const waitingRows = useMemo(() => waitingEntries(waiting), [waiting]);
   const queueCount = waiting.length;
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
@@ -447,7 +448,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   const [openPieceId, setOpenPieceId] = useState<string | null>(null);
   const [reading, setReading] = useState<{key:string; list?:string[]} | null>(null);
   const readingChapterKey = reading?.key;
-  const navigation = useLibraryNavigation(!!reading, activeShelf, gallery);
+  const navigation = useLibraryNavigation(!!reading, activeShelf, gallery, !!query.trim());
   function setReadingChapterKey(key: string | null, list?: string[]) {
     setReading(key === null ? null : {key,list});
   }
@@ -2458,12 +2459,12 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
               <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
               {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}
             </div>
-            {waiting.map((job,i)=>(
-              <div key={JSON.stringify([job.url, job.from, job.to, job.selected])} className="flex flex-wrap items-center gap-2 py-1">
+            {waitingRows.map(({job,key},i)=>(
+              <div key={key} className="flex flex-wrap items-center gap-2 py-1">
                 <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
                 <span>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
-                {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first").catch(queueError)}>Move first</Button>}
-                <Button tone="quiet" aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"remove").catch(queueError)}>Remove</Button>
+                {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first",key).catch(queueError)}>Move first</Button>}
+                <Button tone="quiet" aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"remove",key).catch(queueError)}>Remove</Button>
               </div>
             ))}
           </section>

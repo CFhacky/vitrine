@@ -242,6 +242,47 @@ try {
   await modal.waitFor({ state: "hidden" });
   await p.reload();
   const search = p.locator("#search");
+  await p.setViewportSize({ width: 320, height: 240 });
+  await p.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  const primary = p.locator('[data-library-anchor="cover-s2"]');
+  const heading = p.getByRole("heading", { name: "The Blue Orchard", exact: true });
+  const atStart = target => target.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    return box.top >= -1 && box.top + Math.min(box.height, innerHeight / 2) <= innerHeight + 1;
+  });
+  const visibleHeading = async () => {
+    assert(await heading.evaluate(el => el === document.activeElement));
+    assert(await atStart(heading), "Series heading is outside the viewport");
+  };
+  await primary.waitFor();
+  assert(await p.locator(".vt-feature-copy").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await primary.press("Enter");
+  await visibleHeading();
+  await search.fill("edition:hardcover");
+  await search.clear();
+  assert(await search.evaluate(el => el === document.activeElement), "Clearing filters must keep focus");
+  await search.fill("edition:hardcover");
+  const editions = p.getByRole("navigation", { name: "Other editions" });
+  const alternate = editions.getByRole("button", { name: /^The Blue Orchard/ });
+  await alternate.evaluate(el => el.append(" · " + "ExtendedAnniversaryEdition".repeat(4)));
+  await alternate.focus();
+  assert(await atStart(alternate), "A long edition title must start in view");
+  await p.keyboard.press("Enter");
+  // Opening the same primary from filtered results leaves the shelf id unchanged.
+  await visibleHeading();
+  assert.equal(await search.inputValue(), "");
+  await button(p, "All series").press("Enter");
+  assert(await primary.evaluate(el => el === document.activeElement));
+  assert(await atStart(primary.locator("strong")), "Return must reveal the title on a tall cover");
+  await p.evaluate(() => {
+    document.documentElement.style.removeProperty("font-size");
+    document.body.style.removeProperty("font-size");
+  });
+  await p.setViewportSize({ width: 1280, height: 700 });
+  console.log("PASS 200% keyboard focus on covers and same-shelf edition links after filtering.");
   for (const term of [
     "title:ironblade",
     "edition:hardcover",

@@ -1,5 +1,5 @@
 import { ignoreObserverRejection } from "./observer.ts";
-import { storageFailure } from "./storage-failure.ts";
+import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { openLocalLibrary } from "./local-library.ts";
@@ -27,16 +27,18 @@ export async function watchFolder(
   // ingest, so independently verify the watched folder before reporting loss.
   // stat follows a junction back to a moved directory. Match the canonical
   // path used by the catalog binding as well as the underlying directory.
-  const approved = await realpath(source);
-  const identity = await stat(approved, { bigint: true });
+  const approved = await realpath(source).catch(throwSourceUnavailable);
+  const identity = await stat(approved, { bigint: true }).catch(throwSourceUnavailable);
   async function checkSource() {
-    const current = await stat(source, { bigint: true });
+    const current = await stat(source, { bigint: true }).catch(throwSourceUnavailable);
     if (
       current.dev !== identity.dev ||
       current.ino !== identity.ino ||
-      (await realpath(source)) !== approved
+      (await realpath(source).catch(throwSourceUnavailable)) !== approved
     )
-      throw Error("Watched source changed. Reconnect the original folder and restart the watch.");
+      throw new SourceUnavailable(
+        "Watched source changed. Reconnect the original folder and restart the watch.",
+      );
   }
   const db = await openLocalLibrary(directory, source);
   const controller = new AbortController();
@@ -48,7 +50,7 @@ export async function watchFolder(
     do {
       pending = false;
       await checkSource();
-      const files = (await readdir(source, { withFileTypes: true }))
+      const files = (await readdir(source, { withFileTypes: true }).catch(throwSourceUnavailable))
         .filter((file) => file.isFile() && watchedImage(file.name))
         .map((file) => file.name)
         .sort();
@@ -97,7 +99,12 @@ export async function watchFolder(
       clearTimeout(timer);
       timer = setTimeout(rescan, 150);
     });
-    watcher.on("error", (error) => ignoreObserverRejection(onError(error)));
+    watcher.on("error", () => {
+      if (!signal.aborted)
+        ignoreObserverRejection(
+          onError(new SourceUnavailable("Source watch unavailable. Restart the watch.")),
+        );
+    });
     let closing: Promise<void> | undefined;
     void rescan();
     return {
@@ -111,8 +118,8 @@ export async function watchFolder(
         return closing;
       },
     };
-  } catch (error) {
+  } catch {
     db.close();
-    throw error;
+    throwSourceUnavailable();
   }
 }
