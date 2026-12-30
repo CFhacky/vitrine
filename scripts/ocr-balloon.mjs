@@ -98,6 +98,32 @@ export function detectBalloons({ data, width, height }) {
       ih > h * 0.95
     )
       continue;
+    // A row of windows can have the same bounding box and ink density as
+    // lettering. Project onto the reading axis. Ignore isolated compression
+    // specks, and reject gaps wider than a glyph or a pair of solid blocks.
+    const vertical = ih > iw;
+    const breadth = Math.min(iw, ih);
+    const length = Math.max(iw, ih);
+    const profile = new Uint32Array(length);
+    for (let y = t; y <= b; y++) {
+      for (let x = Math.max(l, left[y] + 4); x <= Math.min(r, right[y] - 4); x++) {
+        if (y < top[x] + 4 || y > bottom[x] - 4 || tone[y * width + x] === color) continue;
+        profile[vertical ? y - t : x - l]++;
+      }
+    }
+    let runs = 0, gap = 0, longest = 0, occupied = 0;
+    for (const amount of profile) {
+      if (amount < Math.max(1, breadth * 0.06)) {
+        gap++;
+        continue;
+      }
+      if (!occupied || gap) runs++;
+      if (occupied) longest = Math.max(longest, gap);
+      occupied++;
+      gap = 0;
+    }
+    if (!occupied || longest > breadth || (runs <= 2 && ink > occupied * breadth * 0.8))
+      continue;
     const pad = Math.max(6, Math.ceil(Math.min(iw, ih) * 0.4));
     const box = [x0, y0, x1 + 1, y1 + 1];
     const crop = [

@@ -1,5 +1,7 @@
 // Run with a trusted older source checkout containing scripts/restore-fixture.ts
-// and its installed dependencies. Both profiles are created by this script.
+// and its installed dependencies. All profiles are created by this script.
+// Add --older-undo to gate use of the older writer on an upgraded copy.
+// An older release may restore pixels yet discard their matching index.
 import assert from "node:assert/strict";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -126,6 +128,27 @@ try {
   assert.deepEqual(await run("upgrade", newer, "read"), indexed);
   assert.deepEqual(await run("original", older, "read"), seed);
   console.log("PASS", channel, "six launches, copied profile, earlier writer, restored text and two unchanged controls");
+  if (process.argv.includes("--older-undo")) {
+    await cp(join(scratch, "original"), join(scratch, "pre-upgrade"), { recursive: true });
+    const restored = await run("pre-upgrade", older, "undo");
+    assert.equal(restored.id, seed.id);
+    assert.equal(restored.hash, seed.original);
+    assert.equal(restored.digest, restored.hash);
+    assert.deepEqual(restored.text, seed.text);
+    assert.deepEqual(await run("original", older, "read"), seed);
+    console.log("PASS", channel, "older Undo on a copy of the untouched pre-upgrade profile");
+    await cp(join(scratch, "upgrade"), join(scratch, "older-undo"), { recursive: true });
+    const legacy = await run("older-undo", older, "undo");
+    const reopened = await run("older-undo", newer, "read");
+    assert.deepEqual(reopened, legacy);
+    assert.deepEqual(await run("upgrade", newer, "read"), indexed);
+    assert.equal(legacy.id, seed.id);
+    assert.equal(legacy.hash, seed.original, "The earlier writer could not restore the original image.");
+    assert.equal(legacy.digest, legacy.hash);
+    assert.deepEqual(legacy.text, seed.text,
+      "Older Undo lost the original text. Roll back with an untouched pre-upgrade profile.");
+    console.log("PASS", channel, "older Undo restored image and text and preserved the upgrade control");
+  }
 } finally {
   await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
 }
