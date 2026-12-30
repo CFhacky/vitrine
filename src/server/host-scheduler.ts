@@ -3,6 +3,14 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 const MAX_WAIT = 10_000;
+const NETWORK_BACKOFF = 400;
+function transientNetworkError(error: unknown) {
+  return (
+    error instanceof Error &&
+    /took too long|could not be reached|connection dropped/i.test(error.message)
+  );
+}
+
 function deferred() {
   return new Error("This source asked to pause. Retry the incomplete import later.");
 }
@@ -45,6 +53,11 @@ export function hostScheduler() {
       waiting: [],
     };
     hosts.set(host, gate);
+    function slowDown(delay: number) {
+      gate.limit = Math.max(1, Math.floor(gate.limit / 2));
+      gate.successes = 0;
+      gate.until = Math.max(gate.until, Date.now() + delay);
+    }
     function pump() {
       clearTimeout(gate.timer);
       const delay = gate.until - Date.now();
@@ -90,12 +103,7 @@ export function hostScheduler() {
       const reply = await request();
       if (reply.kind === "done") {
         if (reply.status === 429 || reply.status >= 500) {
-          gate.limit = Math.max(1, Math.floor(gate.limit / 2));
-          gate.successes = 0;
-          gate.until = Math.max(
-            gate.until,
-            Date.now() + Math.max(500, retryDelay(reply.retryAfter)),
-          );
+          slowDown(Math.max(500, retryDelay(reply.retryAfter)));
         } else if (
           reply.status >= 200 &&
           reply.status < 300 &&
@@ -107,6 +115,11 @@ export function hostScheduler() {
         }
       }
       return reply;
+    } catch (error) {
+      // Backing off only the failed request would dispatch the next page
+      // immediately on an unavailable host. User cancellation stays local.
+      if (!signal?.aborted && transientNetworkError(error)) slowDown(NETWORK_BACKOFF);
+      throw error;
     } finally {
       gate.active--;
       pump();
@@ -151,12 +164,8 @@ export async function requestWithRetries<T extends Reply>(
     } catch (error) {
       signal?.throwIfAborted();
       const reason = error instanceof Error ? error : new Error("That site could not be reached.");
-      if (
-        attempt >= 3 ||
-        !/took too long|could not be reached|connection dropped/i.test(reason.message)
-      )
-        throw reason;
-      await sleep(400 * attempt, undefined, { signal });
+      if (attempt >= 3 || !transientNetworkError(reason)) throw reason;
+      await sleep(NETWORK_BACKOFF * attempt, undefined, { signal });
       continue;
     }
     if (reply.kind !== "done" || (reply.status !== 429 && reply.status < 500)) return reply;

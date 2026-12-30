@@ -14,7 +14,7 @@ import { createMatterPage, MATTER_WIDTH, MATTER_HEIGHT, type Matter } from "@/li
 import { editedStill } from "@/lib/page-rotation";
 import { SeamReview } from "./seam-review";
 import { Studio } from "./studio";
-import { isBookArchive, importBookArchive } from "@/lib/book-import";
+import { isBookArchive, importBookArchive, natural } from "@/lib/book-import";
 import { useLibraryNavigation } from "./use-library-navigation";
 import { ReadView } from "./reader";
 import { ReleasePreview } from "./release-preview";
@@ -1545,13 +1545,32 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       return { chapter, ordered, source, series, number };
     });
 
-    let sequence = 0;
-    for (const { chapter, ordered, source, series, number } of sections) {
+    // Compare full paths as well as folder names. "12.1/" sorts before
+    // "12/" as text, while a numeric filename sort may put it before "12A".
+    // Use Studio's ordinal prefix only for series whose order would change.
+    const prefixSeries = new Set<string>();
+    const prior = new Map<string, string>();
+    const paths = new Set<string>();
+    const folders = sections.map(({ chapter, ordered, source, series, number }, index) => {
+      const release = chapterLabel("", chapter?.label) ?? chapterLabel(source, ordered[0]?.title) ?? "Section " + (index + 1);
+      const folder = chapterFolder(number, release, widths.get(series));
+      if (!assembly) {
+        const name = safeSegment(folder);
+        const path = (safeSegment(series) + "/" + name).toLowerCase();
+        if (paths.has(path)) throw new ExportIssue("Duplicate output paths. Save these chapters individually.");
+        paths.add(path);
+        const previous = prior.get(series);
+        if (previous && (previous + "/" > name + "/" || natural.compare(previous, name) > 0)) prefixSeries.add(series);
+        prior.set(series, name);
+      }
+      return folder;
+    });
+
+    for (const [index, { chapter, ordered, source, series, number }] of sections.entries()) {
       signal?.throwIfAborted();
-      const release = chapterLabel("", chapter?.label) ?? chapterLabel(source, ordered[0]?.title) ?? "Section " + (sequence + 1);
-      sequence++;
-      const prefix = assembly ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + "-" : "";
-      const folder = prefix + chapterFolder(number, release, widths.get(series));
+      const sequence = index + 1;
+      const prefix = assembly || prefixSeries.has(series) ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + "-" : "";
+      const folder = prefix + folders[index];
       // Use a consistent width for readers that sort filenames as strings.
       const sheetCount = ordered.length - (chapter?.spreads?.length ?? 0)
         + Number(sequence === 1 && !!matter?.front.trim())
@@ -1621,7 +1640,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       const xml = comicInfo({
         series,
         number,
-        title: folder,
+        title: assembly ? folder : folders[index],
         pageCount: manifestPages.length,
         web: publicationAddress(source, includeAddresses),
         pageWidth: manifestPages[0].width,
@@ -1644,7 +1663,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     }
 
     for (const [series, chapters] of bySeries) {
-      const manifest = buildSeriesManifest({ series, chapters, preserveOrder: !!assembly });
+      const manifest = buildSeriesManifest({ series, chapters, preserveOrder: !!assembly || prefixSeries.has(series) });
       yield {
         name: `${safeSegment(series)}/manifest.json`,
         blob: new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" }),

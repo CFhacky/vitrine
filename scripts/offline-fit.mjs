@@ -161,7 +161,29 @@ try {
       .evaluate((el) => el === document.activeElement),
     "Focus must leave a hidden image",
   );
+  await rotate(320, 1000, "rtl");
+  const go = button("Go");
+  await go.focus();
+  await visible(go);
   await rotate(320, 240, "rtl");
+  await visible(go);
+  await rotate(900, 500, "ltr");
+  await visible(go);
+  await rotate(320, 240, "rtl");
+  await visible(go);
+  await go.press("?");
+  await dialog.waitFor();
+  await rotate(900, 500, "ltr");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await visible(go);
+  await page.getByRole("region").focus();
+  await rotate(320, 240, "rtl");
+  await visible(page.getByRole("status"), page.getByRole("region"));
+  assert.equal(await field.inputValue(), "12346");
+  console.log(
+    "PASS disconnected preview keeps Go and source notice visible after reflow and help.",
+  );
   await page.keyboard.press("ArrowRight");
   await page.getByRole("img", { name: "Chapter 1 · Page 12345" }).waitFor();
   await page.keyboard.press("?");

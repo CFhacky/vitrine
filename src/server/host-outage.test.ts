@@ -82,3 +82,28 @@ test("two hours of staggered source outages preserve healthy lanes and exact rec
   assert.equal(hits.healthy.length, 595);
   t.diagnostic(JSON.stringify({ a: hits.a, b: hits.b, healthy: hits.healthy.length }));
 });
+
+test("a connection loss slows queued pages on that host before the next retry", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  t.after(() => t.mock.timers.reset());
+  const schedule = hostScheduler();
+  const started: number[] = [];
+  const enqueue = (i: number, host = "a.test") =>
+    schedule(host, undefined, async () => {
+      started.push(i);
+      if (i === 1) throw Error("The connection dropped.");
+      return { kind: "done" as const, status: 200 };
+    });
+  const failed = assert.rejects(enqueue(1), /connection dropped/);
+  const pending = [enqueue(2), enqueue(3), enqueue(4), enqueue(5)];
+  await failed;
+  await enqueue(6, "b.test");
+  await flush();
+  assert.deepEqual(started, [1, 2, 3, 6]);
+  t.mock.timers.tick(399);
+  await flush();
+  assert.equal(started.length, 4);
+  t.mock.timers.tick(1);
+  await Promise.all(pending);
+  assert.deepEqual(started, [1, 2, 3, 6, 4, 5]);
+});

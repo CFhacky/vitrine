@@ -18,7 +18,9 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { decodeBackup } from "../src/lib/backup.ts";
+import { decodeBackup, encodeBackup } from "../src/lib/backup.ts";
+import { TRANSFER_POSITION_KEY } from "../src/lib/backup-preferences.ts";
+import { openResumableBook } from "../src/desktop/offline-resume.ts";
 import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 import { fixturePng } from "./fixture-png.mjs";
 
@@ -71,12 +73,70 @@ test("separate desktop processes stage, resume, detach and transfer a private fo
   const [check] = run(0, "check", catalog);
   assert.equal(check.verified, 2);
   assert.equal(check.pending, 0);
+  const reader = await openResumableBook(catalog);
+  try {
+    await reader.read(2);
+    reader.remember(2);
+  } finally {
+    reader.close();
+  }
   const [receipt] = run(0, "snapshot", catalog, root);
   const snapshot = join(root, receipt.folder);
   assert.equal((await verifyRecoverySnapshot(snapshot, receipt.catalogDigest)).objects, 2);
+  // A recovery snapshot is a new catalog. The old device's bookmark
+  // must never be interpreted as the reader's choice on this device.
+  const recovered = await openResumableBook(snapshot);
+  try {
+    assert.deepEqual(recovered.resume(), { status: "none" });
+    assert.deepEqual((await recovered.read(2)).bytes, second);
+  } finally {
+    recovered.close();
+  }
+  const portable = join(root, "private-progress.vitrine");
+  run(1, "transfer-position", snapshot, portable, "Fixture");
+  await assert.rejects(readFile(portable), { code: "ENOENT" });
+  run(0, "transfer-position", catalog, portable, "Fixture");
+  const base = new Blob([await readFile(portable)]);
+  const copy = await decodeBackup(base);
+  const target = copy.pages[1];
+  const position = copy.preferences[TRANSFER_POSITION_KEY];
+  assert.deepEqual(Object.values(JSON.parse(position).page), [target.id]);
+
+  // After a repair, the progress must survive both v2 archive paths.
+  const previous = copy.pages[0];
+  const pageText = {
+    source: "ocr",
+    digest: previous.sourceDigest,
+    boxes: [{ text: "Earlier", x: 0, y: 0, w: 1, h: 1 }],
+  };
+  target.imageRevision = "repair";
+  target.imageHistory = [
+    {
+      revision: "repair",
+      blob: previous.blob,
+      bytes: previous.blob.size,
+      width: previous.width,
+      height: previous.height,
+      mime: previous.mime,
+      sourceDigest: previous.sourceDigest,
+      pageText,
+    },
+  ];
+  for (const prior of [undefined, base]) {
+    const archive = await encodeBackup(copy, prior);
+    const size = new DataView(await archive.slice(0, 4).arrayBuffer()).getUint32(0);
+    const { format } = JSON.parse(await archive.slice(68, 68 + size).text());
+    assert.equal(format, prior ? "vitrine-delta-2" : "vitrine-2");
+    const restored = await decodeBackup(archive, prior);
+    assert.equal(restored.preferences[TRANSFER_POSITION_KEY], position);
+    assert.deepEqual(restored.pages[1].imageHistory[0].pageText, pageText);
+    assert.deepEqual(Buffer.from(await restored.pages[1].blob.arrayBuffer()), second);
+  }
+
   run(0, "transfer", catalog, destination, "Fixture");
   const archived = await readFile(destination);
-  const { pages } = await decodeBackup(new Blob([archived]));
+  const { pages, preferences } = await decodeBackup(new Blob([archived]));
+  assert.deepEqual(preferences, {});
   assert.equal(pages.length, 2);
   for (const [i, expected] of [first, second].entries())
     assert.deepEqual(Buffer.from(await pages[i].blob.arrayBuffer()), expected);

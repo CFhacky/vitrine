@@ -130,12 +130,14 @@ export function OfflineReaderView({
 
   // Rewrapping the toolbar can push the focused control or the entire
   // page offscreen. Reveal it without resetting the reader's pan.
-  function revealFocus() {
+  const revealFocus = useCallback(() => {
     const focus = document.activeElement;
     const section = region.current;
     if (!focus || !section?.contains(focus) || help.current?.open) return;
-    (focus === section ? viewport.current : focus)?.scrollIntoView({ block: "nearest" });
-  }
+    if (focus !== section) focus.scrollIntoView({ block: "nearest" });
+    else if (state === "shown") viewport.current?.scrollIntoView({ block: "nearest" });
+    else status.current?.scrollIntoView({ block: "start" });
+  }, [state]);
 
   useLayoutEffect(() => {
     // At large text sizes the page can start below the viewport. Keep
@@ -144,26 +146,22 @@ export function OfflineReaderView({
     if (loading || !area) return;
     if (state !== "shown") {
       if (document.activeElement === area) (retry.current ?? region.current)?.focus();
-      if (document.activeElement === retry.current)
-        retry.current?.scrollIntoView({ block: "nearest" });
-      // There is no image to scroll to on a disconnected page. Keep the
-      // notice visible on reflow without scrolling away from Retry or Go.
-      const text = status.current;
-      if (!text || document.activeElement !== region.current) return;
-      const reveal = () => {
-        if (document.activeElement === region.current) text.scrollIntoView({ block: "start" });
-      };
-      reveal();
-      const observer = new ResizeObserver(reveal);
-      observer.observe(text);
-      return () => observer.disconnect();
+    } else {
+      area.scrollTop = 0;
     }
-    area.scrollTop = 0;
+    // A missing page still has a toolbar. Follow focus as it moves
+    // between the notice, Go and Retry, even after a later reflow.
     revealFocus();
     const observer = new ResizeObserver(revealFocus);
     if (region.current) observer.observe(region.current);
-    return () => observer.disconnect();
-  }, [loading, state, position, fitWidth, closed]);
+    if (status.current) observer.observe(status.current);
+    // A shorter window can clip focus without changing the content size.
+    window.addEventListener("resize", revealFocus);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", revealFocus);
+    };
+  }, [loading, state, position, fitWidth, closed, revealFocus]);
 
   useEffect(() => {
     if (closed || !canvas.current) return;
@@ -303,7 +301,7 @@ export function OfflineReaderView({
                 const fallback = state === "shown" ? viewport.current : region.current;
                 (retry.current ?? fallback)?.focus();
               }
-              if (state === "shown") revealFocus();
+              revealFocus();
             }}
             style={{
               maxWidth: "min(34rem, 92vw)",

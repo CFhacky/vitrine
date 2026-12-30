@@ -1,6 +1,7 @@
 // Run from the repository root after npm ci: node scripts/accessibility-browser.mjs
 // Chrome by default. Set VITRINE_BROWSER to chromium, firefox or webkit.
 // Add --dialog-wraps for the large-text keyboard fixture.
+// Add --print-restart for a two-volume test with disposable persistent Chromium.
 // Add --pdf-retries to run only the two-page export keyboard fixture.
 import { createRequire } from "node:module";
 import { strict as assert } from "node:assert";
@@ -20,6 +21,7 @@ const dir = await mkdtemp(join(root, ".accessibility-test-"));
 const origin = "https://vitrine.test";
 let browser;
 async function run() {
+  const printRestart = process.argv.includes("--print-restart");
   const pdfOnly = process.argv.includes("--pdf-retries");
   const wrapsOnly = process.argv.includes("--dialog-wraps");
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
@@ -58,17 +60,25 @@ async function run() {
       },
     },
   });
-  browser = await launchFixtureBrowser();
+  if (!printRestart) browser = await launchFixtureBrowser();
   const errors = [];
   async function freshCabinet() {
-    const page = await browser.newPage({
+    const options = {
       viewport: { width: 1280, height: 844 },
       reducedMotion: "reduce",
       // Firefox returns NS_ERROR_OFFLINE before routing. All engines use the
       // same strict local asset allowlist below, with service workers disabled.
       offline: process.env.VITRINE_BROWSER !== "firefox",
       serviceWorkers: "block",
-    });
+    };
+    let page;
+    if (printRestart) {
+      const { chromium } = await import("playwright");
+      browser = await chromium.launchPersistentContext(join(dir, "print-profile"), {
+        ...options, channel: process.env.VITRINE_BROWSER || "chrome",
+      });
+      page = browser.pages()[0] ?? await browser.newPage();
+    } else page = await browser.newPage(options);
     page.setDefaultTimeout(pdfOnly ? 30000 : 10000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
@@ -229,7 +239,7 @@ async function run() {
         screen + " has unresolved text contrast",
       );
   }
-  if (!pdfOnly && !wrapsOnly) {
+  if (!pdfOnly && !wrapsOnly && !printRestart) {
     await audit("Empty");
     const address = p.locator("#page-url");
     await address.focus();
@@ -308,6 +318,15 @@ async function run() {
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
 
+  if (printRestart) {
+    const { checkPrintRestart } = await import("./print-restart.mjs");
+    await checkPrintRestart(p, async () => {
+      await browser.close();
+      return freshCabinet();
+    });
+    assert.deepEqual(errors, []);
+    return;
+  }
   if (wrapsOnly) {
     const { checkCabinetWraps } = await import("./cabinet-wraps.mjs");
     await checkCabinetWraps(p);
