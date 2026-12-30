@@ -97,6 +97,82 @@ test("a queued copy survives process exit and publishes exactly once on restart"
   }
 });
 
+test("a failed read and close pause the worker after staging and restart drains both jobs", async (t) => {
+  const { db, output, source } = await fixture(t);
+  const task = { directory: output, source };
+  const padded = Buffer.concat([b, Buffer.alloc(256 * 1024)]);
+  await writeFile(join(source, "b.png"), padded);
+  await writeFile(join(source, "c.png"), b);
+  const first = await db.queueCopy(names);
+  const second = await db.queueCopy(["c.png"]);
+  db.close();
+  // Fail the second chunk of the second source, then report a cleanup error
+  // after actually releasing the handle. Only this worker sees the fault.
+  const entry = new URL("./copy-worker.ts", import.meta.url).href;
+  const worker = new Worker(
+    `
+    const fs = require("node:fs/promises");
+    const open = fs.open;
+    fs.open = async (...args) => {
+      const handle = await open(...args);
+      if (require("node:path").basename(args[0]) === "b.png") {
+        const read = handle.read.bind(handle);
+        const close = handle.close.bind(handle);
+        handle.read = async (...args) => {
+          if (args[1] > 0) throw Object.assign(Error("private read"), { code: "EIO" });
+          return read(...args);
+        };
+        handle.close = async () => {
+          await close();
+          throw Object.assign(Error("private close"), { code: "EBADF" });
+        };
+      }
+      return handle;
+    };
+    require("node:module").syncBuiltinESMExports();
+    import(${JSON.stringify(entry)});
+    `,
+    {
+      eval: true,
+      workerData: {
+        ...task,
+        stopFlag: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
+        role: "vitrine-copy-worker",
+        reporting: true,
+      },
+    },
+  );
+  const messages: unknown[] = [];
+  worker.on("message", (message) => messages.push(message));
+  assert.deepEqual(await once(worker, "exit"), [0]);
+  assert.deepEqual(messages, [
+    { status: { job: 1, jobs: 2, state: "preparing", pages: 1, total: 2 } },
+    {
+      status: { job: 1, jobs: 2, state: "pending", pages: 0, total: 2, blockedBy: "storage" },
+      result: { id: first, state: "pending", pages: 0, blockedBy: "storage" },
+    },
+  ]);
+  const retry = await openLocalLibrary(output);
+  try {
+    assert.deepEqual(retry.list(), []);
+    assert.deepEqual(
+      retry.pendingCopies().map((r) => r.id),
+      [first, second],
+    );
+    assert.equal((await readdir(join(output, "objects"))).length, 1);
+    assert.deepEqual(await runQueuedCopies(task), [
+      { id: first, state: "saved", pages: 2 },
+      { id: second, state: "saved", pages: 1 },
+    ]);
+    assert.deepEqual(await retry.read(1), a);
+    assert.deepEqual(await retry.read(2), padded);
+    assert.deepEqual(await retry.read(3), b);
+    assert.deepEqual(await runQueuedCopies(task), []);
+  } finally {
+    retry.close();
+  }
+});
+
 // Inject failures into this disposable worker only, at the point between
 // staging the synced output and publishing its hard link.
 function stagingWorker(
@@ -887,4 +963,110 @@ test("a missing chapter pauses its job, but losing the volume pauses the whole d
   } finally {
     db.close();
   }
+});
+
+test("resuming rejects an invalid plan before staging the first image and permits a repaired retry", async (t) => {
+  const { output, source, db } = await fixture(t);
+  t.after(() => db.close());
+  await db.ingest(names, "reference");
+  const id = await db.queueCopy(names);
+  const edit = new DatabaseSync(join(output, "catalog.sqlite"));
+  t.after(() => edit.close());
+  // A rejected SQL value must never be coerced into this real filename.
+  await writeFile(join(source, "null"), b);
+  edit.exec("CREATE TEMP TABLE original AS SELECT * FROM copy_queue");
+  for (const change of [
+    "name=name||char(0)||'alias'",
+    "name=hex(zeroblob(65537)),prior=NULL",
+    "name='../b.png'",
+    "digest=digest||char(0)||'alias'",
+    "digest=hex(zeroblob(65537))",
+    "prior=1",
+    "prior=0",
+    "prior=17",
+    "prior=9223372036854775807",
+  ]) {
+    edit.exec("UPDATE copy_queue SET " + change + " WHERE name='b.png'");
+    let copied = 0;
+    await assert.rejects(
+      db.resumeCopy(id, undefined, () => copied++),
+      /invalid queued copy/i,
+    );
+    assert.equal(copied, 0, change);
+    assert.deepEqual(await readdir(join(output, "objects")), []);
+    assert.equal(db.pendingCopies()[0].pages, 2);
+    edit.exec("DELETE FROM copy_queue; INSERT INTO copy_queue SELECT * FROM original");
+  }
+  assert.equal(await db.resumeCopy(id), 2);
+  assert.deepEqual(db.pendingCopies(), []);
+});
+
+test("queue summaries and resume reject broken job keys without consuming a valid prefix", async (t) => {
+  const { output, db } = await fixture(t);
+  t.after(() => db.close());
+  await db.queueCopy([names[0]]);
+  await db.queueCopy([names[1]]);
+  const edit = new DatabaseSync(join(output, "catalog.sqlite"));
+  t.after(() => edit.close());
+  const rename = edit.prepare("UPDATE copy_queue SET id=? WHERE name=?");
+  rename.run("Batch", names[0]);
+  for (const id of ["", "Batch\0suffix", "x".repeat(131073)]) {
+    rename.run(id, names[1]);
+    assert.throws(() => db.pendingCopies(), /invalid queued copy/i);
+    await assert.rejects(db.resumeCopy(id), /invalid queued copy/i);
+    assert.equal(db.hasPendingCopy("Batch"), true);
+    assert.deepEqual(db.list(), []);
+  }
+  rename.run("batch", names[1]);
+  assert.deepEqual(
+    db.pendingCopies().map((job) => job.id),
+    ["Batch", "batch"],
+  );
+  assert.equal(await db.resumeCopy("batch"), 1);
+  assert.deepEqual(
+    db.pendingCopies().map((job) => job.id),
+    ["Batch"],
+  );
+  assert.equal(await db.resumeCopy("Batch"), 1);
+});
+
+test("a same-size job replaced during staging survives without publishing the stale plan", async (t) => {
+  const { output, db } = await fixture(t);
+  t.after(() => db.close());
+  await db.ingest(names, "reference");
+  const id = await db.queueCopy(names);
+  const edit = new DatabaseSync(join(output, "catalog.sqlite"));
+  t.after(() => edit.close());
+  edit.exec("CREATE TEMP TABLE original AS SELECT rowid AS position, * FROM copy_queue");
+  const plan = () =>
+    edit.prepare("SELECT id,name,digest,prior FROM copy_queue ORDER BY rowid").all();
+  const before = db.list();
+  for (const change of [
+    "name='c.png',prior=NULL",
+    "digest=(SELECT digest FROM original WHERE name='a.png')",
+    "prior=NULL",
+    "rowid=0",
+  ]) {
+    let replacement: ReturnType<typeof plan> | undefined;
+    await assert.rejects(
+      db.resumeCopy(id, undefined, (done) => {
+        if (done !== 2) return;
+        edit.exec("UPDATE copy_queue SET " + change + " WHERE name='b.png'");
+        replacement = plan();
+      }),
+      /queued copy.*changed/i,
+    );
+    assert.ok(replacement);
+    assert.deepEqual(plan(), replacement);
+    assert.deepEqual(db.list(), before);
+    edit.exec(
+      "DELETE FROM copy_queue; INSERT INTO copy_queue(rowid,id,name,digest,prior) SELECT * FROM original",
+    );
+  }
+  assert.equal(await db.resumeCopy(id), 2);
+  assert.deepEqual(db.pendingCopies(), []);
+  assert.deepEqual(
+    db.list().map((row) => row.mode),
+    ["copy", "copy"],
+  );
 });

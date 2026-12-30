@@ -1,3 +1,4 @@
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
@@ -34,7 +35,7 @@ export function ExportHistory() {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/60" />
-        <Dialog.Content className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
+        <Dialog.Content {...dialogFocus} className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
           <HistoryList />
         </Dialog.Content>
       </Dialog.Portal>

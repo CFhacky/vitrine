@@ -61,11 +61,28 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
+// A second failure while closing a handle must not hide a volume failure
+// and let the worker or watcher attempt every remaining page.
+async function withFileCleanup<T>(run: () => Promise<T>, cleanup: () => Promise<void>) {
+  let result: T;
+  try {
+    result = await run();
+  } catch (error) {
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      if (!storageFailure(error)) throw cleanupError;
+    }
+    throw error;
+  }
+  await cleanup();
+  return result;
+}
+
 function relativeFilename(name: unknown): name is string {
+  // Check segments without allocating a string for every separator.
   return (
-    typeof name === "string" &&
-    !isAbsolute(name) &&
-    name.split("/").every((p) => !!p && p !== ".." && p !== "." && !/[\\:\0]/.test(p))
+    typeof name === "string" && !isAbsolute(name) && !/[\\:\0]|(?:^|\/)\.{0,2}(?:\/|$)/.test(name)
   );
 }
 
@@ -120,13 +137,14 @@ async function withRegular<T>(
 ) {
   const { file, info } = await regularInfo(root, name);
   const handle = await open(file, "r");
-  try {
-    const result = await consume(handle, info);
-    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
-    return result;
-  } finally {
-    await handle.close();
-  }
+  return withFileCleanup(
+    async () => {
+      const result = await consume(handle, info);
+      if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+      return result;
+    },
+    () => handle.close(),
+  );
 }
 
 function readRegular(root: string, name: string, signal?: AbortSignal, prior?: Stats) {
@@ -182,7 +200,7 @@ async function persist(
       await handle.close();
     }
   }
-  try {
+  await withFileCleanup(async () => {
     // Keep the original inode open through cleanup. A replacement can appear
     // at the same path while writing, syncing or waiting for the link.
     owned = await handle.stat({ bigint: true });
@@ -198,17 +216,7 @@ async function persist(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-  } catch (error) {
-    try {
-      await closeStage();
-    } catch (cleanupError) {
-      // A replaced or missing path must not mask a volume error and let
-      // the worker or watcher repeatedly attempt every remaining page.
-      if (!storageFailure(error)) throw cleanupError;
-    }
-    throw error;
-  }
-  await closeStage();
+  }, closeStage);
   // Removing the staging link can change ctime. Capture metadata afterwards.
   return verifyObject();
 }
@@ -219,11 +227,10 @@ async function persist(
 // needs a platform-specific durability check.
 async function syncDirectory(path: string) {
   const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
+  await withFileCleanup(
+    () => dir.sync(),
+    () => dir.close(),
+  );
 }
 
 const latestRows =
@@ -285,19 +292,29 @@ function hasCopyQueue(db: DatabaseSync) {
   return true;
 }
 
+// These are fixed SQL expressions. Check byte lengths before scanning or
+// returning damaged TEXT. A native path of 32,767 UTF-16 units fits even
+// at three UTF-8 bytes per unit. Historical queue keys need not be UUIDs.
+const maxCatalogText = 128 * 1024;
+function checkedText(column: string, bytes = maxCatalogText) {
+  return `CASE WHEN octet_length(${column}) BETWEEN 1 AND ${bytes}
+    THEN CASE WHEN instr(${column}, char(0))=0 THEN ${column} END END`;
+}
+
 // References have no local bytes to probe. Check their metadata by the
 // same rules as managed revisions, including retired entries. Detect NUL
 // in SQLite before the driver can truncate it to a valid-looking prefix.
-function* snapshotHistory(db: DatabaseSync) {
+async function validateSnapshotHistory(db: DatabaseSync, signal?: AbortSignal) {
+  let revisions = 0,
+    references = 0;
   const rows = db.prepare(`
-    SELECT revision, name, digest, mode, bytes, width, height,
-      instr(name, char(0)) OR instr(digest, char(0)) OR instr(mode, char(0)) AS truncated
+    SELECT revision, ${checkedText("name")} AS name, ${checkedText("digest", 128)} AS digest,
+      ${checkedText("mode", 18)} AS mode, bytes, width, height
     FROM history ORDER BY revision
   `);
   for (const row of rows.iterate()) {
     const { revision, name, digest, mode, bytes, width, height } = row;
     if (
-      row.truncated ||
       typeof revision !== "number" ||
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
@@ -315,8 +332,11 @@ function* snapshotHistory(db: DatabaseSync) {
       width * height > 48_000_000
     )
       throw Error("Invalid snapshot revision.");
-    yield { mode, digest, bytes, width, height };
+    if (mode === "reference") references++;
+    if (++revisions % 256 === 0) await setImmediate(undefined, { signal });
+    signal?.throwIfAborted();
   }
+  return { revisions, references };
 }
 
 // A catalog digest identifies a byte stream. It cannot tell us whether
@@ -327,9 +347,11 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
   // node:sqlite may truncate text at NUL. Check the original SQL values
   // before accepting a shortened path, job key or checksum.
   const jobs = db.prepare(`
-    SELECT q.id, q.name, q.digest,
-      instr(q.id, char(0)) OR instr(q.name, char(0)) OR instr(q.digest, char(0)) AS truncated,
-      q.prior IS NULL OR q.name = h.name COLLATE BINARY AS validPrior
+    SELECT ${checkedText("q.id")} AS id, ${checkedText("q.name")} AS name,
+      ${checkedText("q.digest", 128)} AS digest,
+      CASE WHEN q.prior IS NULL THEN 1
+           WHEN octet_length(q.name) <= ${maxCatalogText} AND octet_length(h.name) <= ${maxCatalogText}
+           THEN q.name = h.name COLLATE BINARY END AS validPrior
     FROM copy_queue AS q LEFT JOIN history AS h ON h.revision = q.prior
     ORDER BY q.id COLLATE BINARY
   `);
@@ -345,7 +367,6 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
       !relativeFilename(row.name) ||
       typeof row.digest !== "string" ||
       !/^[a-f0-9]{64}$/.test(row.digest) ||
-      row.truncated ||
       !row.validPrior
     )
       throw Error("Invalid snapshot queue entry.");
@@ -357,8 +378,11 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
 }
 
 function checkBinding(db: DatabaseSync, key?: string) {
+  // Some node:sqlite versions return only the prefix before an embedded NUL.
   const binding = db
-    .prepare("SELECT fingerprint FROM source_binding WHERE slot=1")
+    .prepare(
+      `SELECT ${checkedText("fingerprint", 128)} AS fingerprint FROM source_binding WHERE slot=1`,
+    )
     .get()?.fingerprint;
   if (typeof binding !== "string" || !/^[a-f0-9]{64}$/.test(binding))
     throw Error("Invalid desktop source binding. Recover the catalog before importing.");
@@ -488,7 +512,13 @@ export async function openLocalLibrary(
     // A partial transfer can leave just the object tree or just the
     // unpublished SQLite image. Neither directory is a new library.
     const pending = join(root, ".pending.sqlite");
-    for (const path of [objects, pending, pending + "-wal", pending + "-shm", pending + "-journal"]) {
+    for (const path of [
+      objects,
+      pending,
+      pending + "-wal",
+      pending + "-shm",
+      pending + "-journal",
+    ]) {
       if (lstatSync(path, { throwIfNoEntry: false }))
         throw Error("Missing desktop catalog. Recover the index before importing.");
     }
@@ -523,7 +553,10 @@ export async function openLocalLibrary(
         throw Error("Object directory changed. Reopen the catalog.");
     }
     if (input && key) {
-      if (intent === "open") db.exec("PRAGMA journal_mode=WAL;");
+      // Changing a standalone v1 snapshot to WAL would invalidate the
+      // data_version captured before checking the source. Preserve its
+      // journal through migration. The next normal v2 open can enable WAL.
+      if (intent === "open" && version !== 1) db.exec("PRAGMA journal_mode=WAL;");
       db.exec("PRAGMA synchronous=FULL;");
       if (version === 0) snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
       if (version !== 2) {
@@ -554,11 +587,17 @@ export async function openLocalLibrary(
     }
     function pendingCopies() {
       if (!hasCopyQueue(db)) return [];
-      return db
-        .prepare(
-          "SELECT id, count(*) AS pages FROM copy_queue GROUP BY id COLLATE BINARY ORDER BY min(rowid)",
-        )
-        .all();
+      // A damaged ID must never be returned as a valid prefix to a worker.
+      const jobs = db.prepare(`
+        SELECT ${checkedText("q.id")} AS id, count(*) AS pages
+        FROM copy_queue AS q GROUP BY q.id COLLATE BINARY ORDER BY min(q.rowid)
+      `);
+      const pending = [];
+      for (const job of jobs.iterate()) {
+        if (typeof job.id !== "string") throw Error("Invalid queued copy.");
+        pending.push(job);
+      }
+      return pending;
     }
     // The scan happens outside SQLite's write lock. Check file identities
     // and the source root just before committing either a job or a batch.
@@ -638,22 +677,62 @@ export async function openLocalLibrary(
       progress?: (done: number) => void,
       pollStop?: () => void,
     ) {
+      signal?.throwIfAborted();
+      if (!id || id.length > maxCatalogText || id.includes("\0") || /[\uD800-\uDFFF]/u.test(id))
+        throw Error("Invalid queued copy.");
       await connectedSource();
       if (!hasCopyQueue(db)) throw Error("Unknown or completed copy.");
-      const rows = db
-        .prepare(
-          "SELECT name,digest,prior FROM copy_queue WHERE id=? COLLATE BINARY ORDER BY rowid LIMIT 4097",
+      // Validate the whole plan before touching any input. A superseded prior
+      // is valid only when it still identifies this exact path. Use zero for
+      // a broken revision so NULL can retain its meaning of no prior image.
+      const rows = db.prepare(`
+        SELECT ${checkedText("q.id")} IS NOT NULL AS validId, ${checkedText("q.name")} AS name,
+          ${checkedText("q.digest", 128)} AS digest,
+          CASE WHEN q.prior IS NULL THEN NULL
+            WHEN q.prior BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+              AND ${checkedText("q.name")} = ${checkedText("h.name")} COLLATE BINARY
+              THEN q.prior ELSE 0 END AS prior
+        FROM copy_queue AS q LEFT JOIN history AS h ON h.revision=q.prior
+        WHERE q.id=? COLLATE BINARY ORDER BY q.rowid LIMIT 4097
+      `);
+      const expected = new Map<string, { digest: string; prior: number | null }>();
+      for (const row of rows.iterate(id)) {
+        const { name, digest, prior } = row;
+        if (
+          !row.validId ||
+          expected.size >= 4096 ||
+          !relativeFilename(name) ||
+          expected.has(name) ||
+          typeof digest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(digest) ||
+          (prior !== null && (typeof prior !== "number" || prior < 1))
         )
-        .all(id);
-      if (!rows.length) throw Error("Unknown or completed copy.");
-      if (rows.length > 4096) throw Error("Invalid queued copy.");
-      const expected = new Map(
-        rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
-      );
+          throw Error("Invalid queued copy.");
+        expected.set(name, { digest, prior });
+      }
+      if (!expected.size) throw Error("Unknown or completed copy.");
+      // A replacement plan can have the same job key and page count.
+      // Compare ordered metadata again while holding the publication lock.
+      function checkPlan() {
+        const pages = expected.entries();
+        for (const row of rows.iterate(id)) {
+          const page = pages.next();
+          if (
+            page.done ||
+            !row.validId ||
+            row.name !== page.value[0] ||
+            row.digest !== page.value[1].digest ||
+            row.prior !== page.value[1].prior
+          )
+            throw Error("Queued copy changed. Review the current request.");
+        }
+        // A removed tail or cancelled job is caught by the DELETE count.
+      }
       try {
         return await importBatch([...expected.keys()], "copy", signal, progress, {
           id,
           expected,
+          checkPlan,
           pollStop,
         });
       } catch (error) {
@@ -681,6 +760,7 @@ export async function openLocalLibrary(
         | {
             id: string;
             expected: Map<string, { digest: unknown; prior: unknown }>;
+            checkPlan: () => void;
             pollStop?: () => void;
           },
     ) {
@@ -706,7 +786,20 @@ export async function openLocalLibrary(
         const digest = sha(bytes);
         if (queued && queued.expected.get(name)?.digest !== digest)
           throw Error("Queued image changed. Restore the original or queue a new copy.");
-        if (mode === "copy" && !managed.has(digest))
+        // Reference scans keep unchanged managed revisions. Verify their
+        // object too, rebuilding only a missing file from matching bytes.
+        const prior = request === "watch" && mode === "reference" ? latest.get(name) : undefined;
+        const retained = prior?.mode === "copy" && prior.digest === digest;
+        if (retained) {
+          checkObjectRoot();
+          if (
+            prior.bytes !== bytes.length ||
+            prior.width !== dimensions.width ||
+            prior.height !== dimensions.height
+          )
+            throw Error("Catalog metadata does not match the image.");
+        }
+        if ((mode === "copy" || retained) && !managed.has(digest))
           managed.set(digest, await persist(objects, digest, bytes, checkObjectRoot, signal));
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
         if (progress) ignoreObserverRejection(progress(pending.length));
@@ -727,6 +820,7 @@ export async function openLocalLibrary(
         signal?.throwIfAborted();
         checkBinding(db, key);
         // A cancelled or competing worker cannot publish stale results.
+        queued?.checkPlan();
         if (queued && cancelCopy(queued.id) !== names.length)
           throw Error("Queued copy was cancelled or completed elsewhere.");
         let saved = 0;
@@ -755,7 +849,7 @@ export async function openLocalLibrary(
             throw Error("Stored object changed during import. Retry the batch.");
         }
         checkSourceSnapshot(source, scanned);
-        if (mode === "copy") checkObjectRoot();
+        if (mode === "copy" || managed.size) checkObjectRoot();
         if (!sameIdentity(catalogFile, lstatSync(catalog)))
           throw Error("Catalog file changed. Reopen the catalog.");
         queued?.pollStop?.();
@@ -835,15 +929,39 @@ export async function openLocalLibrary(
         signal?.throwIfAborted();
         checkDestination();
       }
+      function checkSidecars(file: string) {
+        for (const suffix of ["-journal", "-wal", "-shm"]) {
+          if (lstatSync(file + suffix, { throwIfNoEntry: false }))
+            throw Error("Snapshot recovery file already exists.");
+        }
+      }
       check();
+      const reserved = await open(stage, "wx", 0o600);
+      const owner = await reserved.stat().finally(() => reserved.close());
+      function checkStage() {
+        check();
+        const file = lstatSync(stage);
+        if (!file.isFile() || file.nlink !== 1 || !sameIdentity(owner, file))
+          throw Error("Staged catalog changed.");
+        checkSidecars(stage);
+        return file;
+      }
+      checkStage();
       await backup(db, stage, { progress: check });
-      check();
-      const staged = await lstat(stage);
-      if (!staged.isFile()) throw Error("Invalid snapshot catalog.");
+      checkStage();
+      // Backup includes committed WAL frames but inherits the WAL header.
+      // Only the staged copy should open without creating -wal and -shm
+      // files on read-only media. Keep the live catalog in its original mode.
+      const standalone = new DatabaseSync(pathToFileURL(stage).href + "?mode=rw");
+      try {
+        if (standalone.prepare("PRAGMA journal_mode=DELETE").get()?.journal_mode !== "delete")
+          throw Error("Could not prepare a standalone snapshot.");
+      } finally {
+        standalone.close();
+      }
+      const staged = checkStage();
       const catalogDigest = await hashCatalog(stage, signal);
-      // SQLite backup is self-contained, including committed WAL frames.
-      // Verify just that image. An ordinary read-only WAL connection can
-      // create orphaned .pending.sqlite-shm and .pending.sqlite-wal files.
+      if (!sameFile(staged, checkStage())) throw Error("Staged catalog changed.");
       const copied = new DatabaseSync(pathToFileURL(stage).href + "?immutable=1", {
         readOnly: true,
       });
@@ -862,20 +980,23 @@ export async function openLocalLibrary(
         if (expectedVersion === 2) checkBinding(copied, binding);
         checkHistory(copied);
         queued = await snapshotQueueSize(copied, signal);
-        // Walk frozen history, including superseded revisions.
-        for (const row of snapshotHistory(copied)) {
+        // Reject malformed metadata anywhere in the frozen catalog before
+        // creating the first object. Stream both passes in revision order.
+        ({ revisions, references } = await validateSnapshotHistory(copied, signal));
+        const rows = copied.prepare(
+          "SELECT mode, digest, bytes, width, height FROM history ORDER BY revision",
+        );
+        let scanned = 0;
+        for (const row of rows.iterate()) {
           signal?.throwIfAborted();
           // References and repeated digests can skip all file I/O.
-          if (revisions && revisions % 512 === 0) {
+          if (++scanned % 512 === 0) {
             await setImmediate(undefined, { signal });
             check();
           }
-          const { mode, digest } = row;
-          revisions++;
-          if (mode === "reference") {
-            references++;
-            continue;
-          }
+          if (row.mode === "reference") continue;
+          const { digest } = row;
+          if (typeof digest !== "string") throw Error("Invalid snapshot revision.");
           const shape = JSON.stringify([row.bytes, row.width, row.height]);
           const existing = saved.get(digest);
           if (existing) {
@@ -912,12 +1033,8 @@ export async function openLocalLibrary(
       // Publication is last. Never overwrite a destination or sweep a
       // partial directory which could have changed ownership.
       const published = join(directory, "catalog.sqlite");
-      for (const file of [stage, published]) {
-        for (const suffix of ["-journal", "-wal", "-shm"]) {
-          if (lstatSync(file + suffix, { throwIfNoEntry: false }))
-            throw Error("Snapshot recovery file already exists.");
-        }
-      }
+      checkSidecars(stage);
+      checkSidecars(published);
       await link(stage, published);
       // A second process may have replaced the staging name while the
       // hard link was in flight. Only retire our own link.
@@ -1079,12 +1196,7 @@ export async function verifyRecoverySnapshot(
     if (version === 2) checkBinding(db);
     else if (version !== 1) throw Error("Unsupported snapshot version.");
     checkHistory(db);
-    let revisions = 0,
-      references = 0;
-    for (const row of snapshotHistory(db)) {
-      if (row.mode === "reference") references++;
-      if (++revisions % 512 === 0) await setImmediate(undefined, { signal });
-    }
+    const { revisions, references } = await validateSnapshotHistory(db, signal);
     const queued = await snapshotQueueSize(db, signal);
     const files = new Map<string, Stats>();
     const report = await verifyManaged(db, objects, checkRoots, signal, onVerified, files);

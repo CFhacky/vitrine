@@ -1,3 +1,4 @@
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Button } from "@/components/cabinet/button";
 import { KEY_GUIDE } from "@/lib/keys";
@@ -14,9 +15,9 @@ export function KeysSheet({ open, onClose }: { open: boolean; onClose: () => voi
     >
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-ink/80" />
-        <Dialog.Content
+        <Dialog.Content {...dialogFocus}
           {...focus}
-          className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[85dvh] w-full max-w-3xl flex-col gap-4 overflow-hidden rounded-t-lg border border-line bg-surface p-4 md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-lg md:p-6"
+          className="fixed inset-x-0 bottom-0 z-50 mx-auto flex max-h-[85dvh] w-full max-w-3xl flex-col gap-4 overflow-auto rounded-t-lg border border-line bg-surface p-4 md:inset-y-auto md:top-1/2 md:-translate-y-1/2 md:rounded-lg md:p-6"
           onKeyDown={(event) => {
             if (event.key === "?" || event.key === "F1") {
               event.preventDefault();
@@ -34,14 +35,14 @@ export function KeysSheet({ open, onClose }: { open: boolean; onClose: () => voi
             Use Command instead of Ctrl on Mac. Reader shortcuts follow your reading direction.
           </Dialog.Description>
           <ul
-            className="grid gap-x-8 overflow-y-auto sm:grid-cols-2"
+            className="grid min-h-[min(10rem,55dvh)] gap-x-8 overflow-y-auto sm:grid-cols-2"
             tabIndex={0}
             aria-label="Keyboard shortcuts"
           >
             {KEY_GUIDE.map((item) => (
               <li
                 key={item.id}
-                className="flex items-baseline justify-between gap-3 border-b border-line py-2"
+                className="flex flex-wrap items-baseline justify-between gap-3 border-b border-line py-2"
               >
                 <span className="text-sm">{item.label}</span>
                 <kbd className="shrink-0 text-sm text-brass">{item.keys}</kbd>

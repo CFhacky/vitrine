@@ -400,3 +400,60 @@ for (const alias of [true, false]) {
     }
   });
 }
+
+test("a reference scan repairs a missing unchanged copy but preserves a damaged object", async (t) => {
+  const { output, source, bytes, errors, reports } = await fixture(t);
+  const file = join(source, "page.png");
+  await writeFile(file, bytes);
+  const catalog = await openLocalLibrary(output, source);
+  t.after(() => catalog.close());
+  await catalog.ingest(["page.png"], "copy");
+  const original = catalog.list();
+  const object = join(output, "objects", String(original[0].digest));
+  await unlink(object);
+  const watcher = await watchFolder(
+    output,
+    source,
+    "reference",
+    (report) => reports.push(report),
+    (error) => errors.push(error),
+  );
+  try {
+    await watcher.rescan();
+    assert.deepEqual(reports.at(-1), { saved: 0, missing: [], failed: [] });
+    assert.deepEqual(catalog.list(), original);
+    assert.deepEqual(await catalog.read(1), bytes);
+
+    const damaged = Buffer.from(bytes);
+    damaged[damaged.length - 1] ^= 1;
+    await writeFile(object, damaged);
+    await watcher.rescan();
+    assert.deepEqual(reports.at(-1), { saved: 0, missing: [], failed: ["page.png"] });
+    assert.deepEqual(await fs.readFile(object), damaged);
+    assert.deepEqual(catalog.list(), original);
+
+    await unlink(object);
+    await watcher.rescan();
+    assert.deepEqual(reports.at(-1), { saved: 0, missing: [], failed: [] });
+    assert.deepEqual(errors, []);
+  } finally {
+    await watcher.close();
+  }
+  // Different bytes are a new reference. They cannot replace the old copy.
+  const changed = Buffer.concat([bytes, Buffer.from("new")]);
+  await writeFile(file, changed);
+  assert.equal(
+    await catalog.reconcileImage("page.png", "reference", new AbortController().signal),
+    1,
+  );
+  assert.equal(catalog.list()[0].mode, "reference");
+  assert.deepEqual(await catalog.read(2), changed);
+  await rename(source, source + "-away");
+  const offline = await openLocalLibrary(output);
+  try {
+    assert.equal(offline.list()[0].revision, 2);
+    assert.deepEqual(await offline.read(1), bytes);
+  } finally {
+    offline.close();
+  }
+});

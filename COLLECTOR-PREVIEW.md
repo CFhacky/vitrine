@@ -162,7 +162,7 @@ In **Studio**, choose **Check pages** and **Run review**. A print preset also le
 
 Review counts exclude generated text sheets. Page numbers follow export order, so a front page moves the first artwork to page 2. Inspect the original before acting on a colour, transparency, contrast or possible blank-page warning. For duplex printing, check the first two exported sheets for alternating gutters.
 
-In a linked edition comparison, choose **Find similar pages** to search the second chapter for layouts resembling the first image. Review up to five suggestions. A smaller distance indicates a closer layout. Similar borders and panels can produce incorrect matches. Choose a suggestion to move the comparison without changing reading history. No match index is retained.
+In a linked edition comparison, choose **Find similar pages** to search the second chapter for layouts resembling the first image. Review up to five suggestions. A smaller distance indicates a closer layout. Similar borders and panels can produce incorrect matches. Choose a suggestion to move the comparison without changing reading history. While you compare the same chapter, Vitrine keeps small layout samples for up to 512 pages in memory to speed up repeated searches. Repairing a page or undoing a repair clears the affected suggestions. Closing the comparison discards the index. Nothing is written to your collection.
 
 PDF progress can be cancelled during page preparation. Wait for the current operation to finish. Once the file is handed off to the browser, use the browser download controls.
 
@@ -170,7 +170,7 @@ PDF progress can be cancelled during page preparation. Wait for the current oper
 
 Use current desktop Chrome for the preview. Firefox has partial fixture coverage only. **Avoid WebKit for collection work.** Automated retests passed OCR, highlights and original PDF downloads after fixes. Long-term storage and device testing are still incomplete. Do not use a private browsing window for persistent storage. This preview does not migrate your old cabinet automatically.
 
-If **Library unavailable** appears, editing has stopped. Close other Vitrine tabs and follow the warning. If a newer version is required, open that version before continuing. Otherwise check site storage and permissions, then choose **Reload Vitrine**. Keep site data intact.
+If **Library unavailable** appears, editing has stopped. Close other Vitrine tabs and follow the warning. If a newer version is required, open that version before continuing. Otherwise check site storage and permissions, then choose **Reload Vitrine**. Keep site data intact. If the restore checkpoint is unreadable, leave that profile untouched and try a verified backup in another empty profile.
 
 During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.
 
@@ -224,9 +224,9 @@ Page turns merge changes already saved by another tab, including bookmarks, expo
 
 If a progress save fails, the reader warns you above the page controls. After freeing space and turning a page, wait for **Reading progress saved** before reloading. The offline desktop catalog and renderer remain test prototypes.
 
-## If a backup stops during an import
+## If a backup stops because something changed
 
-Moving a page out of **Held for review** can change two storage records while a backup is being prepared. If Vitrine reports a change, let edits finish in every tab and try the download again. No partial file is offered. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
+Vitrine can stop a backup if you move a page out of **Held for review**, change reader settings or edit the import queue while it prepares the file. No partial file is offered. Let edits finish in every Vitrine tab, then try the download again. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
 
 ## Browser recovery drills and the offline reader
 
@@ -246,6 +246,8 @@ The Electron check runs offscreen on Linux. It does not install a desktop app, t
 Press **?** to open keyboard help. Escape returns to reading. For a tall page, choose **Fit width** and use Shift with Up or Down to pan. **Fit page** shows the whole page again. The next page starts at the top. Changing the fit keeps the original pixels.
 
 The experimental Electron host saves the last successfully displayed managed page in a local marker beside the catalog. Adding earlier pages keeps the same destination. If the catalog or page was replaced, or the marker cannot be read, the preview warns you and allows reading from the beginning without updating the marker. Damaged copies and disconnected references do not advance progress. The marker is specific to this catalog and is outside browser backups. The fixture exercises these paths with synthetic inputs.
+
+The first save creates an empty `.vitrine-resume-v1.lock` file beside the marker. Leave it in place. Two cooperating hosts use it to prevent a late save from overwriting another window’s progress. If the preview reports a save problem, close the other window and reopen the book to check the position. A partial page turn cannot advance the bookmark.
 
 ## Which recovery copy to test
 
@@ -270,9 +272,11 @@ If space or a quota runs out, keep the original. Check the destination's free sp
 
 A process can exit just after creating `catalog.sqlite`, leaving both index names in the folder. Open only the folder through the host. Keep the staging file untouched until all workers have stopped and you have verified the copy. If the host reported a write or flush failure, retry even if the index is visible.
 
-For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. The host requires hard-link support. Windows, removable media and actual power failure remain untested.
+For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. If the snapshot reports a problem with the catalog version, source binding or queue, keep the original catalog and its source. Reopen the correct library and check the pending jobs. A disconnected reference still requires its original source even when the snapshot passes. The host requires hard-link support. Windows, removable media and actual power failure remain untested.
 
 ### Verify a detached desktop snapshot
+
+A newly created snapshot contains a standalone catalog. Verification can run on a read-only volume. The verifier rejects catalog paths or job keys over 128 KiB in SQLite storage, embedded null characters and invalid prior revisions. If verification fails, keep the source and the entire snapshot intact. Do not delete SQLite side files to make a check pass.
 
 Before opening the copy, keep the `catalogDigest` returned by `snapshot(parent)` somewhere separate. It identifies the exact catalog and its list of original image hashes. Move the whole folder together. With the source disconnected and all writers closed, run this command in the development checkout, supplying the folder and the saved digest.
 
@@ -284,8 +288,28 @@ Check for `"verified":true` and a zero exit status. The tool checks the closed c
 
 If the check fails, retain both copies. An opened catalog may have SQLite recovery files. Leave them intact. Retry on a fresh detached snapshot with its own saved digest. This check never opens the source drive, repairs images or runs pending jobs.
 
+**Which pages can I read offline?** The reader uses the latest revision of each path. A managed copy followed by a reference still requires the source, even if both revisions have identical bytes. Reversing that order gives the same counts, but the reader now opens the managed copy. Check the page itself before retiring the original. To keep a referenced page offline, reconnect the original source, explicitly import it as a copy in the working catalog and reopen the reader.
+
+Run `node --experimental-strip-types --test src/desktop/snapshot-counts.test.ts` to try both orders with synthetic pages. Each case includes one queued job with two pages.
+
 ### Practice a recovery across two filesystems
 
 Run `node --experimental-strip-types scripts/native-recovery.mjs FIRST SECOND` with two existing scratch folders on different filesystems that support hard links. The drill creates its own temporary subdirectories and synthetic pages. It removes the simulated original, rejects an incomplete transfer, checks the intact working copy before opening it, then reconnects the input and finishes the queued job. It verifies the separate backup again and removes the temporary folders.
 
 Keep an untouched, verified snapshot on another drive. Copy its entire directory to a fresh working folder and verify that folder against the same saved digest before opening it. An ordinary SQLite open can create files beside the catalog. If the copy fails verification, use a different empty working folder and keep the backup intact.
+
+## Repeat storage checks
+
+To test an isolated Playwright profile across 25 launches, run `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --cycles=24`. The first 12 edits add tags to 24 sample pages. The next 12 change individual notes. Every restart checks the original images and the edits, then verifies a full and incremental backup together. For a separate repair test use `--repair-cycles=12`. Both commands use temporary profiles and remove them afterward.
+
+## Check that a restored copy is independent
+
+In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
+
+The Linux Chromium result includes sampled browser process memory in KiB. The Firefox and WebKit runs check the same images without reporting process memory. This fixture covers loss of access after verification. Keep your own backup media connected during verification and keep your original files until you have checked the restored copy.
+
+## Check the first browser database
+
+Run `VITRINE_BROWSER=chromium node scripts/historical-profile.mjs` in a checkout containing the history of commit `307861a`. You can also pass a separate source checkout of that revision as the final argument. The script checks four original source files against their recorded digests and uses disposable profiles. Never supply a browser profile or a collection directory.
+
+The current reader displays the first two pages in sequence while keeping their stored order values of 40 and 41. The original client rewrites those values to 0 and 1 on startup. It runs only on a closed copy of the synthetic restore. On Linux WebKit, that old client lost immediate access to the image data after rewriting. The current reader recovered both copies on reopening. Preserve the original profile before trying another version. Use a verified backup and an empty profile for recovery.

@@ -1,10 +1,11 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { revealDialogFocus } from "./dialog-focus";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
 import type { Chapter, Series } from "@/lib/library";
 import type { SeriesRecords } from "@/lib/series-metadata";
+import { createVisualIndex } from "@/lib/visual-match";
 import { EditionLookup } from "./edition-lookup";
 import "./edition-comparison.css";
 
@@ -50,6 +51,14 @@ function Pair({ current, alternatives, records }: Props) {
   const other = alternatives.find((book) => book.shelfId === otherId);
   const left = current.chapters.find((ch) => ch.key === leftId);
   const right = other?.chapters.find((ch) => ch.key === rightId);
+  const visualIndex = useMemo(() => right && createVisualIndex(), [right]);
+  // A repair or undo keeps the page ID. Invalidate suggestions and any
+  // pending search when the images or their order change, but not when
+  // the reader merely selects another suggested page.
+  const candidateKey = useMemo(
+    () => JSON.stringify(right?.pieces.map(({ id, imageRevision }) => [id, imageRevision])),
+    [right],
+  );
   const first = left?.pieces[leftPage];
   const second = right?.pieces[rightPage];
   if (!other || !left || !right || !first || !second)
@@ -183,7 +192,8 @@ function Pair({ current, alternatives, records }: Props) {
         )}
       </div>
       <EditionLookup
-        key={JSON.stringify([first.id, other.shelfId, right.key])}
+        key={JSON.stringify([first.id, first.imageRevision, other.shelfId, right.key]) + candidateKey}
+        index={visualIndex}
         query={first.id}
         chapter={right}
         selected={rightPage}

@@ -1,7 +1,8 @@
+import { dialogFocus, revealDialogFocus } from "./dialog-focus";
 import { useModalFocus } from "./use-modal-focus";
 import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
-import { recoverInterruptedRestore, withImportAccess } from "@/lib/restore-recovery";
+import { recoverInterruptedRestore, withImportAccess, RestoreRecoveryError } from "@/lib/restore-recovery";
 import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
 import { waitingEntries, type WaitingImport } from "@/lib/waiting-imports";
 import { pagePlacements } from "@/lib/cabinet-audit";
@@ -42,7 +43,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { AppearancePicker, CoverGallery, ReadingSpotlight, type ShelfOrder } from "@/components/cabinet/collection";
 import { Button } from "@/components/cabinet/button";
@@ -322,16 +323,19 @@ function pieceMatchesQuery(piece: Piece, needle: string, shelfName: string): boo
     .includes(needle);
 }
 
-function StorageNotice() {
+function StorageNotice({ message }: { message?: string }) {
   const alert = useRef<HTMLDivElement>(null);
-  useEffect(() => { alert.current?.focus(); }, []);
+  useEffect(() => {
+    alert.current?.focus({ preventScroll: true });
+    alert.current?.scrollIntoView({ block: "start" });
+  }, []);
   return (
-    <main className="mx-auto max-w-xl space-y-5 p-5 wrap-anywhere">
+    <main className="mx-auto max-w-xl space-y-5 p-5 text-base wrap-anywhere">
       <div ref={alert} role="alert" tabIndex={-1} className="space-y-3">
         <h1 className="text-xl font-semibold">Library unavailable</h1>
         <p>{storageSession.aborted
           ? storageSession.reason.message
-          : "Vitrine could not open your library. Check browser storage and permissions."}</p>
+          : message ?? "Vitrine could not open your library. Check browser storage and permissions."}</p>
         <p>Editing is paused. Close other Vitrine tabs before reloading. Do not clear site data.</p>
       </div>
       <Button className="h-auto min-h-11 max-w-full py-2" onClick={() => location.reload()}>Reload Vitrine</Button>
@@ -359,7 +363,12 @@ export function CabinetApp() {
       }
     }).catch(error => {
       if (!active) return;
-      setMessage(errorMessage(error, "Could not check for an interrupted restore."));
+      // Browser quota messages can include private keys. Describe the
+      // recovery action without displaying any storage diagnostics.
+      setMessage(error instanceof DOMException && error.name === "QuotaExceededError"
+        ? "Storage quota exceeded. Free space without clearing Vitrine data, then reload."
+        : error instanceof RestoreRecoveryError ? error.message :
+        "Vitrine could not check for an interrupted restore. Check browser storage and permissions.");
       setState("failed");
     });
     return () => { active = false; };
@@ -369,8 +378,7 @@ export function CabinetApp() {
   if (storageSession.aborted || cabinet.error !== null || state === "unavailable")
     return <StorageNotice />;
   if (state === "checking") return <p role="status">Opening cabinet…</p>;
-  if (state === "failed") return <div role="alert">{message} Close other tabs, check storage and reload.
-    <button onClick={() => location.reload()}>Reload</button></div>;
+  if (state === "failed") return <StorageNotice message={message} />;
   return <>
     {message && <div role="status">{message} <button onClick={() => setMessage("")}>Dismiss</button></div>}
     <ReadyCabinet cabinet={cabinet} />
@@ -419,6 +427,31 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   const [waiting, setWaiting] = useState<WaitingImport[]>([]);
   const waitingRows = useMemo(() => waitingEntries(waiting), [waiting]);
   const queueCount = waiting.length;
+  const queueRegion = useRef<HTMLElement>(null);
+  const emptyNotice = useRef<HTMLParagraphElement>(null);
+  const [announceEmpty, setAnnounceEmpty] = useState(false);
+  const queueFocus = useRef<{ control: Element; row: HTMLElement; index: number } | null>(null);
+  useLayoutEffect(() => {
+    const before = queueFocus.current;
+    queueFocus.current = null;
+    if (!before) return;
+    if (before.control.isConnected) {
+      // A peer can reorder a focused button without firing a focus event.
+      // Leave ordinary refreshes alone so the user can still scroll away.
+      if (before.index !== Number(before.row.dataset.waitingRow) &&
+          before.control === document.activeElement)
+        before.control.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (document.activeElement !== document.body) return;
+    // The keyed row survives promotion, but its Move first button does not.
+    // If the entire request left, announce the next row without arming Remove.
+    const rows = queueRegion.current?.querySelectorAll<HTMLElement>("[data-waiting-row]");
+    const target = before.row.isConnected ? before.row :
+      rows?.[Math.min(before.index, waiting.length - 1)] ?? emptyNotice.current;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
+  }, [waiting]);
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
   const [remoteActive, setRemoteActive] = useState(false);
@@ -496,6 +529,11 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
 
   useEffect(() => {
     const unwatch = watchWaiting((rows, active) => {
+      const control = document.activeElement;
+      const row = control?.closest<HTMLElement>("[data-waiting-row]");
+      queueFocus.current = control && row && queueRegion.current?.contains(row)
+        ? { control, row, index: Number(row.dataset.waitingRow) } : null;
+      if (rows.length || queueFocus.current) setAnnounceEmpty(!rows.length);
       setWaiting(rows);
       setRemoteActive(active);
     }, () => toast.warning("Saved import queue unavailable."));
@@ -2321,7 +2359,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 inputMode="url"
                 className="h-11 min-w-0 sm:flex-1 rounded-md border border-muted bg-raised px-3 text-base text-fg placeholder:text-muted"
               />
-              <div className="flex items-center gap-1.5">
+              <div className="vt-range flex items-center gap-1.5" onFocusCapture={revealDialogFocus}>
                 <label className="sr-only" htmlFor="from-chapter">
                   From chapter
                 </label>
@@ -2349,7 +2387,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 />
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button type="submit" disabled={folderBusy} className="min-w-28">
+                <Button type="submit" disabled={folderBusy} className="min-w-[min(7rem,100%)]">
                   {importing ? <Loader2 className="size-4 motion-safe:animate-spin" /> : null}
                   {importing || remoteActive ? "Queue" : "Import"}
                 </Button>
@@ -2462,18 +2500,28 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
           </section>
         ) : null}
 
+        {!readingChapter && announceEmpty && !waiting.length && (
+          <p role="status" className="scroll-my-1" tabIndex={-1} ref={emptyNotice} onBlur={() => setAnnounceEmpty(false)}>
+            No waiting imports.
+          </p>
+        )}
         {!readingChapter && waiting.length > 0 && (
-          <section aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
+          <section ref={queueRegion} onFocusCapture={revealDialogFocus} aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
               {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}
             </div>
             {waitingRows.map(({job,key},i)=>(
-              <div key={key} className="flex flex-wrap items-center gap-2 py-1">
-                <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
-                <span>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
-                {i>0 && <Button tone="quiet" aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first",key).catch(queueError)}>Move first</Button>}
-                <Button tone="quiet" aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"remove",key).catch(queueError)}>Remove</Button>
+              <div key={key}
+                role="group" tabIndex={-1} data-waiting-row={i}
+                aria-labelledby={`waiting-item-${i} waiting-range-${i}`}
+                className="flex flex-wrap items-center gap-2 py-1 scroll-my-1 [&_button]:scroll-my-1 wrap-anywhere focus:outline-2 focus:outline-brass">
+                <span id={`waiting-item-${i}`} title={job.url} className="min-w-[min(3rem,100%)] flex-1 truncate">
+                  <span className="sr-only">Item {i+1} of {waiting.length}, </span>{job.url}
+                </span>
+                <span id={`waiting-range-${i}`}>{job.selected ? job.selected.length + " selected releases" : (job.from || "Start") + " to " + (job.to || "end")}</span>
+                {i>0 && <Button tone="quiet" aria-describedby={`waiting-range-${i}`} aria-label={"Move first, item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"first",key).catch(queueError)}>Move first</Button>}
+                <Button tone="quiet" aria-describedby={`waiting-range-${i}`} aria-label={"Remove item " + (i+1) + ", " + job.url} onClick={()=>void changeWaiting(job,"remove",key).catch(queueError)}>Remove</Button>
               </div>
             ))}
           </section>
@@ -3102,7 +3150,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       <Dialog.Root open={handoff !== null} onOpenChange={(open) => { if (!open) setHandoff(null); }}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-          <Dialog.Content {...handoffFocus} className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
+          <Dialog.Content {...dialogFocus} {...handoffFocus} className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-6 text-fg shadow-xl">
             <div className="mb-4 flex items-center justify-between">
               <Dialog.Title className="font-display text-lg font-semibold">Save to folder or ZIP</Dialog.Title>
               <Dialog.Close asChild>

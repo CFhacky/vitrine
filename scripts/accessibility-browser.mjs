@@ -8,6 +8,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
+import { checkDialogWrap } from "./dialog-wrap.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -355,6 +356,36 @@ async function run() {
       assert(returned, name + " did not cycle focus with " + key);
     }
   }
+  // Focus can remain in the foreground dialog while its first or last
+  // control is clipped by a scroll container after a narrow reflow.
+  const edges = new Map([
+    ["Keys", ["Close", "Keyboard shortcuts"]],
+    ["Read later", ["Close reading list", "Add chapter"]],
+    ["Export history", ["Close history", "Close history"]],
+    ["Series details", ["Close series details", "Cancel"]],
+    ["Save (1)", ["Close save dialog", "Pack CBZ"]],
+    ["Reading settings", ["Zoom out", "Done"]],
+    ["Inspect", ["Close", "Remove"]],
+  ]);
+  async function checkNarrowWrap(name, dialog) {
+    const pair = edges.get(name);
+    if (!pair) return;
+    const first = button(dialog, pair[0]);
+    const last = name === "Keys"
+      ? dialog.getByRole("list", { name: pair[1] })
+      : button(dialog, pair[1]);
+    const viewport = p.viewportSize();
+    await first.focus();
+    await p.setViewportSize({ width: 320, height: 240 });
+    await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    await p.evaluate(() => new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    ));
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), name + " overflows");
+    await checkDialogWrap(p, first, last);
+    await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+    await p.setViewportSize(viewport);
+  }
   async function modal(name, title) {
     const dialog = p.getByRole("dialog", { name: title, exact: true });
     await button(p, name).focus();
@@ -387,6 +418,7 @@ async function run() {
       name + " exceeds viewport",
     );
     await checkFocusCycle(name);
+    await checkNarrowWrap(name, dialog);
     await p.evaluate(() => {
       const clipboardData = new DataTransfer();
       clipboardData.setData("text/plain", "https://example.invalid/unrequested");
@@ -516,6 +548,7 @@ async function run() {
     assert.equal(await trim.inputValue(), "0");
   }
   await checkFocusCycle("Landscape settings");
+  await checkDialogWrap(p, zoomOut, button(options, "Done"));
   await p.setViewportSize({ width: 320, height: 480 });
   await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   assert(await options.evaluate((el) => el.scrollWidth <= el.clientWidth));

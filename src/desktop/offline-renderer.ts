@@ -40,8 +40,10 @@ export function createOfflineRenderer(canvas: HTMLCanvasElement, read: ReadPage)
   return {
     async show(ordinal: number) {
       if (disposed) throw Error("Offline renderer closed.");
-      if (!Number.isSafeInteger(ordinal) || ordinal < 1) throw Error("Invalid page number.");
+      // A rejected turn supersedes the last page too. Clear its pixels
+      // and prevent a pending decode from painting after the error.
       cancel();
+      if (!Number.isSafeInteger(ordinal) || ordinal < 1) throw Error("Invalid page number.");
       const task = new AbortController();
       active = task;
       // A new turn supersedes any queued turn. Serialize physical reads

@@ -28,6 +28,14 @@ try {
     `
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
+    import {getCabinetSnapshot, pieceBlob, replaceDamagedImage, undoImageReplacement} from "../src/lib/cabinet-store";
+    import {pageDigest} from "../src/lib/page-digest";
+    window.toggleBlank = async (id) => {
+      const page = getCabinetSnapshot().pieces.find(piece => piece.id === id);
+      if (page.imageRevision) return undoImageReplacement(page);
+      const blank = new File([pieceBlob("1-6-1")], "blank.png", {type:"image/png"});
+      await replaceDamagedImage(page, await pageDigest(pieceBlob(id)), blank);
+    };
     import {CabinetApp} from "../src/components/cabinet/app";
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
@@ -578,8 +586,48 @@ try {
   await restored.keyboard.press("Enter");
   assert.equal(await find.evaluate(el=>el===document.activeElement),true);
   await restored.setViewportSize({width:320,height:700});
+  // Repeat the same search without leaving the open comparison. Only
+  // the query needs another bitmap while the chapter is unchanged.
+  await restored.evaluate(() => {
+    const decode = window.createImageBitmap;
+    window.comparisonDecodes = 0;
+    window.createImageBitmap = (...args) => {
+      window.comparisonDecodes++;
+      return decode(...args);
+    };
+    window.finishComparisonProbe = () => {
+      window.createImageBitmap = decode;
+      return window.comparisonDecodes;
+    };
+  });
   await find.click();
   await matches.waitFor();
+  assert.equal(await restored.evaluate(() => window.finishComparisonProbe()), 1);
+  // Repair the best match while results are visible. IDs and dimensions
+  // stay unchanged. Undo during a held decode must also drop that search.
+  const repair = id => restored.evaluate(id => window.toggleBlank(id), id);
+  await repair("2-4-2");
+  await matches.waitFor({state:"hidden"});
+  await find.click();
+  await matches.waitFor();
+  assert.equal(await matches.getByRole("button", {name:/^Page 2 · distance/}).count(),0);
+  await holdLookup();
+  await repair("2-4-2");
+  await find.waitFor();
+  await releaseLookup();
+  assert.equal(await matches.count(),0);
+  await find.click();
+  await matches.waitFor();
+  assert.match(await rank.first().textContent(),/^Page 2 · distance/);
+  await repair("1-6-3");
+  await matches.waitFor({state:"hidden"});
+  await find.click();
+  await pair.getByText("Choose a more detailed page to compare.").waitFor();
+  await repair("1-6-3");
+  await find.click();
+  await matches.waitFor();
+  assert.match(await rank.first().textContent(),/^Page 2 · distance/);
+  console.log("PASS same-ID repairs and undo cleared stale suggestions and interrupted a pending match.");
   await choose("Second chapter",{index:2});
   await matches.waitFor({state:"hidden"});
   await choose("First page","0");

@@ -133,6 +133,9 @@
   .vt-chapter > button:nth-child(2) { display: grid; gap: .25rem; padding-inline: 0; justify-content: normal; }
 }
 @container library (width < 15rem) {
+  .vt-range { flex-direction: column; align-items: stretch; }
+  .vt-range input { width: 100%; scroll-margin-block: .25rem; }
+  .vt-range > span { display: none; }
   .vt-feature-copy { width: 75%; }
   .vt-cta { max-width: 100%; gap: .3rem; padding-inline: .4rem; overflow-wrap: anywhere; }
   .vt-gallery { grid-template-columns: minmax(0, 1fr); }

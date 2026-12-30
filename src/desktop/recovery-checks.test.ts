@@ -104,6 +104,12 @@ for (const [label, change] of [
   ["NUL in reference name", "UPDATE history SET name=name||char(0)||'x' WHERE mode='reference'"],
   ["NUL in managed digest", "UPDATE history SET digest=digest||char(0)||'x' WHERE mode='copy'"],
   ["NUL in storage mode", "UPDATE history SET mode=mode||char(0)||'x' WHERE mode='reference'"],
+  [
+    "overlong reference path",
+    "UPDATE history SET name=replace(hex(zeroblob(131072)), '00', 'a/')||'1.png' WHERE mode='reference'",
+  ],
+  ["overlong queue path", "UPDATE copy_queue SET name=hex(zeroblob(262144))||'.png'"],
+  ["overlong queue ID", "UPDATE copy_queue SET id=hex(zeroblob(262144))"],
   ["foreign prior", "UPDATE copy_queue SET prior=1"],
   ["missing prior", "UPDATE copy_queue SET prior=500"],
   ["invalid path", "UPDATE copy_queue SET name='../unknown.png'"],
@@ -183,4 +189,26 @@ test("offline queue validation yields and allows superseded prior revisions and 
     hook.mock.restore();
   }
   assert.equal((await verifyRecoverySnapshot(directory, catalogDigest)).queued, 4098);
+});
+
+test("large Unicode metadata survives detached verification without the original volume", async (t) => {
+  const { writer, root, input, dest } = await fixture(t);
+  await writer.ingest(["b.png"], "reference");
+  const name = ("絵".repeat(80) + "/").repeat(397) + "原稿📚.png";
+  assert.ok(Buffer.byteLength(name) > 65536 && name.length < 32767);
+  const catalog = new DatabaseSync(join(root, "catalog.sqlite"));
+  try {
+    catalog.prepare("UPDATE history SET name=? WHERE mode='reference'").run(name);
+    catalog.prepare("UPDATE copy_queue SET name=?, id='legacy'").run(name);
+  } finally {
+    catalog.close();
+  }
+  await rm(input, { recursive: true });
+  const { directory, catalogDigest } = await writer.snapshot(dest);
+  assert.deepEqual(await verifyRecoverySnapshot(directory, catalogDigest), {
+    revisions: 2,
+    references: 1,
+    queued: 1,
+    objects: 1,
+  });
 });

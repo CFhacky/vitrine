@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
+import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { partialChapterRestart } from "./queue-restart.mjs";
@@ -15,6 +16,7 @@ const [{ output }] = await build({
   define: { "process.env.NODE_ENV": JSON.stringify("production") },
   resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
   plugins: [
+    tailwind(),
     react(),
     pressureProbe,
     {
@@ -74,11 +76,12 @@ const discoveries = [];
 const downloads = [];
 const errors = [];
 // --queue-only omits the separate CDP renderer crash / restart suite.
+const focusOnly = process.argv.includes("--queue-focus");
 const queueOnly = process.argv.includes("--queue-only");
 const browser = await launchFixtureBrowser();
 const gate = Promise.withResolvers();
-try {
-  await queuePressure(browser, output.find((item) => item.type === "chunk").code, job(1), submit);
+async function run() {
+  if (!focusOnly) await queuePressure(browser, output.find((item) => item.type === "chunk").code, job(1), submit);
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
   context.on("page", (page) => page.on("pageerror", (err) => errors.push(err.message)));
@@ -97,6 +100,7 @@ try {
     await tab.goto(origin);
     if (damaged)
       await tab.evaluate((raw) => localStorage.setItem("vitrine-waiting-v1", raw), damaged);
+    await tab.addStyleTag({ content: output.find((item) => item.fileName.endsWith(".css")).source });
     await tab.addScriptTag({ content: output.find((item) => item.type === "chunk").code });
     if (reopening) await tab.getByRole("button", { name: "Add titles" }).click();
     await tab.locator("#page-url").waitFor();
@@ -112,6 +116,9 @@ try {
       row.url,
     );
   }
+  await checkQueueFocus(open, rows);
+  assert.deepEqual(errors, []);
+  if (focusOnly) return;
   // A damaged legacy queue must not choose the last of two different URLs.
   const damaged =
     '[{"url":"https://example.org/a","url":"https://example.org/private-fixture","from":"","to":""}]';
@@ -325,14 +332,89 @@ try {
   console.log(
     "PASS Stop cancels a stalled parallel chapter request even when the provider stays pending.",
   );
+}
+try {
+  await run();
 } finally {
   gate.resolve();
   await browser.close();
 }
 
-if (!queueOnly)
+if (!queueOnly && !focusOnly)
   await partialChapterRestart(
     output.find((item) => item.type === "chunk").code,
     [job(1), job(2)],
     submit,
   );
+
+
+// --queue-focus runs only these portable two-tab keyboard cases.
+async function checkQueueFocus(open, rows) {
+  const otherRange = { ...next, from: "7", to: "8" };
+  const seed = await open();
+  await seed.evaluate(
+    (jobs) => localStorage.setItem("vitrine-waiting-v1", JSON.stringify(jobs)),
+    [next, otherRange],
+  );
+  await seed.close();
+  const peer = await open();
+  const rival = await open();
+  await peer.setViewportSize({ width: 320, height: 240 });
+  await peer.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  const queue = (tab) => tab.getByRole("region", { name: "Waiting imports" });
+  const assertFocus = async (target) => {
+    await target.waitFor();
+    assert(
+      await target.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return el === document.activeElement && r.top >= 0 && r.bottom <= innerHeight &&
+          r.left >= 0 && r.right <= innerWidth;
+      }),
+      String(target) + " must be focused and visible",
+    );
+  };
+  await peer.locator("#from-chapter").press("Tab");
+  await assertFocus(peer.locator("#to-chapter"));
+  assert(await peer.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const move = (tab) => queue(tab).getByRole("button", { name: /^Move first, item 2,/ });
+  assert.equal(
+    await move(peer).evaluate(
+      (el) => document.getElementById(el.getAttribute("aria-describedby"))?.textContent,
+    ),
+    "7 to 8",
+  );
+  const firstRange = (tab) => queue(tab).getByRole("group", { name: /Item 1 of 2.*7 to 8/ });
+  const remove = (group) => group.getByRole("button", { name: /^Remove/ });
+  const secondRange = queue(peer).getByRole("group", { name: /Item 2 of 2.*7 to 8/ });
+  // The same Remove button can move completely outside a short viewport.
+  await move(peer).focus();
+  await peer.keyboard.press("Tab");
+  await assertFocus(remove(secondRange));
+  await move(rival).press("Enter");
+  await assertFocus(remove(firstRange(peer)));
+  await move(rival).press("Enter");
+  await assertFocus(remove(secondRange));
+  // The URL alone does not distinguish these requests. Promote the second
+  // range, then let the other tab remove the exact row that has focus.
+  await move(peer).press("Enter");
+  await assertFocus(firstRange(peer));
+  assert.deepEqual(await rows(peer), [otherRange, next]);
+  await peer.keyboard.press("Tab");
+  await assertFocus(remove(firstRange(peer)));
+  await remove(firstRange(rival)).press("Enter");
+  const remaining = (tab) => queue(tab).getByRole("group", { name: /Item 1 of 1.*4 to 5/ });
+  await assertFocus(remaining(peer));
+  await peer.keyboard.press("Enter");
+  assert.deepEqual(await rows(peer), [next]);
+  await remove(remaining(rival)).press("Enter");
+  await assertFocus(peer.getByRole("status").filter({ hasText: "No waiting imports." }));
+  assert.deepEqual(await rows(peer), []);
+  await peer.close();
+  await rival.close();
+  console.log(
+    "PASS 320 × 240 at 200% text, same-address range promotion, peer reorder, removal and empty queue focus.",
+  );
+}
