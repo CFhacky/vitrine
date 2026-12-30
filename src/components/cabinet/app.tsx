@@ -1,3 +1,4 @@
+import { pageDigest } from "@/lib/page-digest";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
 import { ReadView } from "./reader";
@@ -672,6 +673,7 @@ export function CabinetApp() {
       copy.set(bytes);
       const blob = new Blob([copy], { type: mime });
       const finalMime = mime;
+      const sourceDigest = await sha256Hex(bytes);
       const rawDims = imageDimensions(bytes);
       let width = rawDims?.width ?? 0;
       let height = rawDims?.height ?? 0;
@@ -693,6 +695,7 @@ export function CabinetApp() {
           width,
           height,
           mime: finalMime,
+          sourceDigest,
           blob,
           order: (chapNum ?? 0) * 100_000 + (pageNum ?? index + 1),
         };
@@ -723,7 +726,7 @@ export function CabinetApp() {
           await quarantine(creditReason(width, height, light, strip, brand), buildPieceInput());
           return;
         }
-        const sha = await sha256Hex(bytes);
+        const sha = sourceDigest;
         if (stopImport.current || signal.aborted) return;
         if (sha) {
           if (recurringCreditHashes.has(sha)) {
@@ -1211,6 +1214,7 @@ export function CabinetApp() {
           width: fitted.width,
           height: fitted.height,
           mime: fitted.mime,
+          sourceDigest: await pageDigest(file),
           blob: fitted.blob,
           order: index,
         });
@@ -1522,6 +1526,7 @@ export function CabinetApp() {
           height: stitched.height,
           mime: stitched.mime,
           originals: [{ ...top, blob: topBlob }, { ...bottom, blob: bottomBlob }],
+          sourceDigest: await pageDigest(stitched.blob),
           blob: stitched.blob,
           order: top.order,
         });

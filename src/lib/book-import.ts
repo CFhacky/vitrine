@@ -1,3 +1,4 @@
+import { pageDigest } from "./page-digest.ts";
 import type JSZip from "jszip";
 import type { PieceInput } from "./cabinet-store.ts";
 import { imageDimensions, sniffImageMime } from "./image-probe.ts";
@@ -178,7 +179,7 @@ export async function readBook(file: File): Promise<Book> {
     const leaf = folder.split("/").at(-1) || base;
     const label =
       chapterLabel(leaf) ??
-      (number && chapterLabel("Chapter " + number)) ??
+      (number ? chapterLabel("Chapter " + number) : null) ??
       (/^\d+(?:\.\d+)?$/.test(leaf)
         ? "Chapter " + leaf
         : folders.length === 1
@@ -221,6 +222,7 @@ export async function readBook(file: File): Promise<Book> {
       pages.push({
         title: label + " Page " + (index + 1),
         artist,
+        sourceDigest: await pageDigest(blob),
         notes: entry.name,
         sourcePage,
         imageUrl: sourcePage + "/" + encodeURIComponent(entry.name),

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { pageDigest } from "./page-digest.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import JSZip from "jszip";
@@ -35,6 +37,11 @@ test("Vitrine's own CBZ export imports original bytes and groups the correct pag
   const file = new File([archive], "demo.CBZ");
   assert.equal(isBookArchive(file), true);
   const book = await readBook(file);
+  for (const p of book.pages)
+    assert.equal(
+      p.sourceDigest,
+      createHash("sha256").update(png).digest("hex"),
+    );
   assert.equal(book.title, "Red & Ash");
   assert.equal(book.chapters, 2);
   assert.equal(book.pages[0].mime, "image/png");
@@ -100,4 +107,20 @@ test("bad checksums, paths, content, and oversized decoded images stop import", 
       /Unsafe|Unrecognized|oversized/,
     );
   }
+});
+test("flat book digest matches the original image, not the ZIP or filename", async () => {
+  const zip = new JSZip();
+  zip.file("single.png", png);
+  const blob = await zip.generateAsync({ type: "blob" });
+  const book = await readBook(new File([blob], "Unnumbered.zip"));
+  assert.equal(book.pages[0].title, "Chapter 1 Page 1");
+  assert.equal(
+    book.pages[0].sourceDigest,
+    createHash("sha256").update(png).digest("hex"),
+  );
+  assert.notEqual(book.pages[0].sourceDigest, await pageDigest(blob));
+  assert.equal(
+    await pageDigest(new Blob(["abc"])),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
 });

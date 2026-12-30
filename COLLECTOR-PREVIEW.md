@@ -14,13 +14,17 @@ This preview opens a separate browser origin. An empty collection on first launc
 4. Choose the database icon and download a backup. Select that file for verification. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
 5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. Choose a folder or smaller batches for large collections.
 
+## Check a collection
+
+Open the database icon and select **Verify cabinet**. The check reconciles visible pages, retained originals and hidden pages against recorded source inventories. It decodes stored images, compares available checksums, and flags stale bookmarks and repeated placements. Older images that predate checksums are counted separately. Verification makes no repairs and cannot establish what a remote source omitted.
+
 ## Collector tools
 
 Drop a CBZ or ZIP onto the library, or choose Files. Use one series per archive. The current limits are 256 MiB per book, 4,096 entries, 32 MiB and 48 megapixels per image. Studio lets you name a volume, add chapters, change order and save the assembly. Export a combined PDF with chapter bookmarks or use Save files to create a CBZ. In the reader, open Notebook to write and tag a note, jump to another page or export Markdown. Saved volumes and notes are included in the private cabinet backup.
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and four Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and five Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 

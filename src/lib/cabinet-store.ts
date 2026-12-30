@@ -25,6 +25,7 @@ export type Piece = {
   mime: string;
   bytes: number;
   order: number;
+  sourceDigest?: string;
   originals?: StoredPiece[];
 };
 
@@ -295,6 +296,7 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
     const piece: Piece = {
       id: crypto.randomUUID(),
       shelfId,
+      sourceDigest: input.sourceDigest,
       originals: input.originals,
       title: input.title.trim().slice(0, 140) || "Untitled",
       artist: input.artist.trim().slice(0, 120),

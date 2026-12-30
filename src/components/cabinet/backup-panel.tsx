@@ -1,3 +1,6 @@
+import { pageDigest } from "@/lib/page-digest";
+import { auditCabinet } from "@/lib/cabinet-audit";
+import { readProgress } from "@/lib/progress";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
 import { Database } from "lucide-react";
@@ -18,6 +21,42 @@ export function BackupPanel({disabled=false}: {disabled?: boolean}) {
    setBusy(true); setMessage("Checking cabinet…");
    try {await task()} catch(e){setMessage(e instanceof Error ? e.message : "Backup operation failed.")}
    finally {setBusy(false)}
+ }
+ const [issues,setIssues]=useState<ReturnType<typeof auditCabinet>>([]);
+ const [cancel] = useState(()=>({requested:false}));
+ async function verify(){
+   cancel.requested=false;
+   setIssues([]);
+   const {jobs,quarantine}=await readImportArchive();
+   const findings=auditCabinet({pages:cabinet.pieces,shelves:cabinet.shelves,jobs,held:quarantine,bookmarks:readProgress().bookmarks});
+   let legacy=0, checked=0;
+   const inputs = [
+     ...cabinet.pieces.map(p=>({...p, blob:pieceBlob(p.id)})),
+     ...quarantine.map(q=>q.input),
+   ];
+   for (let index=0; index<inputs.length; index++){
+     if(cancel.requested){ setMessage("Verification cancelled. No data changed."); return; }
+     const piece=inputs[index];
+     if(piece.originals) inputs.push(...piece.originals);
+     const where=(cabinet.shelves.find(s=>s.id===piece.shelfId)?.name ?? "Unknown shelf")+" / "+piece.title;
+     if(!piece.blob || !piece.blob.size) {
+       findings.push({severity:"error",detail:"Missing image: "+where}); continue;
+     }
+     if(!piece.sourceDigest) legacy++;
+     else if(await pageDigest(piece.blob)!==piece.sourceDigest)
+       findings.push({severity:"error",detail:"Checksum mismatch: "+where});
+     try {
+       const image=await createImageBitmap(piece.blob);
+       image.close();
+     } catch {
+       findings.push({severity:"error",detail:"Unreadable image: "+where});
+     }
+     checked++;
+     if(checked%10===0) setMessage("Checking image "+checked+" of "+inputs.length);
+   }
+   setIssues(findings);
+   setMessage("Checked "+cabinet.pieces.length+" pages and "+(inputs.length-cabinet.pieces.length)+
+     " held or original images. "+findings.length+" findings. "+legacy+" without an original checksum.");
  }
  async function backup(){
    const pages = cabinet.pieces.map(p=>{
@@ -69,6 +108,11 @@ export function BackupPanel({disabled=false}: {disabled?: boolean}) {
  <Dialog.Title className="font-display text-2xl">Cabinet backup</Dialog.Title>
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>
+ <Button disabled={busy} onClick={()=>void run(verify)}>Verify cabinet</Button>
+ {busy && message.startsWith("Checking image") && <Button tone="quiet" onClick={()=>{cancel.requested=true}}>Stop verification</Button>}
+ {issues.length>0 && <ol className="text-sm space-y-2">
+  {issues.map((issue,index)=><li key={index} className="break-words"><b>{issue.severity}</b> {issue.detail}</li>)}
+ </ol>}
  <Button disabled={busy} onClick={()=>void run(backup)}>Download backup</Button>
  <label>Verify a trusted backup
  <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{
