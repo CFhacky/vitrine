@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import {
   cp,
   mkdir,
@@ -11,8 +12,9 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { openLocalLibrary, verifyRecoverySnapshot } from "./local-library.ts";
@@ -92,6 +94,52 @@ test("detached verification rejects linked catalogs, object directories and leav
     await rename(away, path);
   }
   assert.equal((await verifyRecoverySnapshot(directory, catalogDigest)).objects, 1);
+});
+
+test("detached verification rejects a redirected parent of the selected snapshot", async (t) => {
+  const { home, dest, directory, catalogDigest } = await fixture(t);
+  const alias = join(home, "selected");
+  const alternate = join(home, "alternate");
+  const selected = join(alias, basename(directory));
+  await symlink(dest, alias, "junction");
+  await cp(dest, alternate, { recursive: true });
+  const objects = join(alternate, basename(directory), "objects");
+  await rm(join(objects, (await readdir(objects))[0]));
+  assert.equal((await verifyRecoverySnapshot(selected, catalogDigest)).objects, 1);
+  await assert.rejects(
+    verifyRecoverySnapshot(selected, catalogDigest, {
+      onVerified() {
+        fs.unlinkSync(alias);
+        fs.symlinkSync(alternate, alias, "junction");
+      },
+    }),
+    /Snapshot directory changed/,
+  );
+  await assert.rejects(verifyRecoverySnapshot(selected, catalogDigest), /missing/);
+});
+
+test("detached verification notices files added during the final object recheck", async (t) => {
+  const { directory, catalogDigest } = await fixture(t);
+  const objects = join(directory, "objects");
+  const file = join(objects, (await readdir(objects))[0]);
+  const extra = join(objects, "keep");
+  // Use a distinct initial timestamp even on coarse filesystems.
+  fs.utimesSync(objects, 1000000000, 1000000000);
+  const stat = fs.lstatSync;
+  const hook = t.mock.method(fs, "lstatSync", (...args: Parameters<typeof stat>) => {
+    const info = stat(...args);
+    if (args[0] === file) fs.writeFileSync(extra, "other writer", { flag: "wx" });
+    return info;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(verifyRecoverySnapshot(directory, catalogDigest), /Snapshot changed/);
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(extra, "utf8"), "other writer");
+  await assert.rejects(verifyRecoverySnapshot(directory, catalogDigest), /Unexpected files/);
 });
 
 for (const [label, change] of [

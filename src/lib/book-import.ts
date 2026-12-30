@@ -1,4 +1,4 @@
-import { pageDigest } from "./page-digest.ts";
+import { digestBytes } from "./page-digest.ts";
 import type JSZip from "jszip";
 import type { PieceInput } from "./cabinet-store.ts";
 import { imageDimensions, sniffImageMime } from "./image-probe.ts";
@@ -117,16 +117,20 @@ function checkSize(
     throw Error("Invalid or oversized image" + location);
 }
 
-export async function previewPage(
+function pageInput(
   bytes: Uint8Array<ArrayBuffer>,
   pageNumber?: number,
 ) {
   const location = pageNumber ? " at page " + pageNumber + "." : ".";
   const mime = sniffImageMime(bytes);
   if (!mime) throw Error("Unrecognized image" + location);
-  const blob = new Blob([bytes], { type: mime });
-  let size = imageDimensions(bytes);
+  const size = imageDimensions(bytes);
   if (size) checkSize(size, location);
+  const blob = new Blob([bytes], { type: mime });
+  return { mime, blob, size, location };
+}
+
+async function decodePage({ mime, blob, size, location }: ReturnType<typeof pageInput>) {
   if (typeof createImageBitmap === "function") {
     const bitmap = await createImageBitmap(blob).catch(() => {
       throw Error("Unreadable image" + location);
@@ -139,15 +143,25 @@ export async function previewPage(
   return { mime, blob, size };
 }
 
+export async function previewPage(
+  bytes: Uint8Array<ArrayBuffer>,
+  pageNumber?: number,
+) {
+  return decodePage(pageInput(bytes, pageNumber));
+}
+
 export async function validatePage(
   bytes: Uint8Array<ArrayBuffer>,
   pageNumber: number,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const page = await previewPage(bytes, pageNumber);
+  // Blob and Web Crypto snapshot the same byte range before the first
+  // await. Avoid a second page-sized arrayBuffer read of the new Blob.
+  const input = pageInput(bytes, pageNumber);
+  const sourceDigest = await digestBytes(bytes);
   signal?.throwIfAborted();
-  const sourceDigest = await pageDigest(page.blob);
+  const page = await decodePage(input);
   signal?.throwIfAborted();
   return { ...page, sourceDigest };
 }

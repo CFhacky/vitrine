@@ -63,6 +63,7 @@ async function submit(tab, row) {
   await tab.locator("#vt-import form button[type=submit]").click();
 }
 
+const bundle = output.find((item) => item.type === "chunk").code;
 const chapter = (n) => "https://example.org/comic/ash-chapter-" + n + "/";
 const job = (from, to = from) => ({ url: chapter(from), from: String(from), to: String(to) });
 const active = job(1, 2);
@@ -78,7 +79,7 @@ const queueOnly = process.argv.includes("--queue-only");
 const browser = await launchFixtureBrowser();
 const gate = Promise.withResolvers();
 try {
-  await queuePressure(browser, output.find((item) => item.type === "chunk").code, job(1), submit);
+  await queuePressure(browser, bundle, job(1), submit);
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
   context.on("page", (page) => page.on("pageerror", (err) => errors.push(err.message)));
@@ -92,12 +93,15 @@ try {
       ? route.fulfill({ body: '<!doctype html><div id="root"></div>', contentType: "text/html" })
       : route.abort(),
   );
+  await context.route(origin + "fixture.js", (route) =>
+    route.fulfill({ contentType: "text/javascript", body: bundle }),
+  );
   async function open(reopening = false, damaged) {
     const tab = await context.newPage();
     await tab.goto(origin);
     if (damaged)
       await tab.evaluate((raw) => localStorage.setItem("vitrine-waiting-v1", raw), damaged);
-    await tab.addScriptTag({ content: output.find((item) => item.type === "chunk").code });
+    await tab.addScriptTag({ url: origin + "fixture.js" });
     if (reopening) await tab.getByRole("button", { name: "Add titles" }).click();
     await tab.locator("#page-url").waitFor();
     return tab;
@@ -332,7 +336,7 @@ try {
 
 if (!queueOnly)
   await partialChapterRestart(
-    output.find((item) => item.type === "chunk").code,
+    bundle,
     [job(1), job(2)],
     submit,
   );

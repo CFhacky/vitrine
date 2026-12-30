@@ -1053,15 +1053,23 @@ export async function verifyRecoverySnapshot(
   const objectRoot = await lstat(objects, { bigint: true });
   if (!original.isFile() || !objectRoot.isDirectory()) throw Error("Invalid recovery folder.");
   function checkRoots() {
+    // Keep the original inventory stamp through the final per-file recheck.
+    const current = lstatSync(objects, { bigint: true });
     if (
-      !sameIdentity(objectRoot, lstatSync(objects, { bigint: true })) ||
+      !sameIdentity(objectRoot, current) ||
+      objectRoot.mtimeNs !== current.mtimeNs ||
+      objectRoot.ctimeNs !== current.ctimeNs ||
       !sameFile(original, lstatSync(catalog))
     )
       throw Error("Snapshot changed.");
   }
   function checkDetached() {
     checkRoots();
-    if (realpathSync.native(catalog) !== catalog || realpathSync.native(objects) !== objects)
+    if (
+      realpathSync.native(directory) !== root ||
+      realpathSync.native(catalog) !== catalog ||
+      realpathSync.native(objects) !== objects
+    )
       throw Error("Snapshot directory changed.");
     for (const suffix of ["-journal", "-wal", "-shm"])
       if (lstatSync(catalog + suffix, { throwIfNoEntry: false }))

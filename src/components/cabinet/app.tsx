@@ -758,8 +758,12 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     edgeDHashes: Map<string, { pieceId: string | null; chapterKey: string }>,
     recurringCreditHashes: Set<string>,
     recurringCreditDHashes: Set<string>,
-    signal: AbortSignal,
+    parentSignal: AbortSignal,
   ): Promise<{ saved: number; creditsDropped: number }> {
+    // A rejected write must also wake a reader waiting for network data.
+    // Limit that cancellation to this chapter, preserving waiting jobs.
+    const failedWrite = new AbortController();
+    const signal = AbortSignal.any([parentSignal, failedWrite.signal]);
     const chapNum = chapterNumber(page.pageUrl, page.title);
     const chapKey = chapterId(page.pageUrl, page.title) || page.pageUrl;
     const rowKey = `${shelfId}\n${chapKey}`;
@@ -790,6 +794,11 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     let pendingBatch: PieceInput[] = [];
     let flushChain: Promise<void> = Promise.resolve();
     let writeError: unknown;
+    const failWrite = (error: unknown) => {
+      if (failedWrite.signal.aborted) return;
+      writeError = error ?? new Error("Could not save chapter.");
+      failedWrite.abort();
+    };
     const edgeTasks = new Set<Promise<void>>();
 
     const setRowProgress = (done: number) => {
@@ -815,7 +824,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
         const saved = await addPiecesBatch(items);
         for (const piece of saved) existingImageUrls.add(piece.imageUrl);
         totalSaved += saved.length;
-      }).catch(error => { writeError = error; });
+      }).catch(failWrite);
     };
 
     const handleFrame = async (index: number, image: GatheredImage, bytes: Uint8Array, mime: string) => {
@@ -858,8 +867,13 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       };
 
       const quarantine = async (reason: string, input: PieceInput) => {
-        await addQuarantined(rowKey, reason, input);
-        existingImageUrls.add(input.imageUrl);
+        if (signal.aborted) return;
+        try {
+          await addQuarantined(rowKey, reason, input);
+          existingImageUrls.add(input.imageUrl);
+        } catch (error) {
+          failWrite(error);
+        }
       };
       const isEdge = index === 0 || index >= inventory.length - 4;
       if (isEdge) {
@@ -950,7 +964,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
 
     const enqueueFrame = (index: number, image: GatheredImage, bytes: Uint8Array, mime: string) => {
       const task = handleFrame(positions.get(image.url) ?? index, image, bytes, mime).catch((error) => {
-        if (error instanceof DOMException && error.name === "QuotaExceededError") writeError = error;
+        if (error instanceof DOMException && error.name === "QuotaExceededError") failWrite(error);
       });
       edgeTasks.add(task);
       void task.then(() => edgeTasks.delete(task));
@@ -1027,7 +1041,10 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       }
       await flushChain;
 
-      if (writeError) throw writeError;
+      if (failedWrite.signal.aborted) {
+        job.missing = job.expected.filter(url => !existingImageUrls.has(url));
+        throw writeError;
+      }
 
       return { saved: totalSaved, creditsDropped };
     } finally {

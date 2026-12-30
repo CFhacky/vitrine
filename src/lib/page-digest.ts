@@ -3,7 +3,7 @@ export async function pageDigest(blob: Blob): Promise<string> {
   return digestBytes(await blob.arrayBuffer());
 }
 
-async function digestBytes(bytes: ArrayBuffer): Promise<string> {
+export async function digestBytes(bytes: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<string> {
   const hash = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(hash), (byte) =>
     byte.toString(16).padStart(2, "0"),

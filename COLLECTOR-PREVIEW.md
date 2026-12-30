@@ -94,7 +94,7 @@ Run these from the repository root. Check spoken announcements separately with a
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
-For a slow connection test, run `VITRINE_BROWSER=chromium node scripts/queue-browser.mjs --stop-stream`. It holds the first database write, finishes the import, then interrupts a separate chapter in the middle of an image over loopback. The retry checks that ten saved pages survive and only four gaps are requested. Run `VITRINE_BROWSER=chromium node scripts/stream-frames-browser.mjs --stress` to check fragmented 12 MiB images, malformed lengths and cancellation. This second check also runs on Firefox and WebKit.
+For a slow connection test, run `VITRINE_BROWSER=chromium node scripts/queue-browser.mjs --stop-stream`. The test refuses two writes while the network is stalled. It checks that the second failure retains ten saved pages and that Retry requests only the other 50. In a separate chapter it stops a partial image over loopback, cancels four individual image responses and verifies that Retry requests only the four gaps. Run `VITRINE_BROWSER=chromium node scripts/stream-frames-browser.mjs --stress` to check fragmented 12 MiB images, malformed lengths and cancellation. This second check also runs on Firefox and WebKit.
 
 The stitch suite aborts an IndexedDB write and compares original hashes, then checks immediate undo and restoration after reload. The restore suite closes a tab at three write boundaries, preserves concurrent edits, and retries an interrupted rollback.
 
