@@ -1,6 +1,6 @@
 import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2 } from "lucide-react";
+import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2, Minus, Plus } from "lucide-react";
 import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
 import "./reader.css";
 
@@ -53,6 +53,8 @@ export function ReadView({
 }) {
   const key = "vitrine-reader:" + pieces[0]?.shelfId;
   const [prefs, setPrefs] = useState(() => loadOptions(key, rtl, fit));
+  const [zoom, setZoom] = useState(100);
+  const focalPoint = useRef<{ x: number; y: number } | null>(null);
   const [hidden, setHidden] = useState(false);
   const [settings, setSettings] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
@@ -71,6 +73,27 @@ export function ReadView({
     setPrefs(next);
     try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* Session-only preference. */ }
   }
+
+  // Keep the point under the centre of the reading area stable during magnification.
+  function magnify(target: number) {
+    const next = Math.max(100, Math.min(400, target));
+    const node = stage.current;
+    if (!node || next === zoom) return;
+    focalPoint.current = {
+      x: (node.scrollLeft + node.clientWidth / 2) / node.scrollWidth,
+      y: (node.scrollTop + node.clientHeight / 2) / node.scrollHeight,
+    };
+    setZoom(next);
+  }
+
+  useLayoutEffect(() => {
+    const node = stage.current;
+    const centre = focalPoint.current;
+    if (!node || !centre) return;
+    node.scrollLeft = centre.x * node.scrollWidth - node.clientWidth / 2;
+    node.scrollTop = centre.y * node.scrollHeight - node.clientHeight / 2;
+    focalPoint.current = null;
+  }, [zoom]);
 
   function jump(i: number) {
     const page = pieces[i];
@@ -130,7 +153,15 @@ export function ReadView({
       if (event.ctrlKey || event.altKey || event.metaKey) return;
       const k = event.key.toLowerCase();
       if (target instanceof HTMLButtonElement && (k === " " || k === "enter")) return;
-      if (k === "arrowleft") advance(prefs.rtl ? 1 : -1);
+      if (k === "=" || k === "+") magnify(zoom + 25);
+      else if (k === "-" || k === "_") magnify(zoom - 25);
+      else if (k === "0") magnify(100);
+      else if (zoom > 100 && event.shiftKey && k.startsWith("arrow")) {
+        const x = k === "arrowleft" ? -1 : k === "arrowright" ? 1 : 0;
+        const y = k === "arrowup" ? -1 : k === "arrowdown" ? 1 : 0;
+        stage.current?.scrollBy(x * 96, y * 96);
+      }
+      else if (k === "arrowleft") advance(prefs.rtl ? 1 : -1);
       else if (k === "arrowright") advance(prefs.rtl ? -1 : 1);
       else if (k === "s" || k === "d" || k === "pagedown" || k === "arrowdown") advance(1);
       else if (k === "w" || k === "a" || k === "pageup" || k === "arrowup") advance(-1);
@@ -149,6 +180,16 @@ export function ReadView({
   });
 
   if (!current) return null;
+  const zoomButtons = (
+    <div className="vr-zoom" role="group" aria-label="Page zoom">
+      <button type="button" aria-label="Zoom out" aria-keyshortcuts="-" title="Zoom out (-)"
+        disabled={zoom === 100} onClick={() => magnify(zoom - 25)}><Minus /></button>
+      <button type="button" aria-label="Reset zoom" aria-keyshortcuts="0" title="Reset zoom (0)"
+        onClick={() => magnify(100)}><span aria-live="polite">{zoom}%</span></button>
+      <button type="button" aria-label="Zoom in" aria-keyshortcuts="= Plus" title="Zoom in (+)"
+        disabled={zoom === 400} onClick={() => magnify(zoom + 25)}><Plus /></button>
+    </div>
+  );
   const area = scrolling ? pieces.map((_, i) => i) : group;
   const display = group.length === 2 ? (group[0]+1) + "–" + (group[1]+1) : String(index + 1);
   return (
@@ -156,6 +197,7 @@ export function ReadView({
       {!hidden && <header className="vr-tools">
         <button onClick={onBack} aria-label="Library" title="Library"><ArrowLeft /></button>
         <h2>{seriesName && <small>{seriesName}</small>}{chapterLabel}</h2>
+        {zoomButtons}
         <button onClick={onBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
         </button>
@@ -168,6 +210,7 @@ export function ReadView({
       </header>}
       {settings && <aside className="vr-options" aria-label="Reading settings">
         <strong>This series</strong>
+        <div className="vr-mobile-zoom"><span>Zoom</span>{zoomButtons}</div>
         <label>Layout <select aria-label="Layout" value={prefs.mode} onChange={e => change({ mode: e.target.value as Options["mode"] })}>
           <option value="single">Single page</option>
           <option value="spread">Facing pages</option>
@@ -180,6 +223,7 @@ export function ReadView({
         <label>Direction <select aria-label="Direction" value={prefs.rtl ? "rtl" : "ltr"} onChange={e => change({ rtl: e.target.value === "rtl" })}>
           <option value="rtl">Right to left</option><option value="ltr">Left to right</option>
         </select></label>
+        <p>Use + and - to zoom, 0 to reset and Shift with the arrow keys to pan.</p>
         <p>Tap the centre to hide or show controls. Swipe or use the arrow keys to turn pages. Use [ and ] for chapters.</p>
         <button onClick={() => setSettings(false)}>Done</button>
       </aside>}
@@ -205,7 +249,11 @@ export function ReadView({
           if (!scrolling && (x < .24 || x > .76)) advance((x < .24) === prefs.rtl ? 1 : -1);
           else toggle();
         }}>
-        <div className="vr-pages" data-fit={scrolling ? "scroll" : prefs.fit} data-rtl={prefs.rtl} data-pair={group.length === 2}>
+        <div className="vr-pages" style={{
+          width: zoom + "%",
+          height: scrolling ? "auto" : zoom + "%",
+          maxWidth: scrolling ? 1050 * zoom / 100 : undefined,
+        }} data-fit={scrolling ? "scroll" : prefs.fit} data-rtl={prefs.rtl} data-pair={group.length === 2}>
           {area.map(i => {
             const piece = pieces[i];
             return <img key={piece.id} src={pieceObjectUrl(piece.id) ?? undefined} alt={piece.title}

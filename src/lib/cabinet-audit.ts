@@ -2,7 +2,22 @@ import type { Piece, Shelf } from "./cabinet-store.ts";
 import { reconcileChapter, type ChapterJob, type HeldPage } from "./import-journal.ts";
 import { canonicalPage } from "./library.ts";
 
-export type AuditFinding = { severity: "error" | "warning"; detail: string };
+export type AuditFinding = {
+  severity: "error" | "warning";
+  detail: string;
+  /** For dispatch only. Do not display or log the original source URL. */
+  repairUrl?: string;
+};
+
+function canRepair(url: string) {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
 
 type Placement = Pick<Piece, "shelfId" | "title" | "sourcePage" | "imageUrl" | "originals">;
 
@@ -62,8 +77,14 @@ export function auditCabinet(input: {
     const label = (shelf ? shelf + " / " : "") + job.label + " — ";
     const images = sources.get(sourceKey(job.shelfId, job.url)) ?? new Set<string>();
     const verified = reconcileChapter(job, images);
-    if (verified.state === "incomplete") error(label + verified.reason);
-    else if (verified.state === "unverified") warn(label + "No source inventory. Completeness unknown.");
+    if (verified.state === "incomplete") {
+      const detail = label + verified.reason;
+      // Reconciliation uses the current cabinet, including quarantined and
+      // stitched originals, even when the journal still claims completion.
+      if (shelf !== undefined && canRepair(job.url)) {
+        findings.push({ severity: "error", detail, repairUrl: job.url });
+      } else error(detail);
+    } else if (verified.state === "unverified") warn(label + "No source inventory. Completeness unknown.");
     else if (job.state !== "complete" || job.missing.length) {
       warn(label + "All expected pages accounted for. Recheck the outstanding import record.");
     }

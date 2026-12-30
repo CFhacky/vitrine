@@ -208,6 +208,99 @@ try {
     await review.locator("summary").click();
     await review.getByRole("button", { name: "Restore", exact: true }).click();
     await waitForCounts("complete", 6, 0);
+    // Lose one stored page without touching the complete import journal.
+    // This exercises the cabinet verifier rather than an existing retry item.
+    const missingUrl = "https://example.org/ash/1.png";
+    const readPages = async (removeUrl = null) =>
+      page.evaluate(async (target) => {
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open("vitrine");
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        try {
+          return await new Promise((resolve, reject) => {
+            const tx = db.transaction(
+              "pieces",
+              target ? "readwrite" : "readonly",
+            );
+            const store = tx.objectStore("pieces");
+            const request = store.getAll();
+            request.onsuccess = () => {
+              if (!target) return;
+              const match = request.result.find(
+                (row) => row.imageUrl === target,
+              );
+              if (!match) return tx.abort();
+              store.delete(match.id);
+            };
+            tx.onabort = () => reject(tx.error ?? Error("Fixture page absent"));
+            tx.oncomplete = () =>
+              resolve(
+                Object.fromEntries(
+                  request.result.map((row) => [
+                    row.imageUrl,
+                    { id: row.id, digest: row.sourceDigest },
+                  ]),
+                ),
+              );
+          });
+        } finally {
+          db.close();
+        }
+      }, removeUrl);
+    const before = await readPages(missingUrl);
+    await waitForCounts("complete", 5, 0);
+    await page.reload();
+    const button = (name) => page.getByRole("button", { name, exact: true });
+    const verify = async () => {
+      await button("Cabinet backup").click();
+      await button("Verify cabinet").click();
+    };
+    await verify();
+    await button("Repair missing pages").click();
+    await waitForCounts("complete", 6, 0);
+    await page.reload();
+    const repaired = await readPages();
+    assert.deepEqual(requests.slice(2), [[missingUrl]]);
+    assert.deepEqual(Object.keys(repaired).sort(), Object.keys(before).sort());
+    for (const [url, original] of Object.entries(before)) {
+      assert.match(original.digest, /^[a-f0-9]{64}$/);
+      assert.equal(repaired[url].digest, original.digest);
+      if (url !== missingUrl) assert.equal(repaired[url].id, original.id);
+    }
+    await verify();
+    await page
+      .getByRole("dialog")
+      .getByRole("status")
+      .filter({ hasText: /\b0 findings\b/ })
+      .waitFor();
+    assert.equal(await button("Repair missing pages").count(), 0);
+    console.log(
+      "PASS",
+      fault,
+      "one missing page repaired, five unaffected IDs preserved, six verified checksums.",
+    );
+
+    await page.evaluate(() => {
+      localStorage.setItem("vitrine-waiting-v1",JSON.stringify([
+        {url:"https://example.org/comic/ash-chapter-1/",from:"1",to:"1"},
+        {url:"https://example.org/comic/ash-chapter-2/",from:"2",to:"3"},
+      ]));
+    });
+    await page.reload();
+    await button("Move first").click();
+    await page.reload();
+    const waiting = page.getByRole("region",{name:"Waiting imports"});
+    await waiting.waitFor();
+    assert.match(await waiting.innerText(),/ash-chapter-2[\s\S]*2 to 3[\s\S]*ash-chapter-1/);
+    await button("Remove").first().click();
+    await button("Resume queue").click();
+    await waiting.waitFor({state:"hidden"});
+    await page.waitForFunction(()=>localStorage.getItem("vitrine-waiting-v1")==="[]");
+    await page.waitForFunction(()=>document.body.textContent.includes("Import finished"));
+    assert.equal(requests.length,3);
+    console.log("PASS queued ranges, reorder, reload and resume without duplicate image requests.");
     assert.deepEqual(errors, []);
     await page.close();
     console.log(

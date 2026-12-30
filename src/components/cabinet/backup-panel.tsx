@@ -10,8 +10,11 @@ import { readImportArchive, replaceImportArchive } from "@/lib/import-journal";
 import { encodeBackup, decodeBackup, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
-const keys = ["vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
-export function BackupPanel({disabled=false}: {disabled?: boolean}) {
+const keys = ["vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
+export function BackupPanel({disabled=false, onRepair}: {
+ disabled?: boolean;
+ onRepair?: (url: string) => void;
+}) {
  const cabinet = useCabinet();
  const [copy,setCopy] = useState<CabinetCopy|null>(null);
  const [message,setMessage] = useState("");
@@ -97,7 +100,7 @@ export function BackupPanel({disabled=false}: {disabled?: boolean}) {
    location.reload();
  }
  return <Dialog.Root onOpenChange={open=>{
-   if(!open){setCopy(null);return}
+   if(!open){setCopy(null);setIssues([]);setMessage("");return}
    navigator.storage?.estimate?.().then(({usage,quota})=>{
      if(quota) setStorage(formatBytes(usage??0)+" used of "+formatBytes(quota)+" browser allowance");
    }).catch(()=>{});
@@ -111,7 +114,20 @@ export function BackupPanel({disabled=false}: {disabled?: boolean}) {
  <Button disabled={busy} onClick={()=>void run(verify)}>Verify cabinet</Button>
  {busy && message.startsWith("Checking image") && <Button tone="quiet" onClick={()=>{cancel.requested=true}}>Stop verification</Button>}
  {issues.length>0 && <ol className="text-sm space-y-2">
-  {issues.map((issue,index)=><li key={index} className="break-words"><b>{issue.severity}</b> {issue.detail}</li>)}
+  {issues.map(({severity,detail,repairUrl},index)=>(
+    <li key={index} className="break-words">
+      <b>{severity}</b> {detail}
+      {repairUrl && onRepair && (
+        <div className="mt-1">
+          <Dialog.Close asChild>
+            <Button tone="quiet" disabled={busy || disabled} onClick={()=>onRepair(repairUrl)}>
+              Repair missing pages
+            </Button>
+          </Dialog.Close>
+        </div>
+      )}
+    </li>
+  ))}
  </ol>}
  <Button disabled={busy} onClick={()=>void run(backup)}>Download backup</Button>
  <label>Verify a trusted backup

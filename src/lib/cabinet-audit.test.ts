@@ -56,3 +56,33 @@ test("unknown inventories and stale outstanding records produce warnings",()=>{
   data.jobs.push({...data.jobs[0],expected:[],label:"Chapter 13"});
   assert.deepEqual(auditCabinet(data).map(row=>row.severity),["warning","warning"]);
 });
+
+test("repair targets the original remote job only for an actual inventory gap", () => {
+  const data = cabinet();
+  data.jobs[0].url = source + "/#reader";
+  data.held = [];
+  data.bookmarks.push("stale");
+  const repairs = auditCabinet(data).filter(r => r.repairUrl);
+  assert.equal(repairs.length, 1);
+  assert.equal(repairs[0].repairUrl, data.jobs[0].url);
+  assert.ok(!repairs[0].detail.includes(source));
+  assert.equal(data.jobs[0].state, "complete");
+  data.pages.push(page("recovered", "3"));
+  assert.ok(auditCabinet(data).every(r => !r.repairUrl));
+});
+
+test("local, orphaned, unverified and stale records never offer remote repairs", () => {
+  const data = cabinet();
+  const job = data.jobs[0];
+  data.jobs = [
+    {...job, url:"file:///archive/book"},
+    {...job, url:"not-a-url"},
+    {...job, url:"https://person:secret@example.org/book"},
+    {...job, shelfId:"unknown"},
+    {...job, expected:[]},
+    {...job, state:"incomplete", missing:["3"]},
+  ];
+  const issues = auditCabinet(data);
+  assert.ok(issues.length >= 6);
+  assert.ok(issues.every(r => !r.repairUrl));
+});

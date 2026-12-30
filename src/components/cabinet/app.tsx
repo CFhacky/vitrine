@@ -1,3 +1,4 @@
+import { WAITING_KEY, readWaiting, enqueue, type WaitingImport } from "@/lib/waiting-imports";
 import { pageDigest } from "@/lib/page-digest";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
@@ -327,11 +328,29 @@ export function CabinetApp() {
   const [importDetail, setImportDetail] = useState("");
   const [activeChapters, setActiveChapters] = useState<Record<string, ActiveChapter>>({});
   const [failedChapters, setFailedChapters] = useState<FailedChapter[]>([]);
-  const [queueCount, setQueueCount] = useState(0);
+  const [waiting, setWaiting] = useState<WaitingImport[]>([]);
+  const queueCount = waiting.length;
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
   const activeUrl = useRef("");
-  const queuedUrls = useRef<string[]>([]);
+  const pending = useRef<WaitingImport[]>([]);
+  const paused = useRef(false);
+  function changeQueue(rows: WaitingImport[]) {
+    pending.current = rows;
+    setWaiting(rows);
+    try { localStorage.setItem(WAITING_KEY, JSON.stringify(rows)); }
+    catch { toast.warning("Queue changes only apply in this tab. Storage unavailable."); }
+  }
+  function resumeNext() {
+    if (busy.current || !pending.current.length) return;
+    const [job,...rest] = pending.current;
+    changeQueue(rest);
+    paused.current = false;
+    setShowImports(true);
+    setFromChapter(job.from);
+    setToChapter(job.to);
+    void runImport(job.url, undefined, false, job);
+  }
   const busy = useRef(false);
 
   // Library / chapter interaction state
@@ -373,6 +392,12 @@ export function CabinetApp() {
 
   useEffect(() => {
     void bootCabinet();
+    try {
+      const rows = readWaiting(localStorage.getItem(WAITING_KEY));
+      pending.current = rows;
+      paused.current = rows.length > 0;
+      setWaiting(rows);
+    } catch { toast.warning("Saved import queue unavailable."); }
     setFramed(window.parent !== window);
     try {
       localStorage.removeItem(DISMISSED_KEY);
@@ -872,7 +897,7 @@ export function CabinetApp() {
     }
   }
 
-  async function runImport(target = url, explicitQueue?: string[]) {
+  async function runImport(target = url, explicitQueue?: string[], repair = false, range?: WaitingImport) {
     const next = target.trim();
     if (!next && (!explicitQueue || explicitQueue.length === 0)) {
       toast.message("Paste a public chapter or gallery address first.");
@@ -882,11 +907,12 @@ export function CabinetApp() {
     }
 
     if (busy.current) {
-      if (next && activeUrl.current !== next && !queuedUrls.current.includes(next)) {
-        queuedUrls.current.push(next);
-        setQueueCount(queuedUrls.current.length);
-        toast.message(`Queued (${queuedUrls.current.length} waiting).`);
-      }
+      try {
+        const updated = enqueue(pending.current, {url:next,from:fromChapter,to:toChapter});
+        if (updated === pending.current) { toast.message("Already queued."); return; }
+        changeQueue(updated);
+        toast.message("Queued " + updated.length + " waiting.");
+      } catch(error) { toast.error(errorMessage(error, "Could not queue chapter.")); }
       return;
     }
 
@@ -919,8 +945,8 @@ export function CabinetApp() {
       } else {
         firstPage = await gatherPage({ data: { url: next } });
         if (stopImport.current || abortController.signal.aborted) return;
-        const fromNum = parseOptionalChapter(fromChapter);
-        const toNum = parseOptionalChapter(toChapter);
+        const fromNum = parseOptionalChapter(range?.from ?? fromChapter);
+        const toNum = parseOptionalChapter(range?.to ?? toChapter);
         queue = resolveImportQueue(firstPage, fromNum, toNum);
         if (queue.length === 0) {
           setImportStatus("Nothing in range");
@@ -935,6 +961,15 @@ export function CabinetApp() {
 
       const archive = await readImportArchive();
       const previous = new Map(archive.jobs.map(job => [canonicalPage(job.url), job]));
+      if (repair) {
+        const entry = previous.get(canonicalPage(next));
+        if (!entry || canonicalPage(seedPage.pageUrl) !== canonicalPage(next))
+          throw new Error("Repair stopped. Source or import record changed.");
+        const found = [...new Set(seedPage.images.filter(isChapterImage).map(img => img.url))];
+        if (found.length !== entry.expected.length || found.some((item,index) => item !== entry.expected[index]))
+          throw new Error("Repair stopped. Source page order or inventory changed.");
+        unmarkDismissed(entry.expected);
+      }
       const knownShelf = explicitQueue ? previous.get(canonicalPage(queue[0] ?? next))?.shelfId : undefined;
       const shelf = getCabinetSnapshot().shelves.find(s => s.id === knownShelf)
         ?? await ensureShelf(seriesTitle(seedPage.title || seedPage.host || "Series"));
@@ -1146,11 +1181,7 @@ export function CabinetApp() {
       activeUrl.current = "";
       setActiveChapters({});
       setImporting(false);
-      const upcoming = queuedUrls.current.shift();
-      setQueueCount(queuedUrls.current.length);
-      if (upcoming && !stopImport.current) {
-        void gatherRef.current(upcoming);
-      }
+      if (!paused.current && !stopImport.current) resumeNext();
     }
   }
 
@@ -1182,6 +1213,7 @@ export function CabinetApp() {
       } finally {
         busy.current = false;
         setImporting(false);
+        if (!paused.current && !stopImport.current) resumeNext();
       }
       files = files.filter(file => !isBookArchive(file));
       if (!files.length) return;
@@ -1884,7 +1916,11 @@ export function CabinetApp() {
                 <RotateCcw size={18} />
               </button>
             )}
-            <BackupPanel disabled={importing || stitching} />
+            <BackupPanel disabled={importing || stitching} onRepair={(target: string) => {
+              if (busy.current || !/^https?:\/\//i.test(target)) return;
+              setShowImports(true);
+              void runImport(target, [target], true);
+            }} />
             <button type="button" aria-label="Keys" title="Keyboard shortcuts" onClick={() => setKeysOpen(true)}>
               <Keyboard size={19}/>
             </button>
@@ -1957,8 +1993,7 @@ export function CabinetApp() {
                     onClick={() => {
                       stopImport.current = true;
                       importAbortRef.current?.abort();
-                      queuedUrls.current = [];
-                      setQueueCount(0);
+                      paused.current = true;
                       setImportStatus("Stopping…");
                     }}
                   >
@@ -1978,8 +2013,8 @@ export function CabinetApp() {
                         onClick={() => {
                           stopImport.current = true;
                           importAbortRef.current?.abort();
-                          queuedUrls.current = [];
-                          setQueueCount(0);
+                          changeQueue([]);
+                          paused.current = false;
                           setConfirmClearAll(false);
                           dismissedRef.current.clear();
                           undoStack.current = [];
@@ -2043,6 +2078,22 @@ export function CabinetApp() {
           </section>
         ) : null}
 
+        {!readingChapter && waiting.length > 0 && (
+          <section aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
+              {!importing && <Button onClick={resumeNext}>Resume queue</Button>}
+            </div>
+            {waiting.map((job,i)=>(
+              <div key={i} className="flex flex-wrap items-center gap-2 py-1">
+                <span title={job.url} className="min-w-0 flex-1 truncate">{job.url}</span>
+                <span>{job.from || "Start"} to {job.to || "end"}</span>
+                {i>0 && <Button tone="quiet" onClick={()=>changeQueue([job,...waiting.filter((_,n)=>n!==i)])}>Move first</Button>}
+                <Button tone="quiet" onClick={()=>changeQueue(waiting.filter((_,n)=>n!==i))}>Remove</Button>
+              </div>
+            ))}
+          </section>
+        )}
         {!readingChapter && !importing && failedChapters.length > 0 ? (
           <section aria-label="Incomplete imports" className="rounded-md border border-line bg-raised p-4">
             <h2 className="font-semibold">Incomplete imports ({failedChapters.length})</h2>

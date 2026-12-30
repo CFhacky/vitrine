@@ -16,7 +16,13 @@ This preview opens a separate browser origin. An empty collection on first launc
 
 ## Check a collection
 
-Open the database icon and select **Verify cabinet**. The check reconciles visible pages, retained originals and hidden pages against recorded source inventories. It decodes stored images, compares available checksums, and flags stale bookmarks and repeated placements. Older images that predate checksums are counted separately. Verification makes no repairs and cannot establish what a remote source omitted.
+Open the database icon and select **Verify cabinet**. The check reconciles visible pages, retained originals and hidden pages against recorded source inventories. It decodes stored images, compares available checksums, and flags stale bookmarks and repeated placements. Older images that predate checksums are counted separately. Verification itself makes no changes. If a previously indexed remote chapter has a missing page, choose Repair missing pages. Vitrine compares the source address and ordered image inventory before fetching missing images. A source change stops the repair. Existing corrupt files require separate recovery.
+
+## Waiting imports and reading
+
+Queue another chapter URL while a download runs. Each waiting entry keeps its own range. Move an entry first or remove it from the waiting list. Stop leaves waiting items paused. After reopening, select Resume queue to continue. A waiting entry leaves this list when it starts. Interrupting discovery before the source inventory is saved may require entering the active address again.
+
+Use + and - to zoom between 100% and 400%, 0 to reset and Shift with the arrow keys to pan. Smaller screens also expose zoom in Reading settings.
 
 ## Collector tools
 

@@ -157,6 +157,59 @@ try {
 
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
+  const zoomCheck = async (percent) => {
+    assert.equal(await button(p, "Reset zoom").textContent(), percent + "%");
+    assert.equal(await p.locator(".vr-tools").first().evaluate(el=>el.scrollWidth <= el.clientWidth), true);
+    const metrics = await p.locator(".vr-stage").evaluate(el => ({
+      overflow: el.scrollWidth > el.clientWidth,
+      scale: el.querySelector("img").getBoundingClientRect().width / el.clientWidth,
+      pan: el.scrollLeft,
+    }));
+    assert.equal(metrics.overflow, percent > 100);
+    return metrics;
+  };
+  await button(p, "Reading settings").click();
+  await button(p, "Zoom in").click();
+  const mobile = await zoomCheck(125);
+  assert.ok(mobile.scale > 1.2 && mobile.pan > 0);
+  await button(p, "Zoom out").click();
+  await zoomCheck(100);
+  await button(p, "Zoom in").click();
+  await button(p, "Reset zoom").click();
+  await zoomCheck(100);
+  await button(p, "Done").click();
+  await p.setViewportSize({ width:1280, height:844 });
+  await p.keyboard.press("=");
+  await p.keyboard.press("+");
+  const desktop = await zoomCheck(150);
+  await p.keyboard.press("Shift+ArrowRight");
+  assert.ok((await zoomCheck(150)).pan > desktop.pan);
+  await p.keyboard.press("-");
+  await zoomCheck(125);
+  await p.keyboard.press("0");
+  await zoomCheck(100);
+  await button(p, "Reading settings").click();
+  await p.getByLabel("Layout").selectOption("spread");
+  await button(p, "Done").click();
+  await button(p,"Next page").click();
+  await button(p,"Zoom in").click();
+  await zoomCheck(125);
+  assert.equal(await p.locator(".vr-pages img").count(),2);
+  await button(p,"Reset zoom").click();
+  await button(p,"Previous page").click();
+  await button(p,"Reading settings").click();
+  await p.getByLabel("Layout").selectOption("scroll");
+  await button(p, "Done").click();
+  await button(p,"Zoom in").click();
+  await button(p,"Zoom in").click();
+  await zoomCheck(150);
+  assert.equal(await p.locator(".vr-pages img").count(),6);
+  await button(p,"Reset zoom").click();
+  await button(p,"Reading settings").click();
+  await p.getByLabel("Layout").selectOption("single");
+  await button(p, "Done").click();
+  await p.setViewportSize({ width: 320, height: 700 });
+  console.log("PASS mobile zoom settings, desktop shortcuts and keyboard panning, facing and continuous zoom.");
   await button(p, "Notebook").click();
   await p.getByLabel("Page note").fill("Weathervane");
   await p.getByLabel("Tags", { exact: true }).fill("tower, Night, tower");
