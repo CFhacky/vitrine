@@ -97,7 +97,7 @@ test("an in-progress folder file aborts on disk failure without reporting comple
   assert.equal(aborted,4);
 });
 
-test("multi-part CRC reads stay bounded and produce the same classic ZIP bytes", async () => {
+test("bounded CRC reads preserve payloads and mark UTF-8 ZIP names as Unix files", async () => {
   const unit = 1024 * 1024;
   const bytes = new Uint8Array(2 * unit + 17);
   for (let i = 0; i < bytes.length; i++) bytes[i] = ((i * 13) ^ (i >>> 12)) & 255;
@@ -123,6 +123,19 @@ test("multi-part CRC reads stay bounded and produce the same classic ZIP bytes",
   assert.deepEqual(reads, [unit, unit, 17]);
   const zip = Buffer.from(await archive.arrayBuffer());
   assert.equal(zip.readUInt32LE(14), crc32(bytes));
+  // Info-ZIP recodes DOS names as OEM bytes even if the UTF-8 flag is set.
+  // Verify both creator and readable, non-executable file permissions, then
+  // normalize just those fields for the byte-for-byte historical comparison.
+  let central = zip.readUInt32LE(zip.length - 6);
+  for (const file of files) {
+    assert.equal(zip.readUInt32LE(central), 0x02014b50);
+    assert.equal(zip.readUInt16LE(central + 4), 0x0314);
+    assert.equal(zip.readUInt16LE(central + 8), 0x800);
+    assert.equal(zip.readUInt32LE(central + 38), 0o100644 * 65536);
+    zip[central + 5] = 0;
+    zip.writeUInt32LE(0, central + 38);
+    central += 46 + Buffer.byteLength(file.name);
+  }
   // Captured from the original whole-file implementation, including its
   // UTF-8 filename, empty entry, central directory and zero timestamps.
   assert.equal(createHash("sha256").update(zip).digest("hex"),

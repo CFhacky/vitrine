@@ -971,7 +971,9 @@ export async function savePageText(guard: Piece, pageText: PageText, signal?: Ab
       throw Error("This page already has PDF text.");
     if (JSON.stringify(row.pageText) !== JSON.stringify(guard.pageText))
       throw Error("Text changed during recognition. Reload to review the saved result.");
-    if (row.blob.size !== blob.size || row.blob.type !== blob.type)
+    // A title can change chapter membership or page order while OCR runs.
+    // Keep unrelated metadata from the current row.
+    if (row.title !== guard.title || row.blob.size !== blob.size || row.blob.type !== blob.type)
       throw Error("Page changed. Verify again before editing.");
     return {...row, blob, pageText};
   }, signal);

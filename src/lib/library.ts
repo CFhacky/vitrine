@@ -278,8 +278,12 @@ export function chapterFolder(number: number | null, label: string): string {
 }
 
 export function safeSegment(value: string): string {
-  const clean = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-"))
-    .slice(0, 64).join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
+  const characters = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-")).slice(0, 64);
+  // 64 supplementary letters can exceed a 255-byte directory entry.
+  // Reserve room for the optional .pdf suffix and keep code points intact.
+  const encoder = new TextEncoder();
+  while (encoder.encode(characters.join("")).length > 251) characters.pop();
+  const clean = characters.join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
   return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
 }
 

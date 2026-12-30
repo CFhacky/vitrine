@@ -128,6 +128,8 @@ try {
       assert.deepEqual(run("resume", source, nativeRoot), {
         state: "finished",
         saved: 6,
+        pendingJobs: 0,
+        pendingPages: 0,
         pending: 0,
       });
       // Recreate the v1 schema on this throwaway catalog. Confirm the

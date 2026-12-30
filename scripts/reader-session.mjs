@@ -5,18 +5,30 @@ import { copyFile, mkdir, opendir, realpath, writeFile } from "node:fs/promises"
 import { join, relative, sep, isAbsolute } from "node:path";
 import { verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 
-export async function prepareReaderSession(directory, digest, temp) {
-  const source = await realpath(directory);
-  const rel = relative(source, await realpath(temp));
+// Check the temporary volume before mkdtemp can alter the backup.
+export async function readerTemporaryRoot(directory, temp) {
+  const parent = await realpath(temp);
+  const rel = relative(await realpath(directory), parent);
   if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep))
     throw Error("Choose a separate temporary directory.");
-  const expected = await verifyRecoverySnapshot(source, digest);
+  return parent;
+}
+
+export async function prepareReaderSession(directory, digest, temp, signal) {
+  const source = await realpath(directory);
+  const parent = await readerTemporaryRoot(source, temp);
+  const expected = await verifyRecoverySnapshot(source, digest, { signal });
   if (!expected.objects) throw Error("This snapshot contains no managed pages.");
-  const session = join(temp, "recovered");
+  const session = join(parent, "recovered");
   const images = join(session, "objects");
   await mkdir(session, { mode: 0o700 });
   await mkdir(images, { mode: 0o700 });
-  const copy = (name) => copyFile(join(source, name), join(session, name), constants.COPYFILE_EXCL);
+  // An in-flight copy finishes before cleanup. Never start the next one
+  // after cancellation, including the catalog that makes a session usable.
+  function copy(name) {
+    signal?.throwIfAborted();
+    return copyFile(join(source, name), join(session, name), constants.COPYFILE_EXCL);
+  }
   // No extra files, bookmarks, journals or pending input names are imported.
   let remaining = expected.objects;
   for await (const entry of await opendir(join(source, "objects"))) {
@@ -26,6 +38,7 @@ export async function prepareReaderSession(directory, digest, temp) {
   }
   if (remaining) throw Error("Missing image.");
   await copy("catalog.sqlite");
-  await verifyRecoverySnapshot(session, digest);
-  await writeFile(join(temp, "catalog-digest"), digest, { flag: "wx", mode: 0o600 });
+  await verifyRecoverySnapshot(session, digest, { signal });
+  signal?.throwIfAborted();
+  await writeFile(join(parent, "catalog-digest"), digest, { flag: "wx", mode: 0o600 });
 }

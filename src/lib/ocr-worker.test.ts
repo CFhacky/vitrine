@@ -99,3 +99,51 @@ test("worker errors, unreadable messages and failed sends stop OCR without expos
     assert.equal(worker.onmessageerror, null);
   }
 });
+
+test("transfer only the prepared image and release the worker on a late crash or cancellation", async () => {
+  for (const phase of ["success", "error", "abort", "slice"]) {
+    const controller = new AbortController();
+    const source = new Uint8Array([10, 20, 30, 40]);
+    const image = phase === "slice" ? source.subarray(1, 3) : source;
+    let received: Uint8Array | undefined;
+    let stopped = 0;
+    const worker = {
+      onmessage: null as null | ((event: unknown) => void),
+      onerror: null as null | ((event: Event) => void),
+      postMessage(
+        message: { action: string; payload: { image?: Uint8Array } },
+        transfer: ArrayBuffer[] = [],
+      ) {
+        const { action, payload } = structuredClone(message, { transfer });
+        if (action === "recognize") {
+          received = payload.image;
+          if (phase === "error") return worker.onerror?.(new Event("error"));
+          if (phase === "abort") return controller.abort();
+        }
+        worker.onmessage?.({ data: { action, status: "resolve", data: { blocks: [] } } });
+      },
+      terminate() {
+        stopped++;
+      },
+    };
+    const result = recognizeInWorker(
+      worker as unknown as Worker,
+      { ...input, image },
+      controller.signal,
+      assert.fail,
+    );
+    if (phase === "abort") await assert.rejects(result, { name: "AbortError" });
+    else if (phase === "error") await assert.rejects(result, { message: "Local OCR failed." });
+    else assert.deepEqual((await result).blocks, []);
+    assert.ok(received);
+    if (phase === "slice") {
+      assert.deepEqual([...source], [10, 20, 30, 40]);
+      assert.deepEqual([...new Uint8Array(received.buffer)], [20, 30]);
+    } else {
+      assert.deepEqual([...received], [10, 20, 30, 40]);
+      assert.equal(source.byteLength, 0);
+    }
+    assert.equal(stopped, 1);
+    assert.equal(worker.onmessage, null);
+  }
+});

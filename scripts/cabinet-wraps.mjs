@@ -75,6 +75,33 @@ export async function checkCabinetWraps(page) {
   await open("Studio");
   await open("Add Chapter 1");
   await button("Export PDF").waitFor();
+  const print = (name) => page.getByRole("combobox", { name, exact: true });
+  const checkResize = async (control, width, height) => {
+    await resize(width, height, 200);
+    await page.evaluate(() => new Promise((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(done)),
+    ));
+    assert.ok(await control.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return el === document.activeElement && box.top >= 0 && box.bottom <= innerHeight &&
+        el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    }), String(control) + " lost visible focus after resizing to " + width);
+  };
+  await print("PDF paper").selectOption("B5");
+  await print("Duplex binding").focus();
+  await print("Duplex binding").selectOption("right");
+  await page.keyboard.press("Tab");
+  const gutter = print("Extra inner margin");
+  await checkResize(gutter, 568, 320);
+  await checkResize(gutter, 320, 240);
+  await button("Close Studio").focus();
+  await page.keyboard.press("Shift+Tab");
+  await checkResize(button("Export PDF"), 800, 400);
+  await checkResize(button("Export PDF"), 320, 240);
+  assert.equal(await print("PDF paper").inputValue(), "B5");
+  assert.equal(await print("Duplex binding").inputValue(), "right");
+  await print("PDF paper").selectOption("image");
+  console.log("PASS visible Studio print presets and PDF export focus after rotation at 200% text.");
   await checkDialogWrap(page, button("Close Studio"), button("Export PDF"));
   const sheet = "Arrange pages in Chapter 1";
   await modal("Front and back", page.getByLabel(/Front page text/), "Apply text pages", true);

@@ -7,7 +7,7 @@ import type { Series } from "@/lib/library";
 import {
   addChapters, borrowedPages, moveChapter, newVolume, readVolumes, resolveVolume, relinkVolumeChapter, setPageOrder, STUDIO_KEY, type StudioChapter, type Volume,
 } from "@/lib/studio";
-import { revealDialogFocus } from "./dialog-focus";
+import { dialogFocus } from "./dialog-focus";
 import { Button } from "./button";
 import { ExportHistory } from "./export-history";
 import { VolumeMatter } from "./volume-matter";
@@ -155,7 +155,7 @@ export function Studio({series, busy, onPdf, onSave}: {
     </Dialog.Trigger>
     <Dialog.Portal>
       <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60"/>
-      <Dialog.Content className="vs-window scroll-py-1" onFocusCapture={revealDialogFocus}
+      <Dialog.Content className="vs-window scroll-py-1" {...dialogFocus}
         onOpenAutoFocus={event => {
           if (!failure.current) return;
           event.preventDefault();
