@@ -382,7 +382,8 @@ async function run() {
       requestAnimationFrame(() => requestAnimationFrame(resolve)),
     ));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), name + " overflows");
-    await checkDialogWrap(p, first, last);
+    const endItem = name === "Keys" ? last.locator("kbd").last() : undefined;
+    await checkDialogWrap(p, first, last, endItem);
     await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
     await p.setViewportSize(viewport);
   }

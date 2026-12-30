@@ -57,3 +57,59 @@ test("Order vertical lines from the right and avoid merging separate balloons", 
   );
   assert.ok(hits.every((hit) => hit.vertical));
 });
+
+test("Sparse rows of lit windows are not vertical text or horizontal captions", () => {
+  const img = canvas();
+  img.rect(15, 8, 48, 272, 30);
+  img.rect(82, 8, 284, 54, 235);
+  for (let i = 0; i < 5; i++) {
+    img.rect(21, 24 + i * 51, 10, 16, 210);
+    if (i % 2 === 0) img.rect(40, 24 + i * 51, 11, 16, 210);
+    img.rect(102 + i * 52, 23, 17, 14, 40);
+  }
+  assert.deepEqual(detectBalloons(img), []);
+});
+
+test("Keep a large word space and tightly grouped words in widely spaced captions", () => {
+  const img = canvas();
+  for (const [row, starts] of [
+    [10, [28, 188]],
+    [110, [28, 132, 236]],
+  ]) {
+    img.rect(10, row, 360, 70, 240);
+    for (const x of starts) {
+      for (let i = 0; i < 4; i++) img.rect(x + i * 17, row + 26, 8, 16, 10);
+    }
+  }
+  assert.deepEqual(
+    detectBalloons(img).map((hit) => hit.box),
+    [
+      [10, 10, 370, 80],
+      [10, 110, 370, 180],
+    ],
+  );
+});
+
+test("Keep widely spaced outlined letters, punctuation and vertical strokes", () => {
+  const img = canvas();
+  for (const y of [10, 100]) img.rect(12, y, 230, 76, 235);
+  img.rect(274, 8, 85, 265, 30);
+  for (let i = 0; i < 3; i++) {
+    const x = 46 + i * 66;
+    // Outlined letters, followed by three narrow exclamation points.
+    img.rect(x, 34, 17, 24, 15);
+    img.rect(x + 3, 37, 11, 18, 235);
+    img.rect(x, 122, 5, 16, 15);
+    img.rect(x, 142, 5, 5, 15);
+    // A column of increasingly numerous horizontal strokes.
+    for (let n = 0; n <= i; n++) img.rect(302, 42 + i * 73 + n * 9, 26, 3, 230);
+  }
+  assert.deepEqual(
+    detectBalloons(img).map((hit) => hit.box),
+    [
+      [12, 10, 242, 86],
+      [274, 8, 359, 273],
+      [12, 100, 242, 176],
+    ],
+  );
+});

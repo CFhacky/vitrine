@@ -330,3 +330,20 @@ Keep an untouched, verified snapshot on another drive. Copy its entire directory
 In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
 
 The Linux Chromium result includes sampled browser process memory in KiB. The Firefox and WebKit runs check the same images without reporting process memory. This fixture covers loss of access after verification. Keep your own backup media connected during verification and keep your original files until you have checked the restored copy.
+
+## Try an older build on a disposable collection
+
+Close other Vitrine tabs before changing versions. An older tab can keep a database upgrade waiting. A newer database version can prevent older builds from opening it even if the extra store has been removed. Keep the original profile intact and keep a verified backup from before the upgrade. If you need to go back, use a separate empty profile and a copy of the backup. Verify originals, notes and reading position before deciding which copy to keep. A backup made before the upgrade cannot contain later edits.
+
+### Developer recovery checks
+
+Use a trusted source checkout of [c2be466](https://github.com/CFhacky/vitrine/tree/c2be4666a836e017063022fc1baecd5da998da0a) in a separate directory. The commands below use Node 22.16, the current dependencies and synthetic data. Replace the example path with the checkout directory. Never supply a browser profile, catalog or collection.
+
+```sh
+VITRINE_BROWSER=chromium node scripts/profile-rollback.mjs "../vitrine-c2be466"
+node --experimental-strip-types scripts/native-rollback.mjs "../vitrine-c2be466"
+```
+
+The browser check runs code from the earlier checkout, edits metadata in both versions, verifies a full backup and tests an incompatible IndexedDB upgrade in a disposable context. Both clients must read the restored images, OCR, journal and theme in a fresh context. Add `--restore-with-current` to restore with the current decoder before opening both clients. This is a separate compatibility test. With WebKit, an earlier historical decoder failed image verification after restoring its own copy. The c2be466 decoder passed.
+
+The desktop check verifies two historical source files before loading them. It creates a v1 SQLite catalog, saves a detached snapshot and tests a source mismatch before migration. The older build refuses the upgraded v2 catalog. It can reopen a working copy of the v1 snapshot, which the current build can then upgrade independently. Keep the preserved copy closed and reconnect the original source for linked files.
