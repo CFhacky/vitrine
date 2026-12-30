@@ -20,7 +20,7 @@ import { SeriesDetails } from "./series-details";
 import { useSeriesMetadata } from "./use-series-metadata";
 import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
-import { holdPage, readImportArchive, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
+import { holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
 import { fileSave } from "browser-fs-access";
 import {
@@ -137,6 +137,7 @@ const LOCAL_TYPES = new Set([
 type FailedChapter = ChapterJob;
 type ActiveChapter = { key: string; label: string; number: number | null; received: number; total: number };
 type QuarantinedPage = {
+  revision: string | undefined;
   id: string;
   rowKey: string;
   reason: string;
@@ -627,14 +628,14 @@ function ReadyCabinet() {
   useEffect(() => {
     let mounted = true;
     const urls = heldUrls.current;
-    void readImportArchive().then(({ jobs, quarantine }) => {
+    void readJournalSnapshot().then(({ jobs, quarantine, revisions }) => {
       if (!mounted) return;
       setFailedChapters(jobs.filter(job => job.state !== "complete"));
       const entries: Record<string, QuarantinedPage[]> = {};
       for (const page of quarantine) {
         const previewUrl = URL.createObjectURL(page.input.blob);
         urls.add(previewUrl);
-        (entries[page.rowKey] ??= []).push({ ...page, previewUrl });
+        (entries[page.rowKey] ??= []).push({ ...page, previewUrl, revision: revisions.get(page.id) });
       }
       setQuarantined(entries);
     }).catch(() => toast.error("Could not load import history. Check browser storage."));
@@ -647,10 +648,10 @@ function ReadyCabinet() {
 
   async function addQuarantined(rowKey: string, reason: string, input: PieceInput) {
     const id = JSON.stringify([rowKey, input.imageUrl]);
-    await holdPage({ id, rowKey, reason, input });
+    const revision = await holdPage({ id, rowKey, reason, input });
     const previewUrl = URL.createObjectURL(input.blob);
     heldUrls.current.add(previewUrl);
-    const entry: QuarantinedPage = { id, rowKey, reason, input, previewUrl };
+    const entry: QuarantinedPage = { id, rowKey, reason, input, previewUrl, revision };
     setQuarantined(current => ({
       ...current, [rowKey]: [...(current[rowKey] ?? []).filter(page => page.id !== id), entry],
     }));
@@ -666,17 +667,18 @@ function ReadyCabinet() {
 
   async function restoreQuarantined(item: QuarantinedPage) {
     try {
+      await confirmHeldPage(item.id, item.revision);
       const [saved] = await addPiecesBatch([item.input]);
       // A duplicate URL says nothing about the saved bytes, history or PDF.
       // Release only after this restore actually committed its own record.
       if (!saved) {
         throw new Error("Another page already uses this address. Move it to another shelf, then retry. The held page is safe.");
       }
-      await releasePage(item.id);
+      await releasePage(item.id, item.revision);
       URL.revokeObjectURL(item.previewUrl);
       heldUrls.current.delete(item.previewUrl);
       setQuarantined(current => ({
-        ...current, [item.rowKey]: (current[item.rowKey] ?? []).filter(entry => entry.id !== item.id),
+        ...current, [item.rowKey]: (current[item.rowKey] ?? []).filter(entry => entry.id !== item.id || entry.revision !== item.revision),
       }));
       toast.success(`Restored ${item.input.title}.`);
     } catch (err) {

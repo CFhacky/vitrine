@@ -103,13 +103,23 @@ async function writeJournal(
 
 // Restore spans two databases. The marker belongs only to the inserted row,
 // never to application state or backups. A subsequent normal put supersedes it.
-function withoutMarker<T extends object>(row: T & { _restoreId?: string }): T {
+function withoutMarker<T extends object>(row: T & { _restoreId?: string; _heldRevision?: string }): T {
   const copy = { ...row };
   delete copy._restoreId;
+  delete copy._heldRevision;
   return copy;
 }
 
 export async function readImportArchive(): Promise<ImportArchive> {
+  const { jobs, quarantine } = await readJournalSnapshot();
+  return { jobs, quarantine };
+}
+
+// The review UI needs a generation from the same transaction as each image.
+// These tokens are local to a journal and must never be exported or replayed.
+export async function readJournalSnapshot(): Promise<ImportArchive & {
+  revisions: Map<string, string | undefined>;
+}> {
   const db = await openJournal();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(["jobs", "quarantine"], "readonly");
@@ -119,6 +129,7 @@ export async function readImportArchive(): Promise<ImportArchive> {
       resolve({
         jobs: jobs.result.map(withoutMarker),
         quarantine: held.result.map(withoutMarker),
+        revisions: new Map(held.result.map(page => [page.id, page._heldRevision])),
       });
     tx.onabort = () => reject(tx.error);
   });
@@ -129,15 +140,37 @@ export function saveJobs(jobs: ChapterJob[]) {
     for (const job of jobs) tx.objectStore("jobs").put(withoutMarker(job));
   });
 }
-export function holdPage(page: HeldPage) {
-  return writeJournal(["quarantine"], (tx) => {
-    tx.objectStore("quarantine").put(withoutMarker(page));
+export async function holdPage(page: HeldPage) {
+  const revision = crypto.randomUUID();
+  await writeJournal(["quarantine"], (tx) => {
+    tx.objectStore("quarantine").put({ ...withoutMarker(page), _heldRevision: revision });
   });
+  return revision;
 }
-export function releasePage(id: string) {
-  return writeJournal(["quarantine"], (tx) => {
-    tx.objectStore("quarantine").delete(id);
+
+// Legacy rows have no revision. Every replacement and restore assigns a
+// fresh one. Compare and delete inside the same IDB write transaction.
+async function checkHeldPage(id: string, revision: string | undefined, release: boolean) {
+  let changed = false;
+  await writeJournal(["quarantine"], (tx) => {
+    const held = tx.objectStore("quarantine");
+    const request = held.get(id);
+    request.onsuccess = () => {
+      const row = request.result;
+      if (!row || row._heldRevision !== revision) changed = true;
+      else if (release) held.delete(id);
+    };
   });
+  if (changed) throw Error(release
+    ? "The held page changed. Your restored copy was saved. Reload to review the latest hold."
+    : "The held page changed. Reload before restoring it.");
+}
+
+export function confirmHeldPage(id: string, revision: string | undefined) {
+  return checkHeldPage(id, revision, false);
+}
+export function releasePage(id: string, revision: string | undefined) {
+  return checkHeldPage(id, revision, true);
 }
 export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
   return writeJournal(["jobs", "quarantine"], (tx) => {
@@ -146,7 +179,7 @@ export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
     plans.clear();
     held.clear();
     for (const job of jobs) plans.add(withoutMarker(job));
-    for (const page of quarantine) held.add(withoutMarker(page));
+    for (const page of quarantine) held.add({ ...withoutMarker(page), _heldRevision: crypto.randomUUID() });
   });
 }
 
@@ -173,7 +206,7 @@ export async function restoreEmptyJournal(
         }
         try {
           for (const job of jobs) plans.add({ ...job, _restoreId: restoreId });
-          for (const page of quarantine) held.add({ ...page, _restoreId: restoreId });
+          for (const page of quarantine) held.add({ ...page, _restoreId: restoreId, _heldRevision: crypto.randomUUID() });
         } catch {
           tx.abort();
         }
