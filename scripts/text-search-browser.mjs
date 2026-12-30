@@ -483,15 +483,32 @@ try {
   await panel.getByRole("img").evaluate(img => img.decode());
   assert(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
   const highlights = panel.getByRole("listbox", { name: /Highlights on Orchard/ });
-  for (const [key, glyph] of [["Tab", "日"], ["ArrowDown", "本"], ["ArrowUp", "日"], ["End", "本"], ["Home", "日"]]) {
-    await p.keyboard.press(key);
+  async function visibleGlyph(glyph, action) {
+    await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert(await highlights.evaluate((el, glyph) => {
       const selected = el.querySelector('[aria-selected="true"]');
       const rect = selected.getBoundingClientRect();
       return el === document.activeElement && el.getAttribute("aria-activedescendant") === selected.id &&
         selected.getAttribute("aria-label") === glyph && rect.top >= 0 && rect.bottom <= innerHeight;
-    }, glyph), "Highlight missing or offscreen after " + key);
+    }, glyph), "Highlight missing or offscreen after " + action);
   }
+  for (const [key, glyph] of [["Tab", "日"], ["ArrowDown", "本"], ["ArrowUp", "日"], ["End", "本"], ["Home", "日"]]) {
+    await p.keyboard.press(key);
+    await visibleGlyph(glyph, key);
+  }
+  await p.setViewportSize({ width: 568, height: 240 });
+  await visibleGlyph("日", "widening the preview");
+  await p.setViewportSize({ width: 320, height: 240 });
+  await visibleGlyph("日", "returning to portrait width");
+  await p.evaluate(() => (document.documentElement.style.fontSize = "100%"));
+  await visibleGlyph("日", "reducing text size");
+  await p.keyboard.press("End");
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  await visibleGlyph("本", "enlarging text without resizing the image");
+  await p.setViewportSize({ width: 320, height: 700 });
+  await visibleGlyph("本", "expanding the dialog");
+  await p.setViewportSize({ width: 320, height: 240 });
+  await visibleGlyph("本", "shortening the dialog");
   await p.keyboard.press("Tab");
   assert(await panel.getByRole("button", { name: /Open page · Orchard · Chapter 2 · p. 4/ })
     .evaluate(el => el === document.activeElement));

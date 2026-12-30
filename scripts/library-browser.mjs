@@ -639,6 +639,8 @@ try {
   ]);
   const backup = join(dir, "roundtrip.vitrine");
   await download.saveAs(backup);
+  // Restore must succeed after the originating browser context is gone.
+  if (!process.argv.includes("--pdf-batches")) await p.context().close();
   const restored = await freshCabinet();
   // browser-fs-access detects support once at module load.
   const noFilePicker = await restored.addInitScript(() => {

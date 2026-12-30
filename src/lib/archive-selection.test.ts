@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { validatePage } from "./book-import.ts";
 import { strict as assert } from "node:assert";
 import test from "node:test";
 import { crc32 } from "node:zlib";
@@ -295,4 +297,33 @@ test("directory read failure does not expose a browser path", async () => {
   await assert.rejects(archiveFiles(file), {
     message: "Could not read the selected file. Check access and select it again.",
   });
+});
+
+test("selected ZIP64 images are hashed without copying them back from their Blobs", async (t) => {
+  const file = new File([new Uint8Array(await sample())], "pages.cbz");
+  const plan = await planFolder(await archiveFiles(file));
+  const read = Blob.prototype.arrayBuffer;
+  let reread = 0;
+  const hook = t.mock.method(Blob.prototype, "arrayBuffer", function (this: Blob) {
+    if (this.type === "image/png") reread += this.size;
+    return read.call(this);
+  });
+  const [book] = await prepareFolder(plan);
+  hook.mock.restore();
+  assert.equal(reread, 0);
+  assert.equal(book.pages.length, 2);
+  for (const page of book.pages) {
+    assert.deepEqual(Buffer.from(await page.blob.arrayBuffer()), png);
+    assert.equal(page.sourceDigest, createHash("sha256").update(png).digest("hex"));
+  }
+});
+
+test("page digest matches the immutable byte range even if the caller reuses its buffer", async () => {
+  const scratch = new Uint8Array(png.length + 5);
+  scratch.set(png, 2);
+  const work = validatePage(scratch.subarray(2, 2 + png.length), 1);
+  scratch.fill(0);
+  const page = await work;
+  assert.deepEqual(Buffer.from(await page.blob.arrayBuffer()), png);
+  assert.equal(page.sourceDigest, createHash("sha256").update(png).digest("hex"));
 });

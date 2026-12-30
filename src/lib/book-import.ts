@@ -1,4 +1,5 @@
-import { pageDigest } from "./page-digest.ts";
+import { readPart } from "./read-part.ts";
+import { digestBytes } from "./page-digest.ts";
 import type JSZip from "jszip";
 import type { PieceInput } from "./cabinet-store.ts";
 import { imageDimensions, sniffImageMime } from "./image-probe.ts";
@@ -23,7 +24,24 @@ export function isBookArchive(file: Pick<File, "name">) {
 // diagnostics, without propagating attached entry or source metadata.
 export async function readImportData<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   try {
-    return await read();
+    signal?.throwIfAborted();
+    const pending = read();
+    if (!signal) return await pending;
+    // A detached file can leave Blob.arrayBuffer() pending indefinitely.
+    // Stop waiting without letting a late read publish bytes or errors.
+    let stop: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      stop = () => reject(signal.reason);
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      const value = await Promise.race([pending, cancelled]);
+      signal.throwIfAborted();
+      return value;
+    } finally {
+      signal.removeEventListener("abort", stop!);
+    }
   } catch (error) {
     signal?.throwIfAborted();
     if (
@@ -117,16 +135,20 @@ function checkSize(
     throw Error("Invalid or oversized image" + location);
 }
 
-export async function previewPage(
+function pageInput(
   bytes: Uint8Array<ArrayBuffer>,
   pageNumber?: number,
 ) {
   const location = pageNumber ? " at page " + pageNumber + "." : ".";
   const mime = sniffImageMime(bytes);
   if (!mime) throw Error("Unrecognized image" + location);
-  const blob = new Blob([bytes], { type: mime });
-  let size = imageDimensions(bytes);
+  const size = imageDimensions(bytes);
   if (size) checkSize(size, location);
+  const blob = new Blob([bytes], { type: mime });
+  return { mime, blob, size, location };
+}
+
+async function decodePage({ mime, blob, size, location }: ReturnType<typeof pageInput>) {
   if (typeof createImageBitmap === "function") {
     const bitmap = await createImageBitmap(blob).catch(() => {
       throw Error("Unreadable image" + location);
@@ -139,15 +161,25 @@ export async function previewPage(
   return { mime, blob, size };
 }
 
+export async function previewPage(
+  bytes: Uint8Array<ArrayBuffer>,
+  pageNumber?: number,
+) {
+  return decodePage(pageInput(bytes, pageNumber));
+}
+
 export async function validatePage(
   bytes: Uint8Array<ArrayBuffer>,
   pageNumber: number,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const page = await previewPage(bytes, pageNumber);
+  // Blob and Web Crypto snapshot the same byte range before the first
+  // await. Avoid a second page-sized arrayBuffer read of the new Blob.
+  const input = pageInput(bytes, pageNumber);
+  const sourceDigest = await digestBytes(bytes);
   signal?.throwIfAborted();
-  const sourceDigest = await pageDigest(page.blob);
+  const page = await decodePage(input);
   signal?.throwIfAborted();
   return { ...page, sourceDigest };
 }
@@ -170,10 +202,10 @@ export async function readComicInfo(bytes: Uint8Array) {
 export type BookPage = Omit<PieceInput, "shelfId">;
 type Book = { title: string; chapters: number; pages: BookPage[] };
 
-export async function readBook(file: File): Promise<Book> {
+export async function readBook(file: File, signal?: AbortSignal): Promise<Book> {
   if (!isBookArchive(file) || file.size > MAX_BOOK)
     throw Error("Choose a CBZ or ZIP up to 256 MiB.");
-  const data = await readImportData(() => file.arrayBuffer());
+  const data = await readImportData(() => readPart(file, file, signal), signal);
   const count = checkDirectory(data);
   const { default: JSZip } = await import("jszip");
   const { default: crc32 } = await import("jszip/lib/crc32.js");
@@ -238,6 +270,7 @@ export async function readBook(file: File): Promise<Book> {
   const pages: BookPage[] = [];
 
   for (const [i, folder] of folders.entries()) {
+    signal?.throwIfAborted();
     const list = groups.get(folder)!;
     const info = metadata.get(folder) ?? metadata.get("");
     let number = "",
@@ -279,10 +312,12 @@ export async function readBook(file: File): Promise<Book> {
       (a, b) => natural.compare(a.name, b.name) || a.name.localeCompare(b.name),
     );
     for (const [index, entry] of list.entries()) {
+      signal?.throwIfAborted();
       const bytes = await entryBytes(entry, MAX_IMAGE, crc32);
       const { mime, blob, size, sourceDigest } = await validatePage(
         bytes,
         pages.length + 1,
+        signal,
       );
       pages.push({
         title: label + " Page " + (index + 1),
@@ -307,13 +342,10 @@ export async function readBook(file: File): Promise<Book> {
 }
 
 // Parse, verify and decode all pages before making any persistent edits.
-export async function importBookArchive(file: File) {
-  const book = await readBook(file);
-  const { ensureShelf, addPiecesBatch } = await import("./cabinet-store.ts");
-  const shelf = await ensureShelf(book.title);
-  const added = await addPiecesBatch(
-    book.pages.map((page) => ({ ...page, shelfId: shelf.id })),
-  );
+export async function importBookArchive(file: File, signal?: AbortSignal) {
+  const book = await readBook(file, signal);
+  const { saveLocalBook } = await import("./cabinet-store.ts");
+  const { shelf, added } = await saveLocalBook(book.title, book.pages, signal);
   return {
     title: shelf.name,
     chapters: book.chapters,

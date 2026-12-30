@@ -41,16 +41,28 @@ function recognitionMessage(error: unknown) {
 // across distant lines. The next Tab goes to Open page.
 function HighlightPreview({ id, label, boxes }: { id: string; label: string; boxes: TextBox[] }) {
   const prefix = useId();
+  const preview = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState(0);
   function reveal() {
     if (list.current === document.activeElement)
-      list.current?.children[index]?.scrollIntoView({ block: "center" });
+      list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "center" });
   }
   useLayoutEffect(reveal, [index]);
+  // Rotation changes the viewport. Text zoom can move a highlight even
+  // when the image itself keeps its size, as the instruction above it wraps.
+  useLayoutEffect(() => {
+    const box = preview.current;
+    if (!box) return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(box);
+    const dialog = box.closest('[role="dialog"]');
+    if (dialog) observer.observe(dialog);
+    return () => observer.disconnect();
+  }, []);
 
   return (
-    <div className="w-full">
+    <div ref={preview} className="w-full">
       <p id={prefix}>Use the up and down arrows to move between highlighted areas.</p>
       <div className="vt-search-image">
         <img alt={"Matches on " + label} src={pieceObjectUrl(id) ?? undefined} onLoad={reveal} />

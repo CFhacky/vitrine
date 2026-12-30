@@ -184,6 +184,31 @@ test("launcher refuses malformed, incomplete and redirecting responses", async (
   assert.deepEqual(failures, []);
 });
 
+test("launcher requests plain HTML and refuses downloads or unsupported encodings", async (t) => {
+  let headers;
+  const requested = [];
+  const server = createServer((req, res) => {
+    requested.push(req.headers["accept-encoding"]);
+    res.writeHead(200, { "Content-Type": "text/html", ...headers });
+    res.end(page);
+  });
+  t.after(() => server.close());
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  headers = { "Content-Disposition": 'attachment; filename="index.html"' };
+  assert.equal(await check(port), 1);
+  headers = { "Content-Disposition": ['inline; filename="index.html"', "attachment"] };
+  assert.equal(await check(port), 1);
+  headers = { "Content-Encoding": "gzip" };
+  assert.equal(await check(port), 1);
+  headers = {
+    "Content-Disposition": 'Inline; filename="index.html"',
+    "Content-Encoding": "identity",
+  };
+  assert.equal(await check(port), 0);
+  assert.deepEqual(requested, Array(4).fill("identity"));
+});
+
 test("launcher permits a cold Vite render within its startup window", async (t) => {
   const server = createServer((req, res) =>
     setTimeout(() => {

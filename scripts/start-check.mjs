@@ -38,7 +38,7 @@ function probe(hostname, timeout = 5000) {
         hostname,
         port,
         path: "/",
-        headers: { Host: "localhost:" + port },
+        headers: { Host: "localhost:" + port, "Accept-Encoding": "identity" },
         agent: false,
         signal: AbortSignal.timeout(timeout),
       },
@@ -47,6 +47,11 @@ function probe(hostname, timeout = 5000) {
           hostname === "::1" ||
           response.statusCode !== 200 ||
           response.headers.refresh !== undefined ||
+          // A matching shell must render as HTML. Downloads and encoded
+          // bodies cannot be verified by this plain UTF-8 probe.
+          response.headersDistinct["content-disposition"]?.length > 1 ||
+          !/^inline(?:\s*;|$)/i.test(response.headers["content-disposition"] ?? "inline") ||
+          !/^identity$/i.test(response.headers["content-encoding"] ?? "identity") ||
           !/^text\/html(?:\s*;|$)/i.test(response.headers["content-type"] ?? "")
         ) {
           resolve("occupied");

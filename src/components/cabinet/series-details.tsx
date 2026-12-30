@@ -1,4 +1,4 @@
-import { revealDialogFocus } from "./dialog-focus";
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
 import type { useSeriesMetadata } from "./use-series-metadata";
@@ -320,7 +320,7 @@ export function SeriesDetails({
           </Dialog.Trigger>
           <Dialog.Portal>
             <Dialog.Overlay className="vm-mask" />
-            <Dialog.Content onFocusCapture={revealDialogFocus}
+            <Dialog.Content {...dialogFocus}
               className="vm-window"
               onKeyDown={(e) => e.stopPropagation()}
               onPaste={(e) => e.stopPropagation()}

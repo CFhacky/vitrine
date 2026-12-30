@@ -80,10 +80,32 @@ export function sampleDistance(a: Sample, b: Sample) {
   for (const crop of b.crops) best = Math.min(best, distance(a.full, crop));
   return best;
 }
+// Scoped to the open comparison and selected candidate chapter. Blob
+// identity changes on replacement, even when a page retains its ID. Never
+// retain bitmaps, page names, original bytes or persistent fingerprints.
+// Four 16×16 Float32 layouts per page, at most 2 MiB of sample arrays.
+export function createVisualIndex() {
+  const samples = new WeakMap<Blob, Sample | null>();
+  let entries = 0;
+  return async (blob: Blob, signal: AbortSignal, context: CanvasRenderingContext2D) => {
+    signal.throwIfAborted();
+    const saved = samples.get(blob);
+    if (saved !== undefined) return saved;
+    const sample = await visualSample(blob, signal, context);
+    signal.throwIfAborted();
+    if (entries < 512) {
+      samples.set(blob, sample);
+      entries++;
+    }
+    return sample;
+  };
+}
+
 export async function closestPage(
   query: Blob,
   candidates: { id: string; blob: Blob }[],
   signal: AbortSignal,
+  index: ReturnType<typeof createVisualIndex> = visualSample,
 ) {
   signal.throwIfAborted();
   const context = sampleContext();
@@ -94,7 +116,7 @@ export async function closestPage(
     signal.throwIfAborted();
     let sample;
     try {
-      sample = await visualSample(candidate.blob, signal, context);
+      sample = await index(candidate.blob, signal, context);
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof DOMException && error.name === "InvalidStateError") continue;

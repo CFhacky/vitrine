@@ -289,3 +289,43 @@ test("browser read errors stay private while cancellation still wins", async () 
   };
   await assert.rejects(prepareFolder(plan, controller.signal), { name: "AbortError" });
 });
+
+test("a detached folder does not block cancellation or a fresh selection", async () => {
+  const file = fileAt("Series/1.png");
+  const read = file.arrayBuffer.bind(file);
+  let begin!: () => void;
+  let fail!: (reason: Error) => void;
+  const started = new Promise<void>((resolve) => { begin = resolve; });
+  file.arrayBuffer = () => new Promise<ArrayBuffer>((_, reject) => {
+    fail = reject;
+    begin();
+  });
+  const controller = new AbortController();
+  const result = prepareFolder(await planFolder([file]), controller.signal, () =>
+    assert.fail("stale file advanced import"),
+  );
+  await started;
+  controller.abort();
+  try {
+    const outcome = await Promise.race([
+      result.then(() => "saved", (error) => error.name),
+      new Promise((resolve) => setImmediate(() => resolve("still waiting"))),
+    ]);
+    assert.equal(outcome, "AbortError");
+    file.arrayBuffer = read;
+    const [retry] = await prepareFolder(await planFolder([file]));
+    assert.equal(retry.pages.length, 1);
+    assert.deepEqual(Buffer.from(await retry.pages[0].blob.arrayBuffer()), png);
+  } finally {
+    fail(new DOMException("private-fixture", "NotReadableError"));
+  }
+});
+
+test("folder and CBZ reject the same normalized path before choosing either copy", async () => {
+  const paths = ["Root/Café.png", "Root/CAFE\u0301.PNG"];
+  await assert.rejects(planFolder(paths.map((path) => fileAt(path))), /Duplicate path/);
+  const archive = new JSZip();
+  for (const path of paths) archive.file(path, png);
+  const bytes = await archive.generateAsync({ type: "blob" });
+  await assert.rejects(readBook(new File([bytes], "test.cbz")), /duplicate archive path/);
+});

@@ -1,3 +1,4 @@
+import { readPart } from "./read-part.ts";
 import { detachStoredBlobs } from "./page-digest.ts";
 import { uniqueJsonNames } from "./backup-json.ts";
 import { validateBackupPreferences } from "./backup-preferences.ts";
@@ -133,14 +134,18 @@ function validateStructure(data: CabinetCopy) {
   return records;
 }
 
-function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
+function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>, parts: number) {
   const records = validateStructure(data);
   // Reuse the verified file parts, including parts resolved from a full base.
   // A repair can legitimately retain dormant text for the previous image.
   // Transport integrity cannot prove images still match their imports.
   // Undo history may intentionally contain damage.
   const integrity = { mismatched: 0, unverified: 0 };
+  let recognized = 0;
   for (const page of records.pages) {
+    recognized++;
+    if (page.pdfSource) recognized++;
+    for (const version of page.imageHistory ?? []) if (version.blob) recognized++;
     if (!page.sourceDigest) integrity.unverified++;
     else if (hashes.get(page.blob) !== page.sourceDigest) integrity.mismatched++;
     if (page.pdfSource && hashes.get(page.pdfSource.blob) !== page.pdfSource.digest)
@@ -153,6 +158,9 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
       invalidRecord("indexed image checksum");
     for (const original of page.originals ?? []) records.pages.push(original);
   }
+  // Require a recognized destination for every part. An extension field
+  // must not silently consume a held image or a stitched original.
+  if (recognized !== parts) invalid();
   return integrity;
 }
 
@@ -203,6 +211,8 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
   const report = track(options, "encode", parts.length);
   await report(0);
   for (const part of parts) {
+    // Detachment reads the source before sum() can check a deferred stop.
+    options.signal?.throwIfAborted();
     if (!part.size) throw Error("Cannot back up an empty image.");
     const bytes = owned && !hashes.has(part) ? await part.arrayBuffer() : undefined;
     const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
@@ -217,7 +227,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     await report(images.length);
   }
   options.signal?.throwIfAborted();
-  validateRecords(readRecords(json, parts), hashes);
+  validateRecords(readRecords(json, parts), hashes, parts.length);
   const manifest = new Blob([
     JSON.stringify({
       format: base ? "vitrine-delta-1" : "vitrine-1",
@@ -241,6 +251,11 @@ export async function decodeBackup(
   return (await inspectBackup(file, full, options)).data;
 }
 
+// The picker verifies a full file before accepting a delta. Only detached,
+// immutable payloads are candidates for reuse. Weak references let a closed
+// preview release them even while the full file is still selected.
+const verifiedParts = new WeakMap<Blob, Map<string, WeakRef<Blob>>>();
+
 export async function inspectBackup(file: Blob, full?: Blob, options: BackupOptions = {}) {
   const index = await readIndex(file, !!full, options.signal);
   const needed = new Set<string>();
@@ -248,7 +263,12 @@ export async function inspectBackup(file: Blob, full?: Blob, options: BackupOpti
     for (const part of index.images) if (part?.fromBase === true) needed.add(part.hash);
   }
   const base = full ? await verifyBase(full, needed, options) : undefined;
-  const { data, integrity } = await unpack(file, index, options, base);
+  const { data, integrity, byHash } = await unpack(file, index, options, base);
+  if (!base && typeof WeakRef !== "undefined") {
+    const parts = new Map<string, WeakRef<Blob>>();
+    for (const [hash, blob] of byHash) parts.set(hash, new WeakRef(blob));
+    verifiedParts.set(file, parts);
+  }
   return { data, integrity };
 }
 
@@ -296,13 +316,13 @@ function parseBackup(input: ArrayBuffer | string, reviver?: Parameters<typeof JS
 async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   signal?.throwIfAborted();
   if (file.size < 68) invalid();
-  const len = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+  const len = new DataView(await readPart(file, file.slice(0, 4), signal)).getUint32(0);
   signal?.throwIfAborted();
   if (len > 64 * 1024 * 1024 || len + 68 > file.size) invalid();
   const offset = len + 68;
-  const index = await file.slice(68, offset).arrayBuffer();
+  const index = await readPart(file, file.slice(68, offset), signal);
   const digest = await sum(index, signal);
-  const expected = await file.slice(4, 68).text();
+  const expected = new TextDecoder().decode(await readPart(file, file.slice(4, 68), signal));
   signal?.throwIfAborted();
   if (digest !== expected) invalid();
   const { format, images, json, base: required } = parseBackup(index) ?? invalid();
@@ -384,13 +404,18 @@ async function unpack(
       // A File slice can still depend on a removable drive. Only pass the
       // exact bytes we checked to IndexedDB, never a reference to the file.
       const slice = file.slice(offset, offset + size, type);
-      const bytes = await slice.arrayBuffer();
+      const bytes = await readPart(file, slice, options.signal);
       if (bytes.byteLength !== size || (await sum(bytes, options.signal)) !== hash) invalid();
       // Never skip verification of a repeated payload. Share immutable bytes
       // only after checking this occurrence, preserving its own MIME type.
-      const previous = byHash.get(hash);
+      // Always re-read and hash the current medium, even on a cache hit.
+      const previous =
+        byHash.get(hash) ??
+        (retain?.has(hash) ? verifiedParts.get(file)?.get(hash)?.deref() : undefined);
       if (retain && !retain.has(hash)) part = slice;
-      else if (previous?.size === size) part = previous.slice(0, size, type);
+      // A prior preview can expose its Blob wrapper to application code.
+      // Invoke the platform method directly, ignoring instance overrides.
+      else if (previous?.size === size) part = Blob.prototype.slice.call(previous, 0, size, type);
       else part = new Blob([bytes], { type });
       offset += size;
     }
@@ -402,6 +427,6 @@ async function unpack(
   options.signal?.throwIfAborted();
   if (offset !== file.size) invalid();
   const data = readRecords(json, blobs);
-  const integrity = validateRecords(data, hashes);
+  const integrity = validateRecords(data, hashes, blobs.length);
   return { data, byHash, integrity };
 }

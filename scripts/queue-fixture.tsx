@@ -1,3 +1,4 @@
+import "../src/styles.css";
 import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import { CabinetApp } from "@/components/cabinet/app";
