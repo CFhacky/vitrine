@@ -40,6 +40,8 @@ Press `F1` for **Keys**. Close open dialogs before using reader shortcuts. If th
 
 In **Reading settings**, choose **Facing pages** to pair adjacent portrait pages. Select **Cover alone** to start with a single sheet. Use **Continuous** for vertical scrolling. On supported browsers, **Trim margins** hides up to 12% per edge. Choose **Done** or press Escape to return to the settings button, then press `T` to compare trimmed and full artwork.
 
+On a narrow screen, **Reading settings** contains the zoom controls. If you turn the device while a toolbar zoom button has focus and the toolbar shrinks, press Enter to open **Reading settings** and continue at the same zoom.
+
 ## Check a collection
 
 Open the database icon and select **Verify cabinet**. The check reconciles visible pages, retained originals and hidden pages against recorded source inventories. It decodes stored images, compares available checksums, and flags stale bookmarks and repeated placements. Older images that predate checksums are counted separately. Verification itself makes no changes. If a previously indexed remote chapter has a missing page, choose Repair missing pages. Vitrine compares the source address and ordered image inventory before fetching missing images. A source change stops the repair. Existing corrupt files require separate recovery.
@@ -101,10 +103,14 @@ Run these from the repository root. Check spoken announcements separately with a
 | Command | What to check |
 | --- | --- |
 | `node scripts/metadata-browser.mjs` | Filter by edition, reopen the same shelf and return to its cover at 200% text. |
+| `node scripts/accessibility-browser.mjs` | With **Zoom in** focused, narrow the window. **Reading settings** should receive focus and expose one zoom group when opened. Observe the spoken zoom value. |
+| `node scripts/notebook-browser.mjs --long-spread` | At 200% text, move the page slider between the first and last spreads using Home and End. Check both reading directions. |
 | `node scripts/accessibility-browser.mjs --dialog-wraps` | Tab and Shift+Tab reveal the first and last controls in reader and Studio dialogs. |
 | `node scripts/notebook-browser.mjs --forced-colors` | In Chromium, check the zoom limit and selected note location with forced colors and reduced motion. |
 | `node scripts/audit-browser.mjs --backup-focus` | Read warnings on a short screen, cancel a replacement, verify an update and retry a failed import. |
 | `node scripts/library-browser.mjs` | Check that flagged artwork can be reached and scrolled from the Studio review summary. |
+
+For a screen reader check, add a chapter with at least three pages in **Studio**. Open **Pages**, select the third thumbnail and activate **Earlier** twice. Focus should stay on **Earlier** after the first move and switch to the first thumbnail after the second. Check that its name identifies original page 3. Activate **Undo** twice and confirm the original order and selection. Cancel the draft when finished.
 
 ### Import, recovery and performance checks
 
@@ -365,7 +371,7 @@ VITRINE_BROWSER=chromium node scripts/profile-rollback.mjs "../vitrine-c2be466"
 node --experimental-strip-types scripts/native-rollback.mjs "../vitrine-c2be466"
 ```
 
-The browser check runs code from the earlier checkout, edits metadata in both versions, verifies a full backup and tests an incompatible IndexedDB upgrade in a disposable context. Both clients must read the restored images, OCR, journal and theme in a fresh context. Add `--restore-with-current` to restore with the current decoder before opening both clients. This is a separate compatibility test. With WebKit, an earlier historical decoder failed image verification after restoring its own copy. The c2be466 decoder passed.
+The browser check creates a version 1 profile and explicitly upgrades its copy. The earlier writer must refuse this upgraded library. The fixture uses the previous decoder by default. Add `--restore-with-current` to decode the compatible archive with this build. Both paths use the earlier writer in an empty profile and verify a legacy edit followed by a second explicit upgrade. Neither path downgrades the existing database.
 
 The desktop check verifies two historical source files before loading them. It creates a v1 SQLite catalog, saves a detached snapshot and tests a source mismatch before migration. The older build refuses the upgraded v2 catalog. It can reopen a working copy of the v1 snapshot, which the current build can then upgrade independently. Keep the preserved copy closed and reconnect the original source for linked files.
 
@@ -402,3 +408,5 @@ Studio numbers all images in a chapter to the same width. For example, a 1,001-p
 Stop backup cancels a pending original read. Cancelling a folder export can leave completed files and empty folders behind. Let the destination finish cleanup and retry in a new folder. Verify the result before removing originals. Incremental verification refuses a mismatched full backup before scanning the image payload. A matching full backup still gets a complete check.
 
 For a synthetic developer check, use Node 22.16, Playwright Chromium and Python 3.10+ with Pillow available as `python`. Run `VITRINE_BROWSER=chromium node scripts/library-browser.mjs --long-chapter` from a POSIX shell. This checks order, image data, manifest and default address omission in a disposable 1,001-page volume.
+
+In the folder preview you can enter a numbered chapter as 第１２話, 第12章, 第12话, 제 12화 or الفصل ١٢. These labels identify the same chapter as Chapter 12. Automatic folder discovery keeps its existing rules. If Studio is still rendering when you cancel, the encoder may finish in the background. Its output is discarded. Files already written can remain on disk.
