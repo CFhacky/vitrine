@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -106,3 +106,71 @@ test("a stop observed before commit rolls back both the revision and queue remov
     db.close();
   }
 });
+
+for (const abort of [false, true]) {
+  test(
+    (abort ? "cancel during remount" : "remount at publication") +
+      " pauses one job and replays both once",
+    async (t) => {
+      const { db, task, id } = await setup(t);
+      const blocker = new DatabaseSync(join(task.directory, "catalog.sqlite"));
+      const moved = task.source + "-away";
+      const statuses: unknown[] = [];
+      try {
+        await writeFile(join(task.source, "second.png"), png);
+        const second = await db.queueCopy(["second.png"]);
+        blocker.exec("BEGIN IMMEDIATE");
+        let staged!: () => void;
+        const prepared = new Promise<void>((resolve) => {
+          staged = resolve;
+        });
+        const controller = new AbortController();
+        const run = runQueuedCopies(task, controller.signal, (event) => {
+          statuses.push(event);
+          if (event.state === "preparing") staged();
+        });
+        try {
+          await Promise.race([prepared, run]);
+          await rename(task.source, moved);
+          await mkdir(task.source);
+          if (abort) controller.abort();
+        } finally {
+          blocker.exec("ROLLBACK");
+        }
+        if (abort) await assert.rejects(run, { name: "AbortError" });
+        else
+          assert.deepEqual(await run, [{ id, state: "pending", pages: 0, blockedBy: "storage" }]);
+        assert.deepEqual(statuses, [
+          { job: 1, jobs: 2, state: "preparing", pages: 1, total: 1 },
+          {
+            job: 1,
+            jobs: 2,
+            state: "pending",
+            pages: 0,
+            total: 1,
+            ...(abort ? {} : { blockedBy: "storage" }),
+          },
+        ]);
+        assert.deepEqual(db.list(), []);
+        assert.deepEqual(
+          db.pendingCopies().map((row) => row.id),
+          [id, second],
+        );
+        await rm(task.source, { recursive: true });
+        await rename(moved, task.source);
+        let saves = 0;
+        const resume = () =>
+          runQueuedCopies(task, undefined, ({ state }) => {
+            if (state === "saved") saves++;
+          });
+        await Promise.all([resume(), resume()]);
+        assert.equal(saves, 2);
+        assert.equal(blocker.prepare("SELECT count(*) AS n FROM history").get()?.n, 2);
+        assert.deepEqual(db.pendingCopies(), []);
+      } finally {
+        blocker.close();
+        db.close();
+      }
+    },
+  );
+}

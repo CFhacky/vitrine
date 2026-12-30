@@ -14,8 +14,12 @@ const KEY = "pending";
 // Firefox can report a rejected Web Locks callback as an uncaught page
 // error even if the caller handles it. Preserve the failure for that caller
 // and only throw it once the browser has released the lock.
-async function withRestoreLock<T>(options: LockOptions, run: (lock: Lock | null) => Promise<T>) {
-  const result = await navigator.locks.request(LOCK, options, async (lock) => {
+export async function withStorageLock<T>(
+  name: string,
+  options: LockOptions,
+  run: (lock: Lock | null) => Promise<T>,
+) {
+  const result = await navigator.locks.request(name, options, async (lock) => {
     try {
       return { ok: true as const, value: await run(lock) };
     } catch (error) {
@@ -98,8 +102,16 @@ function applyPreferences(changes: Change[], undo: boolean) {
       throw Error("Reading preferences changed in another tab. Restore cancelled.");
     }
     const value = undo ? before : after;
-    if (value === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch (error) {
+      // Chromium includes the full storage key (possibly a private shelf
+      // name) in quota exceptions. Keep the type for the rollback handler.
+      if (error instanceof DOMException && error.name === "QuotaExceededError")
+        throw new DOMException("Storage quota exceeded while restoring settings. Free space and reload.", "QuotaExceededError");
+      throw Error("Could not restore settings. Check browser storage permissions.");
+    }
   }
 }
 
@@ -136,13 +148,13 @@ export async function recoverInterruptedRestore() {
   // Opening another window may share the importer's lock. Only a pending
   // rollback needs exclusivity. Recheck after reacquiring it.
   if (!navigator.locks) return planStore(recover);
-  const pending = await withRestoreLock({ mode: "shared" }, () => planStore(loadPlan));
-  return pending ? withRestoreLock({}, () => planStore(recover)) : "none" as const;
+  const pending = await withStorageLock(LOCK, { mode: "shared" }, () => planStore(loadPlan));
+  return pending ? withStorageLock(LOCK, {}, () => planStore(recover)) : "none" as const;
 }
 
 export async function withImportAccess<T>(task: () => Promise<T>, exclusive = false) {
   if (!navigator.locks) throw Error("Imports need a secure browser context with Web Locks.");
-  return withRestoreLock({ mode: exclusive ? "exclusive" : "shared", ifAvailable: true }, async lock => {
+  return withStorageLock(LOCK, { mode: exclusive ? "exclusive" : "shared", ifAvailable: true }, async lock => {
     if (!lock) throw Error("Another tab is importing, restoring or clearing the cabinet. Try again shortly.");
     if (await planStore(loadPlan)) throw Error("Reload to finish an interrupted restore before importing.");
     storageSession.throwIfAborted();
@@ -152,7 +164,7 @@ export async function withImportAccess<T>(task: () => Promise<T>, exclusive = fa
 
 export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) {
   if (!navigator.locks) throw Error("Restore needs a secure browser context with Web Locks.");
-  await withRestoreLock({ ifAvailable: true }, async (lock) => {
+  await withStorageLock(LOCK, { ifAvailable: true }, async (lock) => {
     if (!lock) throw Error("Another tab is importing, restoring or checking the cabinet. Try again shortly.");
     await planStore(async (db) => {
       if (await loadPlan(db)) throw Error("Reload the cabinet to finish an interrupted restore.");

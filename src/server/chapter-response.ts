@@ -1,4 +1,4 @@
-import { interleaveHosts } from "./host-scheduler.ts";
+import { chapterHost, interleaveHosts } from "./host-scheduler.ts";
 import { encodeImageFrame } from "../lib/stream-frames.ts";
 
 type FetchPage = (url: string, signal: AbortSignal) => Promise<{ body: Uint8Array; mime: string }>;
@@ -11,9 +11,9 @@ export function chapterResponse(
   signal: AbortSignal,
   fetchPage: FetchPage,
 ) {
-  const order = interleaveHosts(urls);
+  const pending = interleaveHosts(urls).map((index) => ({ index, host: chapterHost(urls[index]) }));
+  const busy = new Map<string, number>();
   const downloads = new AbortController();
-  let cursor = 0;
   let active = 0;
   let stopped = false;
   let output: ReadableStreamDefaultController<Uint8Array>;
@@ -45,11 +45,27 @@ export function chapterResponse(
 
   function pump() {
     if (stopped) return;
-    while (!stopped && cursor < order.length && active < (output.desiredSize ?? 0)) {
+    while (!stopped && pending.length && active < (output.desiredSize ?? 0)) {
+      // Initial round-robin order breaks ties. When one source stalls,
+      // refill from a host with fewer outstanding requests first. The
+      // manifest is capped at 200 entries, so scanning it is bounded.
+      let next = 0;
+      let fewest = Infinity;
+      for (let i = 0; i < pending.length; i++) {
+        const count = busy.get(pending[i].host) ?? 0;
+        if (count < fewest) {
+          fewest = count;
+          next = i;
+          if (!count) break;
+        }
+      }
+      const [{ index, host }] = pending.splice(next, 1);
+      busy.set(host, fewest + 1);
       active++;
-      void send(order[cursor++]).then(
+      void send(index).then(
         () => {
           active--;
+          busy.set(host, busy.get(host)! - 1);
           pump();
         },
         (error) => {
@@ -60,7 +76,7 @@ export function chapterResponse(
         },
       );
     }
-    if (!stopped && cursor === order.length && !active) {
+    if (!stopped && !pending.length && !active) {
       stopped = true;
       signal.removeEventListener("abort", abort);
       output.close();

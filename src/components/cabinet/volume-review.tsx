@@ -1,6 +1,6 @@
 import { revealDialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCabinetSnapshot, pieceBlob } from "@/lib/cabinet-store";
 import type { StudioChapter, Volume } from "@/lib/studio";
 import { reviewVolume } from "@/lib/volume-review";
@@ -33,11 +33,20 @@ function CheckPages({ chapters, print, pageOffset }: Props) {
   const [count, setCount] = useState<number>();
   const [error, setError] = useState("");
   const current = useRef<AbortController | null>(null);
+  const status = useRef<HTMLParagraphElement>(null);
   const total = chapters.reduce((sum, chapter) => sum + chapter.pieces.length, 0);
   const busy = count !== undefined;
   useEffect(() => () => current.current?.abort(), []);
 
+  // The report changes the dialog height. Reveal the result without
+  // moving focus back from Cancel if the user has already tabbed away.
+  useLayoutEffect(() => {
+    if (status.current === document.activeElement)
+      status.current?.scrollIntoView({ block: "start" });
+  }, [busy, report, error]);
+
   async function run() {
+    status.current?.focus({ preventScroll: true });
     const controller = new AbortController();
     current.current = controller;
     setReport(undefined);
@@ -102,7 +111,7 @@ function CheckPages({ chapters, print, pageOffset }: Props) {
           </select>
         </label>
       )}
-      <p role="status">
+      <p role="status" ref={status} tabIndex={-1}>
         {busy
           ? "Checked " + count + " of " + total
           : report
@@ -121,7 +130,11 @@ function CheckPages({ chapters, print, pageOffset }: Props) {
           unavailable. Small details and subtle tints can escape sampling.
         </p>
       )}
-      <ol className="vs-list grow" aria-label="Page findings">
+      <ol
+        aria-label="Page findings"
+        className="max-h-[60dvh] shrink-0 overflow-auto"
+        tabIndex={report?.flagged ? 0 : undefined}
+      >
         {report?.rows
           .filter((row) => row.issues.length)
           .slice(0, 100)

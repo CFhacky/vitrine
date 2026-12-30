@@ -1,3 +1,5 @@
+import { uniqueJsonNames } from "./backup-json.ts";
+
 export const WAITING_KEY = "vitrine-waiting-v1";
 export type WaitingImport = {
   url: string;
@@ -16,6 +18,7 @@ export function readWaiting(raw: string | null): WaitingImport[] {
   }
   if (
     !Array.isArray(rows) ||
+    (raw !== null && !uniqueJsonNames(raw)) ||
     rows.some(
       (row) =>
         !row ||

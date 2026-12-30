@@ -3,7 +3,8 @@ import { writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
-import { mkdtemp, mkdir, writeFile, rm, rename, symlink, unlink } from "node:fs/promises";
+import fs, { mkdtemp, mkdir, writeFile, rm, rename, symlink, unlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { openLocalLibrary } from "./local-library.ts";
@@ -283,3 +284,119 @@ test("an interrupted watch reports the disconnected volume without leaking its p
     await watcher.close();
   }
 });
+
+test("a reference watcher cannot repeatedly demote an unchanged managed image", async (t) => {
+  const { output, source, bytes, reports, errors, open } = await fixture(t);
+  await writeFile(join(source, "page.png"), bytes);
+  const copy = await open();
+  try {
+    await copy.rescan();
+    const reference = await watchFolder(
+      output,
+      source,
+      "reference",
+      (report) => reports.push(report),
+      (error) => errors.push(error),
+    );
+    try {
+      await reference.rescan();
+      await copy.rescan();
+      await reference.rescan();
+      assert.deepEqual(errors, []);
+      assert.equal(reports.reduce((n, report) => n + report.saved, 0), 1);
+    } finally {
+      await reference.close();
+    }
+  } finally {
+    await copy.close();
+  }
+  await rename(source, source + "-away");
+  const offline = await openLocalLibrary(output);
+  try {
+    assert.equal(offline.list()[0].revision, 1);
+    assert.deepEqual(await offline.read(1), bytes);
+  } finally {
+    offline.close();
+  }
+  // A deliberate import can still choose reference mode.
+  await rename(source + "-away", source);
+  const manual = await openLocalLibrary(output, source);
+  try {
+    assert.equal(await manual.ingest(["page.png"], "reference"), 1);
+    assert.equal(manual.list()[0].mode, "reference");
+  } finally {
+    manual.close();
+  }
+});
+
+// Change the actual directory immediately after the host records its identity.
+// The same leaf name in each tree makes any unintended retarget visible.
+for (const alias of [true, false]) {
+  test("watch approval survives a switched " + (alias ? "junction" : "directory"), async (t) => {
+    const { output, source, bytes, errors, reports } = await fixture(t);
+    const selected = alias ? source + "-link" : source;
+    const other = source + "-replacement";
+    await mkdir(other);
+    await writeFile(join(source, "page.png"), bytes);
+    await writeFile(join(other, "page.png"), Buffer.concat([bytes, Buffer.from("replacement")]));
+    if (alias) await symlink(source, selected, "junction");
+    const stat = fs.stat;
+    let switched = false;
+    const hook = t.mock.method(fs, "stat", async (...args: unknown[]) => {
+      const result = await Reflect.apply(stat, fs, args);
+      if (!switched) {
+        switched = true;
+        if (alias) {
+          await unlink(selected);
+          await symlink(other, selected, "junction");
+        } else {
+          await rename(source, source + "-away");
+          await rename(other, source);
+        }
+      }
+      return result;
+    });
+    syncBuiltinESMExports();
+    let active;
+    try {
+      const opening = watchFolder(
+        output,
+        selected,
+        "copy",
+        (report) => reports.push(report),
+        (error) => errors.push(error),
+      );
+      if (!alias) {
+        await assert.rejects(
+          opening.then(async (watcher) => watcher.close()),
+          /source.*changed/i,
+        );
+        assert.ok(switched);
+        assert.deepEqual(await fs.readdir(output), []);
+        return;
+      }
+      active = await opening;
+      await active.rescan();
+      assert.ok(switched);
+      assert.ok(errors.some((error) => /source.*changed/i.test(String(error))));
+      assert.equal(reports.length, 0);
+      await unlink(selected);
+      await symlink(source, selected, "junction");
+      await active.rescan();
+      assert.equal(
+        reports.reduce((n, r) => n + r.saved, 0),
+        1,
+      );
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+      await active?.close();
+    }
+    const offline = await openLocalLibrary(output);
+    try {
+      assert.deepEqual(await offline.read(1), bytes);
+    } finally {
+      offline.close();
+    }
+  });
+}

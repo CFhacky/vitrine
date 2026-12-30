@@ -1,6 +1,7 @@
 // Run with node scripts/audit-browser.mjs --storage-gate. Two real React
 // consumers must stop editing when either IndexedDB connection is outdated.
 import assert from "node:assert/strict";
+import { fillPreferenceStorage } from "./restore-quota.mjs";
 
 export async function checkStorageGate(freshCabinet) {
   await damagedCheckpoints(freshCabinet);
@@ -140,6 +141,7 @@ async function damagedCheckpoints(freshCabinet) {
     { id: "restore-test", changes: [change, { ...change, after: "mono" }] },
     { id: "restore-test", changes: [{ ...change, key: "vitrine-url" }] },
     { id: "restore-test", changes: [{ ...change, after: "private-fixture" }] },
+    { id: "restore-test", changes: [{ key: "vitrine-progress", before: null, after: "private-fixture{" }] },
   ];
   const page = await freshCabinet();
   // A stored undefined is distinct from an absent key in IndexedDB.
@@ -175,6 +177,26 @@ async function damagedCheckpoints(freshCabinet) {
     assert.deepEqual(await inspect(false), [[value], "midnight", "midnight"]);
     assert.equal(await page.getByRole("button", { name: "Cabinet backup" }).count(), 0);
   }
+  console.log("PASS unreadable recovery plans retained without editor startup or preference writes.");
+
+  // Before may be unreadable. Rollback must still preserve the exact bytes.
+  // Browser quota errors include the storage key, which can contain a private shelf name.
+  const key = "vitrine-reader:private-fixture";
+  const before = "private-fixture{" + "x".repeat(128 * 1024);
+  const recovery = { id: "rollback-test", changes: [{ key, before, after: null }] };
+  await inspect(true, recovery);
+  const freeSpace = await fillPreferenceStorage(page);
+  await page.reload();
+  const alert = page.getByRole("alert");
+  await alert.waitFor({timeout: 5000});
+  assert.doesNotMatch(await alert.innerText(), /private-fixture/);
+  assert.match(await alert.innerText(), /quota/i);
+  assert.deepEqual((await inspect(false))[0], [recovery]);
+  await freeSpace();
+  await page.reload();
+  await page.getByText(/Interrupted restore rolled back/).waitFor();
+  assert.equal(await page.evaluate(key => localStorage.getItem(key), key), before);
+  assert.deepEqual((await inspect(false))[0], []);
   await page.context().close();
-  console.log("PASS five unreadable recovery plans retained without editor startup or preference writes.");
+  console.log("PASS quota failure hid the shelf key, retained the plan and retried legacy bytes exactly.");
 }

@@ -12,7 +12,7 @@ export type ImageFrame = {
 };
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
 /** Encode `[4-byte headerLenBE][UTF-8 JSON header][image bytes]`. */
 export function encodeImageFrame(header: ImageFrameHeader, bytes: Uint8Array = new Uint8Array(0)): Uint8Array {
@@ -24,47 +24,95 @@ export function encodeImageFrame(header: ImageFrameHeader, bytes: Uint8Array = n
   return out;
 }
 
-/** Incrementally decode image frames from a byte stream regardless of network chunk boundaries. */
-export async function* readImageFrames(stream: ReadableStream<Uint8Array>): AsyncGenerator<ImageFrame> {
-  const reader = stream.getReader();
-  let buffer: Uint8Array = new Uint8Array(0);
+// Match downloadPublicImage. Reject invalid lengths before allocating a body.
+const maxBody = 12 * 1024 * 1024;
 
-  const append = (chunk: Uint8Array) => {
-    if (buffer.length === 0) {
-      buffer = chunk;
-      return;
-    }
-    const merged = new Uint8Array(buffer.length + chunk.length);
-    merged.set(buffer, 0);
-    merged.set(chunk, buffer.length);
-    buffer = merged;
-  };
-
+function decodeHeader(bytes: Uint8Array): ImageFrameHeader {
+  let header: ImageFrameHeader;
   try {
-    while (true) {
-      while (buffer.length >= 4) {
-        const headerLen = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength).getUint32(0, false);
-        if (headerLen <= 0 || headerLen > 64 * 1024) {
-          throw new Error("Invalid chapter stream header.");
+    header = JSON.parse(textDecoder.decode(bytes));
+  } catch {
+    throw new Error("Invalid chapter stream header.");
+  }
+  if (
+    !header ||
+    !Number.isSafeInteger(header.index) ||
+    header.index < 0 ||
+    typeof header.url !== "string" ||
+    typeof header.mime !== "string" ||
+    (header.error !== undefined && typeof header.error !== "string") ||
+    !Number.isSafeInteger(header.byteLength) ||
+    header.byteLength < 0 ||
+    header.byteLength > maxBody
+  )
+    throw new Error("Invalid chapter stream header.");
+  return header;
+}
+
+/** Incrementally decode complete frames, preserving source indices and arrival order. */
+export async function* readImageFrames(
+  stream: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): AsyncGenerator<ImageFrame> {
+  const reader = stream.getReader();
+  let chunk: Uint8Array | undefined;
+  let offset = 0;
+  let ended = false;
+  let released = false;
+
+  function release() {
+    if (released) return;
+    released = true;
+    // A stopped import must stop the producer too. A disconnected producer
+    // may reject cancellation, which must not mask a framing error or abort.
+    if (!ended) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+
+  // Copy each input byte once, directly into its final field. The unread
+  // suffix may contain more frames, or just part of the next size prefix.
+  async function fill(target: Uint8Array, allowEnd = false) {
+    let written = 0;
+    while (written < target.length) {
+      signal?.throwIfAborted();
+      if (!chunk) {
+        const result = await reader.read();
+        signal?.throwIfAborted();
+        if (result.done) {
+          ended = true;
+          if (allowEnd && written === 0) return false;
+          throw new Error("Chapter stream ended mid-frame.");
         }
-        if (buffer.length < 4 + headerLen) break;
-        const headerJson = textDecoder.decode(buffer.subarray(4, 4 + headerLen));
-        const header = JSON.parse(headerJson) as ImageFrameHeader;
-        const bodyLen = Math.max(0, header.byteLength || 0);
-        const frameTotal = 4 + headerLen + bodyLen;
-        if (buffer.length < frameTotal) break;
-        const bytes = buffer.slice(4 + headerLen, frameTotal);
-        buffer = buffer.subarray(frameTotal);
-        yield { header, bytes };
+        chunk = result.value;
+        offset = 0;
       }
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value && value.length > 0) append(value);
+      const count = Math.min(target.length - written, chunk.length - offset);
+      target.set(count === chunk.length ? chunk : chunk.subarray(offset, offset + count), written);
+      offset += count;
+      written += count;
+      if (offset === chunk.length) chunk = undefined;
     }
-    if (buffer.length > 0) {
-      throw new Error("Chapter stream ended mid-frame.");
+    return true;
+  }
+
+  signal?.addEventListener("abort", release, { once: true });
+  try {
+    const prefix = new Uint8Array(4);
+    const size = new DataView(prefix.buffer);
+    while (await fill(prefix, true)) {
+      const length = size.getUint32(0, false);
+      if (!length || length > 64 * 1024) throw new Error("Invalid chapter stream header.");
+      const json = new Uint8Array(length);
+      await fill(json);
+      signal?.throwIfAborted();
+      const header = decodeHeader(json);
+      const bytes = new Uint8Array(header.byteLength);
+      await fill(bytes);
+      signal?.throwIfAborted();
+      yield { header, bytes };
     }
   } finally {
-    reader.releaseLock();
+    signal?.removeEventListener("abort", release);
+    release();
   }
 }

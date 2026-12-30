@@ -438,6 +438,7 @@ export async function openLocalLibrary(
   directory: string,
   source?: string,
   intent: "open" | "resume" = "open",
+  watchedRoot?: BigIntStats,
 ) {
   const root = await realpath(directory);
   const input =
@@ -448,6 +449,10 @@ export async function openLocalLibrary(
           return undefined;
         });
   const sourceRoot = input ? await lstat(input, { bigint: true }) : undefined;
+  // Reject a substituted watch root before a fresh catalog can be bound
+  // to the wrong source, even when every relative filename matches.
+  if (watchedRoot && (!sourceRoot || input !== source || !sameIdentity(watchedRoot, sourceRoot)))
+    throw new SourceUnavailable("Watched source changed. Reconnect the original folder.");
   if (sourceRoot && !sourceRoot.isDirectory()) throw Error("Choose a source directory.");
   // Keep the absolute path out of the catalog. A replacement drive or a
   // different directory mounted at the same path must not retarget references.
@@ -645,11 +650,18 @@ export async function openLocalLibrary(
       const expected = new Map(
         rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
       );
-      return importBatch([...expected.keys()], "copy", signal, progress, {
-        id,
-        expected,
-        pollStop,
-      });
+      try {
+        return await importBatch([...expected.keys()], "copy", signal, progress, {
+          id,
+          expected,
+          pollStop,
+        });
+      } catch (error) {
+        // A remount during the scan or SQLite lock wait can first appear
+        // as a missing page. Pause this drain before starting another job.
+        if (!signal?.aborted && !storageFailure(error)) await connectedSource();
+        throw error;
+      }
     }
     function ingest(
       names: string[],
@@ -664,13 +676,16 @@ export async function openLocalLibrary(
       mode: Mode,
       signal?: AbortSignal,
       progress?: (done: number) => void,
-      queued?: {
-        id: string;
-        expected: Map<string, { digest: unknown; prior: unknown }>;
-        pollStop?: () => void;
-      },
+      request?:
+        | "watch"
+        | {
+            id: string;
+            expected: Map<string, { digest: unknown; prior: unknown }>;
+            pollStop?: () => void;
+          },
     ) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
+      const queued = request === "watch" ? undefined : request;
       const names = queued ? selection : selectionPaths(selection);
       async function checkCatalog() {
         if (!sameIdentity(catalogFile, await lstat(catalog)))
@@ -717,7 +732,13 @@ export async function openLocalLibrary(
         let saved = 0;
         for (const item of pending) {
           const prior = latest.get(item.name);
-          if (prior?.digest === item.digest && prior.mode === mode) continue;
+          // An automatic reference scan must not demote an unchanged
+          // managed page. Explicit imports still honor either choice.
+          if (
+            prior?.digest === item.digest &&
+            (prior.mode === mode || (request === "watch" && prior.mode === "copy"))
+          )
+            continue;
           if (queued && (prior?.revision ?? null) !== queued.expected.get(item.name)?.prior)
             throw Error("Queued revision changed. Review the current catalog.");
           if (prior?.revision !== priorRevisions.get(item.name))
@@ -924,6 +945,9 @@ export async function openLocalLibrary(
     return {
       snapshot: createSnapshot,
       ingest,
+      reconcileImage(name: string, mode: Mode, signal: AbortSignal) {
+        return importBatch([name], mode, signal, undefined, "watch");
+      },
       list,
       isCurrentCopy(name: string, revision: number, digest: string) {
         const row = latest.get(name);

@@ -114,12 +114,16 @@ export function hostScheduler() {
   };
 }
 
+export function chapterHost(url: string) {
+  return URL.parse(url)?.hostname.toLowerCase().replace(/\.$/, "") ?? "";
+}
+
 // Interleave hosts before filling stream lanes. Frame indexes must still
 // match the original manifest regardless of download completion order.
 export function interleaveHosts(urls: string[]) {
   const buckets = new Map<string, number[]>();
   urls.forEach((url, index) => {
-    const host = URL.parse(url)?.hostname.toLowerCase().replace(/\.$/, "") ?? "";
+    const host = chapterHost(url);
     if (!buckets.has(host)) buckets.set(host, []);
     buckets.get(host)!.push(index);
   });

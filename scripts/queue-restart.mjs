@@ -10,16 +10,21 @@ import { join } from "node:path";
 import { chromium } from "playwright";
 
 export async function partialChapterRestart(bundle, queue, submit) {
+  // node scripts/queue-browser.mjs --stop-stream exercises keyboard cancellation.
+  if (process.argv.includes("--stop-stream")) return restart(bundle, queue, submit, null, "stop");
   // node scripts/queue-browser.mjs --repair-inventory runs the two-shelf restart check.
   if (process.argv.includes("--repair-inventory")) return restart(bundle, queue, submit, "repair");
   // node scripts/queue-browser.mjs --versionchange targets the interrupted upgrade.
-  if (process.argv.includes("--versionchange")) return restart(bundle, queue, submit, null, true);
+  if (process.argv.includes("--versionchange"))
+    return restart(bundle, queue, submit, null, "versionchange");
   for (const drift of [null, "truncated", "reordered"]) await restart(bundle, queue, submit, drift);
-  await restart(bundle, queue, submit, null, true);
+  await restart(bundle, queue, submit, null, "versionchange");
   await restart(bundle, queue, submit, "repair");
+  await restart(bundle, queue, submit, null, "stop");
 }
 
-async function restart(bundle, queue, submit, drift, versionchange = false) {
+async function restart(bundle, queue, submit, drift, mode = "crash") {
+  const versionchange = mode === "versionchange";
   const repair = drift === "repair";
   let interrupted;
   const inventory = Object.fromEntries(
@@ -381,6 +386,45 @@ async function restart(bundle, queue, submit, drift, versionchange = false) {
     assert.equal(before.jobs[0].state, "pending");
     assert.deepEqual(before.jobs[0].expected, first);
     assert.deepEqual(requests, [first]);
+    if (mode === "stop") {
+      // Keep the HTTP response open mid-frame. Only the browser can close it.
+      await Promise.all([
+        once(interrupted, "close", { signal: AbortSignal.timeout(8000) }),
+        owner.getByRole("button", { name: "Stop", exact: true }).press("Enter"),
+      ]);
+      assert.equal(interrupted.writableEnded, false);
+      await owner.getByRole("button", { name: "Resume queue", exact: true }).waitFor();
+      const partial = await stored(peer);
+      const gaps = first.filter((url) => !committed.includes(url));
+      assert.deepEqual(partial.rows, [queue[1]]);
+      assert.deepEqual(partial.saved, before.saved);
+      assert.equal(partial.jobs[0].state, "incomplete");
+      assert.deepEqual(partial.jobs[0].missing, gaps);
+      assert.deepEqual(requests, [first]);
+      const incomplete = owner.getByRole("region", { name: "Incomplete imports" });
+      await incomplete.getByRole("button", { name: "Retry", exact: true }).press("Enter");
+      await owner
+        .locator('#vt-import [aria-busy="false"]')
+        .filter({ hasText: "Import finished" })
+        .waitFor();
+      const fixed = await stored(peer);
+      assert.deepEqual(requests, [first, gaps]);
+      assert.deepEqual(fixed.rows, [queue[1]]);
+      assert.deepEqual(
+        fixed.saved.map((p) => p.imageUrl),
+        first,
+      );
+      assert.deepEqual(
+        fixed.saved.filter((p) => committed.includes(p.imageUrl)),
+        before.saved,
+      );
+      assert.equal(fixed.jobs[0].state, "complete");
+      assert.deepEqual([...errors, ...fixed.issues, ...fixed.quarantine], []);
+      console.log(
+        "PASS keyboard Stop closed an unfinished HTTP response, retained 10 pages and the waiting job, and Retry fetched only 4 gaps.",
+      );
+      return;
+    }
     if (versionchange) {
       // A failed peer upgrade closes existing v1 connections but leaves
       // their stores intact. Complete the partial response after invalidation.

@@ -14,6 +14,13 @@ test("reject malformed stored queue entries", () => {
   assert.throws(() => readWaiting("https://example.org/private?title=Café"), {
     message: "Could not read the saved import queue.",
   });
+  assert.throws(
+    () =>
+      readWaiting(
+        '[{"url":"https://example.org/a","\\u0075rl":"https://example.org/b","from":"","to":""}]',
+      ),
+    { message: "Could not read the saved import queue." },
+  );
   assert.throws(() => enqueue([], { url: "", from: "", to: "" }));
 });
 
