@@ -2,6 +2,8 @@
 // its exact bytes independently so the current writer cannot hide a regression.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -97,8 +99,17 @@ async function restore(open, file) {
   return open();
 }
 
-export async function restoreLegacy(open) {
+export async function restoreLegacy(open, root) {
   const owner = await open();
+  const original = join(root, "88e9b3d.vitrine");
+  await writeFile(original, archive());
+  await owner.evaluate(() => {
+    const picker = document.createElement("input");
+    picker.type = "file";
+    document.body.appendChild(picker);
+  });
+  const picker = owner.locator("input[type=file]");
+  await picker.setInputFiles(original);
   // This archive predates notebooks. An empty cabinet can still have
   // notes referring to removed pages, plus settings from a previous import.
   const note = {
@@ -110,18 +121,32 @@ export async function restoreLegacy(open) {
     tags: ["archive"],
     changed: "2026-12-30T00:00:00Z",
   };
-  await owner.evaluate(
-    async ({ bytes, note }) => {
-      localStorage.setItem("vitrine-notebook-v1", JSON.stringify([note]));
-      localStorage.setItem("vitrine-reader:unsorted", '{"mode":"scroll"}');
-      localStorage.setItem("vitrine-theme", "mono");
-      localStorage.setItem("vitrine-progress", '{"seen":["removed-page"]}');
-      const api = window.vitrine;
-      window.copy = await api.decodeBackup(new Blob([new Uint8Array(bytes)]));
-      api.validateBackupPreferences(window.copy.preferences);
-    },
-    { bytes: Array.from(archive()), note },
-  );
+  await picker.evaluate(async (input, note) => {
+    localStorage.setItem("vitrine-notebook-v1", JSON.stringify([note]));
+    localStorage.setItem("vitrine-reader:unsorted", '{"mode":"scroll"}');
+    localStorage.setItem("vitrine-theme", "mono");
+    localStorage.setItem("vitrine-progress", '{"seen":["removed-page"]}');
+    const api = window.vitrine;
+    window.copy = await api.decodeBackup(input.files[0], undefined, {
+      signal: new AbortController().signal,
+    });
+    api.validateBackupPreferences(window.copy.preferences);
+  }, note);
+  // Make sure the browser no longer has access to the same file before
+  // restoring. This writer predates per-page digests and notebook records.
+  await rename(original, original + ".away");
+  const failure = await picker.evaluate(async (input) => {
+    try {
+      await window.vitrine.decodeBackup(input.files[0], undefined, {
+        signal: new AbortController().signal,
+      });
+      return "still readable";
+    } catch (error) {
+      return error.name;
+    }
+  });
+  assert.match(failure, /^(NotReadableError|NotFoundError)$/);
+  await picker.setInputFiles([]);
   const peer = await open();
   const edited = {
     ...note,
@@ -178,7 +203,7 @@ export async function restoreLegacy(open) {
     "PASS omitted notebook retained a concurrent edit, explicit null reset reader settings and present preferences replaced stale values.",
   );
   console.log(
-    "PASS 88e9b3d archive, original PNG, decimal chapter resume, bookmarks, covers and legacy preferences.",
+    "PASS 88e9b3d archive renamed after verification, original PNG, decimal chapter resume, bookmarks, covers and legacy preferences.",
   );
 }
 

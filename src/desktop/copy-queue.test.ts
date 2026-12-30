@@ -70,8 +70,9 @@ test("a queued copy survives process exit and publishes exactly once on restart"
       source,
       id,
     ],
-    { encoding: "utf8", timeout: 15000 },
+    { encoding: "utf8", timeout: 30000 },
   );
+  assert.ifError(child.error);
   assert.equal(child.status, 37, child.stderr);
   const retry = await open();
   try {

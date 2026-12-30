@@ -22,6 +22,7 @@ export async function watchFolder(
   mode: "copy" | "reference",
   report: (result: ScanResult) => void,
   onError: (error: unknown) => void,
+  options: { existingOnly?: boolean } = {},
 ) {
   // The catalog checks identity when importing. Empty scans never call
   // reconcileImage, so independently verify the watched folder before reporting loss.
@@ -42,7 +43,12 @@ export async function watchFolder(
   }
   // Use the approved path throughout. Re-resolving a picker junction can
   // bind the catalog to a different tree than the one checked above.
-  const db = await openLocalLibrary(directory, approved, "open", identity);
+  const db = await openLocalLibrary(
+    directory,
+    approved,
+    options.existingOnly ? "resume" : "open",
+    identity,
+  );
   const controller = new AbortController();
   const { signal } = controller;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,6 +102,8 @@ export async function watchFolder(
     return running;
   }
   try {
+    if (options.existingOnly && db.pendingCopies().length)
+      throw Error("Finish pending copies before watching.");
     const watcher = watch(approved, () => {
       if (signal.aborted) return;
       clearTimeout(timer);

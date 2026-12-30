@@ -282,6 +282,21 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 
 The commands run locally and stop when the requested operation finishes. They do not install a service or prompt for drive access. Use only test copies here. Keep paths and titles out of shared terminal logs and shell history.
 
+### Index a folder in place
+
+Use `node --experimental-strip-types scripts/native-import.mjs reference Scans Links` with a **new** catalog called `Links`. The originals stay in the input tree. Run `node --experimental-strip-types scripts/native-import.mjs check-source Scans Links` to compare linked images. If the source is unavailable or an image has changed, keep the original catalog for comparison. A snapshot records references without their image bytes. A browser transfer requires managed copies.
+
+### Watch one folder
+
+Choose one command after the initial import has finished. Leave the terminal open. Ctrl+C stops the watch. Neither command installs a background service.
+
+```sh
+node --experimental-strip-types scripts/native-import.mjs watch-copy Scans Trial
+node --experimental-strip-types scripts/native-import.mjs watch-reference Scans Links
+```
+
+The watcher checks the top level on startup and after local file events settle. Subfolders are included only during the initial import. Watch up to 4,096 supported images. The report counts saved revisions, missing names and failed images. Removing an input file leaves the earlier record intact. A reference watch keeps existing managed copies of unchanged images. A changed input becomes a new revision in the selected mode. If a drive disconnects, reconnect it and restart the command. Stop the watch before making a separate snapshot or transfer.
+
 ## Which recovery copy to test
 
 Use generated inputs and separate destinations. Keep the original until a fresh profile or a second catalog has opened the copy and you have checked the pages. All three formats can contain private information.

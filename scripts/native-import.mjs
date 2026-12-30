@@ -1,3 +1,4 @@
+import { watchFolder } from "../src/desktop/watch-folder.ts";
 // Offline development host. No web endpoint, network provider or implicit roots.
 // The operator supplies a private scratch input and an unused catalog path.
 import { createHash, randomUUID } from "node:crypto";
@@ -93,6 +94,11 @@ async function stage(input, destination) {
   check();
   const db = await openLocalLibrary(directory, source, "open", identity);
   try {
+    if (action === "reference") {
+      const pages = await db.ingest(names, "reference", signal);
+      output({ state: "referenced", pages, ignored });
+      return;
+    }
     await db.queueCopy(names, signal);
     output({ state: "queued", pages: names.length, ignored });
   } finally {
@@ -216,6 +222,10 @@ async function inspect(directory, destination, title) {
 try {
   const usage = new Map([
     ["stage", 2],
+    ["reference", 2],
+    ["check-source", 2],
+    ["watch-copy", 2],
+    ["watch-reference", 2],
     ["resume", 2],
     ["check", 1],
     ["snapshot", 2],
@@ -223,9 +233,11 @@ try {
   ]);
   if (usage.get(action) !== args.length || args.some((value) => !value.trim()))
     throw new Guidance(
-      "Use stage INPUT NEW_CATALOG, resume INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer CATALOG NEW.vitrine TITLE.",
+      "Use stage or reference INPUT NEW_CATALOG, resume, watch-copy, watch-reference or check-source INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer CATALOG NEW.vitrine TITLE.",
     );
-  if (action === "stage") await stage(...args);
+  if (action === "stage" || action === "reference") await stage(...args);
+  else if (action === "check-source") await checkSource(...args);
+  else if (action === "watch-copy" || action === "watch-reference") await watch(...args);
   else if (action === "resume") await resume(...args);
   else await inspect(...args);
 } catch (error) {
@@ -240,4 +252,57 @@ try {
           : "Operation failed. Check input, catalog, permissions and available space. Preserve all existing copies.";
   console.error(message);
   process.exitCode = signal.aborted ? 130 : 1;
+}
+async function checkSource(input, directory) {
+  const db = await openLocalLibrary(directory, input, "resume");
+  try {
+    const current = db.list();
+    let checked = 0,
+      unavailable = 0;
+    for (const row of current) {
+      if (row.mode !== "reference") continue;
+      signal.throwIfAborted();
+      try {
+        await db.read(Number(row.revision), signal);
+        checked++;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (storageFailure(error)) throw error;
+        unavailable++;
+      }
+    }
+    output({ state: "references", checked, unavailable });
+    if (unavailable) process.exitCode = 1;
+  } finally {
+    db.close();
+  }
+}
+
+async function watch(input, directory) {
+  signal.throwIfAborted();
+  const complete = Promise.withResolvers();
+  const stop = () => complete.resolve();
+  signal.addEventListener("abort", stop, { once: true });
+  process.on("SIGTERM", stop);
+  let watcher;
+  try {
+    // A watch must never create a replacement catalog on a missing drive.
+    // One failing scan stops the command. Leave every committed page intact.
+    watcher = await watchFolder(
+      directory,
+      input,
+      action === "watch-copy" ? "copy" : "reference",
+      ({ saved, failed, missing }) =>
+        output({ state: "scanned", saved, failed: failed.length, missing: missing.length }),
+      (error) => complete.resolve(error),
+      { existingOnly: true },
+    );
+    const failure = await complete.promise;
+    if (failure) throw failure;
+  } finally {
+    await watcher?.close();
+    signal.removeEventListener("abort", stop);
+    process.off("SIGTERM", stop);
+  }
+  output({ state: "stopped" });
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createOfflineReader } from "./offline-reader";
 import { createOfflineRenderer } from "./offline-renderer";
 
@@ -65,6 +65,7 @@ export function OfflineReaderView({
   const [state, setState] = useState<"shown" | "unavailable" | "offline">("offline");
   const retry = useRef<HTMLButtonElement>(null);
   const status = useRef<HTMLParagraphElement>(null);
+  const statusId = useId();
   const [loading, setLoading] = useState(false);
   const issue = useMemo(() => pageListIssue(pages), [pages]);
 
@@ -88,7 +89,12 @@ export function OfflineReaderView({
       setLoading(false);
       setOrdinal(String(result.ordinal));
       setPosition("Chapter " + result.chapter + " · Page " + result.page);
-      if (retry.current && document.activeElement === retry.current) region.current?.focus();
+      if (
+        result.status !== "unavailable" &&
+        retry.current &&
+        document.activeElement === retry.current
+      )
+        region.current?.focus();
       // Keep focus inside the preview while the fit control unmounts.
       if (result.status !== "shown" && fitButton.current === document.activeElement)
         viewport.current?.focus({ preventScroll: true });
@@ -119,6 +125,15 @@ export function OfflineReaderView({
         ? "Page unavailable. Check the local copy and retry."
         : "";
 
+  // Rewrapping the toolbar can push the focused control or the entire
+  // page offscreen. Reveal it without resetting the reader's pan.
+  function revealFocus() {
+    const focus = document.activeElement;
+    const section = region.current;
+    if (!focus || !section?.contains(focus) || help.current?.open) return;
+    (focus === section ? viewport.current : focus)?.scrollIntoView({ block: "nearest" });
+  }
+
   useLayoutEffect(() => {
     // At large text sizes the page can start below the viewport. Keep
     // focused controls in view if the user moved focus while waiting.
@@ -126,6 +141,8 @@ export function OfflineReaderView({
     if (loading || !area) return;
     if (state !== "shown") {
       if (document.activeElement === area) (retry.current ?? region.current)?.focus();
+      if (document.activeElement === retry.current)
+        retry.current?.scrollIntoView({ block: "nearest" });
       // There is no image to scroll to on a disconnected page. Keep the
       // notice visible on reflow without scrolling away from Retry or Go.
       const text = status.current;
@@ -139,8 +156,10 @@ export function OfflineReaderView({
       return () => observer.disconnect();
     }
     area.scrollTop = 0;
-    if (document.activeElement === region.current || document.activeElement === area)
-      area.scrollIntoView({ block: "nearest" });
+    revealFocus();
+    const observer = new ResizeObserver(revealFocus);
+    if (region.current) observer.observe(region.current);
+    return () => observer.disconnect();
   }, [loading, state, position, fitWidth, closed]);
 
   useEffect(() => {
@@ -267,6 +286,22 @@ export function OfflineReaderView({
           <dialog
             ref={help}
             aria-label="Keyboard help"
+            onClose={(event) => {
+              // A pending read can replace Fit or Retry while the modal is
+              // open. Some engines leave focus on the hidden Close button
+              // briefly before dropping it to the body.
+              if (event.currentTarget.open) return;
+              const target = document.activeElement;
+              if (
+                target === document.body ||
+                event.currentTarget.contains(target) ||
+                (target === viewport.current && state !== "shown")
+              ) {
+                const fallback = state === "shown" ? viewport.current : region.current;
+                (retry.current ?? fallback)?.focus();
+              }
+              if (state === "shown") revealFocus();
+            }}
             style={{
               maxWidth: "min(34rem, 92vw)",
               maxHeight: "80vh",
@@ -349,13 +384,19 @@ export function OfflineReaderView({
               Go
             </button>
           </form>
-          <p ref={status} role="status" aria-atomic="true">
+          <p id={statusId} ref={status} role="status" aria-atomic="true">
             {loading
               ? "Loading page…"
               : [position, notice, message.trim()].filter(Boolean).join(" ")}
           </p>
           {state === "unavailable" && (
-            <button type="button" ref={retry} style={control} onClick={() => navigate("retry")}>
+            <button
+              type="button"
+              ref={retry}
+              style={control}
+              aria-describedby={statusId}
+              onClick={() => navigate("retry")}
+            >
               Retry page
             </button>
           )}
@@ -379,6 +420,7 @@ export function OfflineReaderView({
             ref={viewport}
             role="group"
             aria-label="Page viewport"
+            aria-describedby={statusId}
             tabIndex={state === "shown" ? 0 : -1}
             style={{ maxHeight: "70vh", overflow: "auto" }}
           >

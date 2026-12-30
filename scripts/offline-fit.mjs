@@ -39,7 +39,12 @@ try {
     ctx.fillStyle = "#164267";
     ctx.fillRect(0, 1800, 720, 1800);
     const png = await new Promise((resolve) => source.toBlob(resolve));
-    window.fixturePages = [1, 2].map((page) => ({ chapter: 1, page, requiresSource: false }));
+    // Reuse one image to exercise five-digit page positions without bulk decoding.
+    window.fixturePages = Array.from({ length: 12_345 }, (_, i) => ({
+      chapter: 1,
+      page: i + 1,
+      requiresSource: false,
+    }));
     window.fixturePages.push({ chapter: 2, page: 1, requiresSource: true });
     window.turns = [];
     window.fixtureBlob = async (ordinal) => {
@@ -78,6 +83,8 @@ try {
   assert.ok(await close.evaluate((el) => document.activeElement === el));
   assert.match(await dialog.innerText(), /Page Down/);
   assert.match(await dialog.innerText(), /Shift/);
+  assert.match(await dialog.innerText(), /Left and Right turn pages in the reading direction/);
+  assert.ok((await dialog.innerText()).includes("Use [ and ] for the previous and next chapters"));
   assert.ok(
     await dialog.evaluate(
       (el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight,
@@ -114,11 +121,35 @@ try {
   assert.ok(Math.abs(wide.height - wide.width * 5) < 1 && wide.documentWidth <= 320);
   assert.deepEqual(wide.pixels, whole.pixels);
   await page.keyboard.press("Shift+ArrowDown");
-  assert.ok((await geometry()).top > 0);
+  const pan = (await geometry()).top;
+  assert.ok(pan > 0);
+  const viewport = page.getByRole("group", { name: "Page viewport" });
+  const visible = async (target, focused = target) => {
+    await page.evaluate(
+      () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+    );
+    assert.ok(await focused.evaluate((el) => el === document.activeElement));
+    assert.ok(
+      await target.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return box.height > 0 && box.top >= -1 && box.bottom <= innerHeight + 1;
+      }),
+      String(target) + " must remain in view",
+    );
+  };
+  const rotate = async (width, height, dir) => {
+    await page.evaluate((dir) => (document.documentElement.dir = dir), dir);
+    await page.setViewportSize({ width, height });
+  };
+  await rotate(568, 320, "rtl");
+  await rotate(320, 240, "rtl");
+  await visible(viewport);
+  assert.equal((await geometry()).top, pan);
   assert.deepEqual(await page.evaluate(() => window.turns), [1]);
-  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowLeft");
   await page.getByRole("status").filter({ hasText: "Chapter 1 · Page 2" }).waitFor();
   assert.equal((await geometry()).top, 0);
+  await rotate(320, 480, "ltr");
   await button("Fit page").press("Enter");
   await button("Fit width").waitFor();
   assert.deepEqual(await geometry(), whole);
@@ -130,8 +161,27 @@ try {
       .evaluate((el) => el === document.activeElement),
     "Focus must leave a hidden image",
   );
+  await rotate(320, 240, "rtl");
+  await page.keyboard.press("ArrowRight");
+  await page.getByRole("img", { name: "Chapter 1 · Page 12345" }).waitFor();
+  await page.keyboard.press("?");
+  await dialog.waitFor();
+  await rotate(568, 320, "ltr");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await visible(viewport, page.getByRole("region"));
+  const nextChapter = button("Next chapter");
+  await nextChapter.focus();
+  await rotate(320, 240, "rtl");
+  await visible(nextChapter);
+  await rotate(568, 320, "ltr");
+  await visible(nextChapter);
+  await rotate(320, 480, "ltr");
   await page.keyboard.press("Home");
   await button("Fit width").waitFor();
+  console.log(
+    "PASS keyboard focus and pan after rotation, direction changes and a 12,345-page chapter.",
+  );
   if (browser.browserType?.().name() === "chromium") {
     // Increase only text size so the page-number field can outgrow its
     // label even though the rest of the controls wrap.
@@ -208,7 +258,7 @@ try {
   );
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => window.previewClosed);
-  assert.deepEqual(await page.evaluate(() => window.turns), [1, 2, 1]);
+  assert.deepEqual(await page.evaluate(() => window.turns), [1, 2, 12345, 1]);
   assert.deepEqual(errors, []);
   console.log(
     "PASS 320 px, 200% text, portrait fit, keyboard pan, page reset, unchanged pixel samples and no extra reads.",

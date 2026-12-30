@@ -125,7 +125,7 @@ try {
     if (mode === "legacy") {
       if (boundary === "editions") await restoreEditions(open);
       else if (boundary === "sparse") await restoreSparsePage(open);
-      else await restoreLegacy(open);
+      else await restoreLegacy(open, root);
       assert.deepEqual(errors, []);
       await context.close();
       continue;

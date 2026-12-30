@@ -1,12 +1,14 @@
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { decodeBackup } from "../src/lib/backup.ts";
-import { verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
+import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 import { fixturePng } from "./fixture-png.mjs";
 
 const command = fileURLToPath(new URL("native-import.mjs", import.meta.url));
@@ -74,4 +76,199 @@ test("separate desktop processes stage, resume, detach and transfer a private fo
   await writeFile(join(objects, (await readdir(objects))[0]), first.subarray(0, 10));
   assert.equal(run(1, "check", catalog)[0].managedIntact, false);
   assert.equal((await verifyRecoverySnapshot(snapshot, receipt.catalogDigest)).objects, 2);
+});
+
+// Inject the race only in the disposable CLI process. Perform the real
+// filesystem operations and check the pending handle is closed on exit.
+const probe = `
+  import fs from "node:fs/promises";
+  import { syncBuiltinESMExports } from "node:module";
+  import { basename, dirname } from "node:path";
+  const { event, catalog } = process.env;
+  const [action, , path] = process.argv.slice(2);
+  const parent = dirname(path);
+  const { open, opendir, link } = fs;
+  let hit = false, pending;
+  async function redirect() {
+    hit = true;
+    await fs.rename(parent, parent + "-moved");
+    await fs.symlink(catalog, parent, "junction");
+  }
+  fs.opendir = async (...args) => {
+    if (!hit && action === "stage") await redirect();
+    return opendir(...args);
+  };
+  fs.open = async (name, ...args) => {
+    if (!hit && event === "transfer" && basename(dirname(name)) === "objects") await redirect();
+    const handle = await open(name, ...args);
+    if (basename(name).startsWith(".vitrine-export-")) {
+      pending = handle;
+      if (event === "stop") {
+        hit = true;
+        process.emit("SIGINT");
+      }
+    }
+    return handle;
+  };
+  fs.link = async (from, to) => {
+    if (event === "append") {
+      hit = true;
+      await fs.appendFile(from, "changed");
+    }
+    await link(from, to);
+    if (event === "replace") {
+      hit = true;
+      await fs.unlink(to);
+      await fs.writeFile(to, "other writer", { flag: "wx" });
+    }
+  };
+  syncBuiltinESMExports();
+  process.on("exit", () => {
+    if (!hit || (pending && pending.fd !== -1)) process.exitCode = 75;
+  });
+`;
+
+test("desktop publishing rejects changed destinations and closes interrupted exports", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-private-races-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const input = join(root, "private-input");
+  const catalog = join(root, "private-catalog");
+  await mkdir(input);
+  await mkdir(catalog);
+  await writeFile(join(input, "1.png"), fixturePng(2));
+  const db = await openLocalLibrary(catalog, input);
+  try {
+    await db.ingest(["1.png"], "copy");
+  } finally {
+    db.close();
+  }
+
+  for (const event of ["stop", "append", "replace", "stage", "transfer"]) {
+    const parent = join(root, event);
+    await mkdir(parent);
+    const file = join(parent, "out.vitrine");
+    const args = event === "stage" ? ["stage", input, file] : ["transfer", catalog, file, "Title"];
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--import",
+        "data:text/javascript," + encodeURIComponent(probe),
+        command,
+        ...args,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 30000,
+        env: { ...process.env, NODE_NO_WARNINGS: "1", event, catalog },
+      },
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, event === "stop" ? 130 : 1, event + " " + result.stderr);
+    assert.equal(result.stdout, "");
+    assert.doesNotMatch(result.stderr, /private-|\.png|\.sqlite|[A-Z]:\\/i);
+    if (event === "replace") assert.equal(await readFile(file, "utf8"), "other writer");
+    else assert.ok(!(await readdir(parent)).includes("out.vitrine"));
+    assert.ok(!(await readdir(parent)).some((name) => name.startsWith(".vitrine-export-")));
+  }
+});
+
+test("reference checks and a live folder watch retain missing pages and accept new copies", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-watch-cli-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const input = join(root, "private-input"),
+    catalog = join(root, "private-storage");
+  await mkdir(input);
+  const original = join(input, "page.png");
+  await writeFile(original, fixturePng(1));
+  function run(action, status = 0, dir = catalog) {
+    const r = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", command, action, input, dir],
+      {
+        timeout: 30000,
+        encoding: "utf8",
+        env: { ...process.env, NODE_NO_WARNINGS: "1" },
+      },
+    );
+    assert.ifError(r.error);
+    assert.equal(r.status, status, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr, /private-|\.png|\.sqlite/i);
+    return r.stdout && JSON.parse(r.stdout);
+  }
+  assert.equal(run("reference").pages, 1);
+  assert.deepEqual(run("check-source"), { state: "references", checked: 1, unavailable: 0 });
+  await writeFile(original, fixturePng(2));
+  assert.equal(run("check-source", 1).unavailable, 1);
+  await writeFile(original, fixturePng(1));
+  const missing = join(root, "absent");
+  run("watch-copy", 1, missing);
+  assert.ok(!(await readdir(root)).includes("absent"));
+  const pending = join(root, "pending");
+  run("stage", 0, pending);
+  run("watch-copy", 1, pending);
+  async function observe(action, testScan) {
+    const args = ["--experimental-strip-types"];
+    // Windows child.kill() terminates immediately. Request the same handler
+    // by IPC on that platform, then verify the normal shutdown status.
+    if (process.platform === "win32")
+      args.push(
+        "--import",
+        "data:text/javascript," +
+          encodeURIComponent(
+            'process.once("message",()=>{process.disconnect();process.emit("SIGINT")})',
+          ),
+      );
+    const child = spawn(process.execPath, [...args, command, action, input, catalog], {
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    });
+    const exited = once(child, "exit");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30000);
+    const lines = createInterface({ input: child.stdout });
+    const iter = lines[Symbol.asyncIterator]();
+    const next = async (match) => {
+      for (;;) {
+        const { done, value } = await iter.next();
+        assert.ok(!done, "Watch ended before reporting the expected scan");
+        assert.doesNotMatch(value, /private-|\.png/i);
+        const report = JSON.parse(value);
+        if (match(report)) return report;
+      }
+    };
+    try {
+      await testScan(next);
+      if (process.platform === "win32") child.send("stop");
+      else child.kill("SIGINT");
+      await next((row) => row.state === "stopped");
+      assert.deepEqual(await exited, [0, null]);
+    } finally {
+      clearTimeout(timer);
+      lines.close();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
+    }
+  }
+  const incoming = join(input, "another.png");
+  await observe("watch-copy", async (next) => {
+    await next((row) => row.saved === 1 && !row.failed);
+    await writeFile(join(root, "incoming"), fixturePng(2));
+    await rename(join(root, "incoming"), incoming);
+    await next((row) => row.saved === 1 && !row.failed);
+    await rename(original, join(root, "gone"));
+    await next((row) => row.missing === 1);
+  });
+  await observe("watch-reference", async (next) => {
+    await next((row) => row.saved === 0 && row.missing === 1);
+  });
+  await rename(input, input + "-removed");
+  const offline = await openLocalLibrary(catalog);
+  try {
+    assert.equal(offline.list().length, 2);
+    assert.equal((await offline.verifyCopies()).verified, 2);
+    assert.deepEqual(await offline.read(2), fixturePng(1));
+    assert.deepEqual(await offline.read(3), fixturePng(2));
+  } finally {
+    offline.close();
+  }
 });

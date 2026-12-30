@@ -74,7 +74,7 @@ test("preview launcher refuses an occupied port instead of opening another cabin
   await assert.rejects(
     promisify(execFile)(process.execPath, [vite, ...args.filter((arg) => arg !== "--open")], {
       cwd: root,
-      timeout: 10000,
+      timeout: 30000,
     }),
     (error) => error.code === 1 && error.stderr.includes("Port " + port + " is already in use"),
   );

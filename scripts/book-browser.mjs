@@ -1,10 +1,11 @@
 // Run from the repository root after npm ci: node scripts/book-browser.mjs
+// Add --native-only with node --experimental-strip-types for the isolated CLI handoff.
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 // VITRINE_BROWSER=webkit VITRINE_PDF_TRANSFER_CYCLES=8 node scripts/book-browser.mjs
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
@@ -60,7 +61,7 @@ try {
     },
   });
   browser = await launchFixtureBrowser();
-  {
+  async function checkBooks() {
     const errors = [];
     async function freshPage() {
       const page = await browser.newPage();
@@ -89,21 +90,46 @@ try {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       "base64",
     );
-    if (process.argv.includes("--native")) {
+    const nativeOnly = process.argv.includes("--native-only");
+    if (nativeOnly || process.argv.includes("--native")) {
       const { openLocalLibrary } = await import("../src/desktop/local-library.ts");
-      const { previewTransfer } = await import("../src/desktop/transfer.ts");
       const nativeRoot = join(dir, "catalog");
       const source = join(dir, "native-source");
-      await mkdir(nativeRoot);
-      await mkdir(join(source, "Chapter 3"), { recursive: true });
-      const names = ["10", "1", "2"].map((n) => "Chapter 3/" + n + ".png");
-      for (const name of names) await writeFile(join(source, name), bytes);
-      const db = await openLocalLibrary(nativeRoot, source);
-      try {
-        assert.equal(await db.ingest(names, "copy"), 3);
-      } finally {
-        db.close();
-      }
+      const run = (...args) => {
+        const output = execFileSync(
+          process.execPath,
+          ["--experimental-strip-types", join(root, "scripts/native-import.mjs"), ...args],
+          { encoding: "utf8", timeout: 30000, env: { ...process.env, NODE_NO_WARNINGS: "1" } },
+        );
+        return JSON.parse(output.trim().split("\n").at(-1));
+      };
+      const title = "Café & Ink";
+      // Independent colors and file paths catch reordered or substituted bytes.
+      const names = [2, 10].flatMap((chapter) =>
+        [1, 2, 10].map((page) => "Chapter " + chapter + "/" + page + ".png"),
+      );
+      const art = await page.evaluate((names) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 8;
+        const ctx = canvas.getContext("2d");
+        return names.map((_, i) => {
+          ctx.fillStyle = "rgb(" + (10 + i * 40) + ",40,90)";
+          ctx.fillRect(0, 0, 8, 8);
+          return canvas.toDataURL().split(",")[1];
+        });
+      }, names);
+      assert.equal(new Set(art).size, names.length);
+      const images = art.map((data) => Buffer.from(data, "base64"));
+      for (const chapter of [10, 2])
+        await mkdir(join(source, "Chapter " + chapter), { recursive: true });
+      for (let i = names.length - 1; i >= 0; i--)
+        await writeFile(join(source, names[i]), images[i]);
+      assert.deepEqual(run("stage", source, nativeRoot), { state: "queued", pages: 6, ignored: 0 });
+      assert.deepEqual(run("resume", source, nativeRoot), {
+        state: "finished",
+        saved: 6,
+        pending: 0,
+      });
       // Recreate the v1 schema on this throwaway catalog. Confirm the
       // source before disconnecting it for the offline transfer.
       const { DatabaseSync } = await import("node:sqlite");
@@ -122,24 +148,47 @@ try {
       } finally {
         check.close();
       }
-      await rm(source, { recursive: true });
-      const offline = await openLocalLibrary(nativeRoot, source);
+      await rename(source, source + ".away");
+      assert.equal(run("check", nativeRoot).verified, 6);
       const transfer = join(dir, "test.vitrine");
-      try {
-        const file = await previewTransfer(offline, "Imported artwork");
-        await writeFile(transfer, new Uint8Array(await file.arrayBuffer()));
-      } finally {
-        offline.close();
-      }
+      const detached = join(dir, "detached.vitrine");
+      const receipt = run("transfer", nativeRoot, transfer, title);
+      assert.equal(receipt.state, "transferred");
+      assert.equal(receipt.bytes, (await readFile(transfer)).length);
       const target = await freshPage();
       const action = (name) => target.getByRole("button", { name, exact: true });
       // Transfers omit browser preferences. Even the original spelling
       // of an existing notebook must survive the restore and the next delta.
       await target.evaluate(() => localStorage.setItem("vitrine-notebook-v1", "[ ]"));
       await action("Cabinet backup").click();
-      await target.locator("input[accept='.vitrine']").setInputFiles(transfer);
+      const picker = target.locator("input[accept='.vitrine']");
+      await picker.evaluate((input) =>
+        input.addEventListener(
+          "change",
+          () => {
+            window.selectedTransfer = input.files[0];
+          },
+          { once: true },
+        ),
+      );
+      await picker.setInputFiles(transfer);
+      await target.getByText(/Verified 6 pages and 0 hidden images/).waitFor();
+      await action("Restore into empty cabinet").waitFor();
+      await rename(transfer, detached);
+      const stillReadable = await target.evaluate(() => {
+        const file = window.selectedTransfer;
+        delete window.selectedTransfer;
+        return file
+          .slice(0, 1)
+          .arrayBuffer()
+          .then(
+            () => true,
+            () => false,
+          );
+      });
+      assert.equal(stillReadable, false, "Selected file was still accessible after rename");
       await action("Restore into empty cabinet").click();
-      await target.locator(".vt-volume").first().waitFor();
+      await target.locator(".vt-volume").filter({ hasText: title }).waitFor();
       await target.reload();
       assert.equal(await target.evaluate(() => localStorage.getItem("vitrine-notebook-v1")), "[ ]");
       await action("Start reading").click();
@@ -155,6 +204,9 @@ try {
           .sort((a, b) => a.order - b.order);
         return Promise.all(
           pages.map(async (p) => [
+            p.order,
+            p.title,
+            c.getCabinetSnapshot().shelves.find((s) => s.id === p.shelfId)?.name,
             p.notes,
             p.sourceDigest,
             Array.from(new Uint8Array(await c.pieceBlob(p.id).arrayBuffer())),
@@ -163,15 +215,18 @@ try {
       });
       assert.deepEqual(
         reading,
-        ["1", "2", "10"].map((n) => [
-          "Imported artwork/Chapter 3/" + n + ".png",
-          createHash("sha256").update(bytes).digest("hex"),
-          Array.from(bytes),
+        names.map((name, index) => [
+          index,
+          name.split("/")[0] + " Page " + ((index % 3) + 1),
+          title,
+          title + "/" + name,
+          createHash("sha256").update(images[index]).digest("hex"),
+          Array.from(images[index]),
         ]),
       );
       await action("Library").click();
       await action("Cabinet backup").click();
-      await target.locator("input[accept='.vitrine']").setInputFiles(transfer);
+      await picker.setInputFiles(detached);
       const [download] = await Promise.all([
         target.waitForEvent("download"),
         action("Download incremental backup").click(),
@@ -181,13 +236,16 @@ try {
       await download.delete();
       // Four-byte index length and 64-byte checksum, with no image payload.
       assert.equal(delta.length, 68 + delta.readUInt32BE(0));
-      const updated = await decodeBackup(new Blob([delta]), new Blob([await readFile(transfer)]));
+      const updated = await decodeBackup(new Blob([delta]), new Blob([await readFile(detached)]));
       assert.equal(updated.preferences["vitrine-notebook-v1"], "[ ]");
       assert.deepEqual(
         await Promise.all(
           updated.pages
             .sort((a, b) => a.order - b.order)
             .map(async (page) => [
+              page.order,
+              page.title,
+              updated.shelves.find((s) => s.id === page.shelfId)?.name,
               page.notes,
               page.sourceDigest,
               Array.from(new Uint8Array(await page.blob.arrayBuffer())),
@@ -196,9 +254,12 @@ try {
         reading,
       );
       await target.close();
+      assert.deepEqual(errors, []);
       console.log(
-        "PASS native v1 upgrade, offline restore, three hashes, natural order, reader decode and metadata-only incremental backup with notebook preserved.",
+        "PASS CLI stage, resume, v1 upgrade, offline transfer, rename after verification, six ordered titles and hashes, reader decode and metadata-only incremental backup with notebook preserved.",
+        { bytes: receipt.bytes, deltaBytes: delta.length },
       );
+      if (nativeOnly) return;
     }
     for (const item of ["10", "2", "1"]) zip.file("0001-Chapter-012.5/" + item + ".png", bytes);
     zip.file(
@@ -1010,6 +1071,7 @@ try {
       ms: Math.round(performance.now() - start),
     });
   }
+  await checkBooks();
 } finally {
   try {
     await browser?.close();

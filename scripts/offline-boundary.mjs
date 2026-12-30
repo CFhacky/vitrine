@@ -89,7 +89,64 @@ export async function checkBoundary(page, fixture, mountPreview) {
   await page.evaluate(() => {
     window.mappingError = true;
   });
-  await region.press("ArrowLeft");
+  // Help can outlive its opener. Resolve both a failed turn and a
+  // successful retry while the native modal owns keyboard focus.
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const dialog = page.getByRole("dialog", { name: "Keyboard help" });
+  const readBehindHelp = async (key, result) => {
+    await hold();
+    await page.keyboard.press(key);
+    await page.waitForFunction(() => !!window.release);
+    await wait("Loading");
+    await page.keyboard.press("?");
+    await dialog.waitFor();
+    await release();
+    // The preview is inert until the dialog closes.
+    await page.waitForFunction(
+      (text) => document.querySelector('[role="status"]').innerText.includes(text),
+      result,
+    );
+    assert.ok(await dialog.evaluate((el) => el.contains(document.activeElement)));
+  };
+  const checkReturn = async (target) => {
+    await dialog.waitFor({ state: "hidden" });
+    await paint();
+    assert.ok(
+      await target.evaluate((el) => {
+        const box = el.getBoundingClientRect();
+        return (
+          el === document.activeElement &&
+          box.top >= 0 &&
+          box.bottom <= innerHeight &&
+          el.getAttribute("aria-describedby") === document.querySelector('[role="status"]').id
+        );
+      }),
+      "Help must return to a visible control with the latest page status.",
+    );
+  };
+  const retry = page.getByRole("button", { name: "Retry page" });
+  await page.getByRole("button", { name: "Fit width" }).focus();
+  await readBehindHelp("ArrowLeft", "Page unavailable");
+  await page.keyboard.press("Escape");
+  await checkReturn(retry);
+  await wait("Page unavailable");
+  await hold();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => !!window.release);
+  await wait("Loading");
+  await release();
+  await wait("Page unavailable");
+  await checkReturn(retry);
+  await page.evaluate(() => (window.mappingError = false));
+  await readBehindHelp("Enter", "Chapter 3 · Page 1");
+  await dialog.getByRole("button", { name: "Close help" }).press("Enter");
+  await checkReturn(page.getByRole("group", { name: "Page viewport" }));
+  console.log(
+    "PASS offline help focus and page status across failed reads and retry at 200% text.",
+  );
+  await page.evaluate(() => (window.mappingError = true));
+  await page.keyboard.press("ArrowRight");
   await wait("Page unavailable");
   assert.ok(!(await page.locator("body").innerText()).includes("private-"));
   await hold();
@@ -103,7 +160,7 @@ export async function checkBoundary(page, fixture, mountPreview) {
   assert.equal(await page.locator("canvas").count(), 0);
   assert.deepEqual(
     await page.evaluate(() => [window.previewClosed, window.signal.aborted, window.calls]),
-    [true, true, [1, 3, 1, 3, 4, 3, 3]],
+    [true, true, [1, 3, 1, 3, 4, 3, 3, 3, 4, 4]],
   );
   assert.deepEqual(errors, []);
   assert.ok(!logs.join("").includes("private-"));
