@@ -299,3 +299,109 @@ export async function restoreEditions(open) {
     "PASS linked edition resume, decimal chapters, Studio edits and unresolved mismatched, foreign or converging references without rewriting preferences.",
   );
 }
+
+// A synthetic v1 page from before tags and order. The view must keep its
+// defaults after reads from IndexedDB, without a migration write on startup.
+export async function restoreSparsePage(open) {
+  const tab = await open();
+  for (const fields of [{ tags: null }, { tags: [false] }, { order: "2" }]) {
+    const file = archive(({ pages }) => Object.assign(pages[0], fields));
+    await assert.rejects(
+      tab.evaluate(
+        (bytes) => window.vitrine.decodeBackup(new Blob([new Uint8Array(bytes)])),
+        Array.from(file),
+      ),
+      /Invalid Vitrine backup shelf or page metadata/,
+    );
+  }
+  const file = archive(({ pages }) => {
+    const [page] = pages;
+    delete page.tags;
+    delete page.order;
+    pages[0] = { ...page, id: "joined", originals: [page] };
+  });
+  const rolledBack = await tab.evaluate(async (bytes) => {
+    const api = window.vitrine;
+    const copy = await api.decodeBackup(new Blob([new Uint8Array(bytes)]));
+    // Fail the cabinet write after preferences have changed.
+    let interrupted = false;
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (...args) {
+      const req = add.apply(this, args);
+      if (this.name === "pieces")
+        req.addEventListener("success", () => {
+          interrupted = localStorage.getItem("vitrine-theme") === "midnight";
+          this.transaction.abort();
+        });
+      return req;
+    };
+    let failed = false;
+    try {
+      await api.restoreCabinetCopy(copy, Object.keys(copy.preferences));
+    } catch {
+      failed = true;
+    } finally {
+      IDBObjectStore.prototype.add = add;
+    }
+    const raw = await api.readRawCabinet();
+    return [
+      failed && interrupted,
+      await api.recoverInterruptedRestore(),
+      raw.pages.length,
+      raw.shelves.map((s) => s.id),
+      localStorage.length,
+    ];
+  }, Array.from(file));
+  assert.deepEqual(rolledBack, [true, "none", 0, ["unsorted"], 0]);
+  await tab.close();
+  const restored = await restore(open, file);
+  const stages = await restored.evaluate(async (hash) => {
+    const api = window.vitrine;
+    await api.bootCabinet();
+    const view = () => api.getCabinetSnapshot().pieces[0];
+    const check = () => [view().id, view().tags, view().order];
+    const { blob: source, ...original } = view().originals[0];
+    await api.restorePieces([await api.captureOriginal(original, source)], [view().id]);
+    const rows = [check()];
+    await api.changePageLink(view(), "retired", false);
+    rows.push(check());
+    await api.changePageLink(view(), "retired", true);
+    rows.push(check());
+    const canvas = document.createElement("canvas");
+    canvas.width = 2;
+    canvas.height = 1;
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+    await api.replaceDamagedImage(view(), hash, new File([blob], "new.png"));
+    rows.push(check());
+    await api.undoImageReplacement(view());
+    rows.push(check());
+    return rows;
+  }, hash(png));
+  assert.deepEqual(
+    stages,
+    Array.from({ length: 5 }, () => ["p", [], 0]),
+  );
+  await restored.close();
+  const fresh = await open();
+  assert.deepEqual(
+    await fresh.evaluate(async () => {
+      const api = window.vitrine;
+      await api.bootCabinet();
+      const {
+        pages: [row],
+        issues,
+      } = await api.readRawCabinet();
+      return [
+        issues,
+        Object.hasOwn(row, "tags"),
+        Object.hasOwn(row, "order"),
+        api.getCabinetSnapshot().pieces[0].tags.join(" "),
+        Array.from(new Uint8Array(await row.blob.arrayBuffer())),
+      ];
+    }),
+    [[], false, false, "", Array.from(png)],
+  );
+  console.log(
+    "PASS malformed metadata refused, aborted v1 restore rolled back, retry retained tag and order defaults through split, relink, repair, Undo and reload.",
+  );
+}

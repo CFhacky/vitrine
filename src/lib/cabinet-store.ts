@@ -186,6 +186,14 @@ export async function readRawCabinet() {
   return result;
 }
 
+// Old rows may omit tags and order. Reapply the same display defaults
+// when an edit, repair or split publishes raw metadata after initial load.
+// Never normalize the stored row or an embedded original just to display it.
+function displayPiece(piece: Piece, order = piece.order ?? 0): Piece {
+  if (piece.tags !== undefined && piece.order === order) return piece;
+  return { ...piece, tags: piece.tags ?? [], order };
+}
+
 async function load() {
   const {shelves,pages} = await readRawCabinet();
   const pieces: Piece[] = [];
@@ -195,9 +203,7 @@ async function load() {
     const { blob, ...piece } = row;
     blobs.set(piece.id,blob);
     if (!shelfIds.has(piece.shelfId)) piece.shelfId = UNSORTED_ID;
-    piece.tags ??= [];
-    piece.order ??= 0;
-    pieces.push(piece);
+    pieces.push(displayPiece(piece));
   }
   // The display ordering and fallback shelf are not repairs. Never rewrite a
   // potentially damaged source record merely because the library was opened.
@@ -398,7 +404,7 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
       title: input.title.trim().slice(0, 140) || "Untitled",
       artist: input.artist.trim().slice(0, 120),
       notes: input.notes.trim().slice(0, 2000),
-      tags: input.tags,
+      tags: input.tags ?? [],
       sourcePage: input.sourcePage,
       imageUrl: input.imageUrl,
       host: input.host,
@@ -519,7 +525,7 @@ async function editStoredRows(ids:string[], change:(row:StoredPiece,shelves:Shel
     if(!(blob instanceof Blob))return [piece];
     releaseBlob(piece.id);
     blobs.set(piece.id,blob);
-    return [{...metadata,tags:metadata.tags??[],order:piece.order}];
+    return [displayPiece(metadata, piece.order)];
   });
   publish({...snapshot,pieces});
 }
@@ -613,7 +619,7 @@ export async function changePageLink(expected: Piece, id: string, unlink: boolea
   const { blob, ...piece } = updated;
   blobs.set(piece.id, blob);
   publish({ ...snapshot, pieces: snapshot.pieces.map((p) =>
-    p.id === piece.id ? { ...piece, order: p.order } : p
+    p.id === piece.id ? displayPiece(piece, p.order) : p
   ) });
 }
 
@@ -678,7 +684,7 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
   for (const id of replaced) releaseBlob(id);
   for (const row of rows) blobs.set(row.piece.id, row.blob);
   const have = new Set(snapshot.pieces.map((piece) => piece.id));
-  const added = rows.map((row) => row.piece).filter((piece) => !have.has(piece.id));
+  const added = rows.map((row) => displayPiece(row.piece)).filter((piece) => !have.has(piece.id));
   publish({ ...snapshot, shelves, pieces: [...added, ...snapshot.pieces.filter(p => !replaced.has(p.id))] });
 }
 
@@ -726,7 +732,7 @@ export async function removePieces(ids: string[]): Promise<void> {
     const {blob,...latest}=saved;
     releaseBlob(piece.id);
     blobs.set(piece.id,blob);
-    return {...latest,order:piece.order};
+    return displayPiece(latest, piece.order);
   });
   publish({ ...snapshot, pieces });
 }
@@ -863,7 +869,7 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
   releaseBlob(piece.id);
   blobs.set(piece.id, blob);
   publish({...snapshot,pieces:snapshot.pieces.map(p =>
-    p.id === piece.id ? {...piece,order:p.order} : p
+    p.id === piece.id ? displayPiece(piece, p.order) : p
   )});
 }
 

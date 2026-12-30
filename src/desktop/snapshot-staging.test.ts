@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readdirSync, renameSync, writeFileSync } from "node:fs";
+import { readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import promises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import {
   mkdir,
   mkdtemp,
@@ -192,4 +194,78 @@ test("a killed snapshot process leaves no usable partial catalog and a separate 
   assert.deepEqual(await recovered.read(1), png);
   assert.deepEqual(await recovered.read(2), other);
   assert.deepEqual((await readdir(partial)).sort(), staged);
+});
+
+for (const change of ["append", "prune history", "remove object"]) {
+  test("snapshot pins managed bytes through a concurrent catalog change: " + change, async (t) => {
+    const { writer, root, source, dest } = await setup(t);
+    t.after(() => writer.close());
+    const second = Buffer.concat([png, Buffer.from("second")]);
+    await writeFile(join(source, "b.png"), second);
+    await writer.ingest(["a.png", "b.png"], "copy");
+    const before = writer.list();
+    const backup = writer.snapshot(dest, {
+      onCopy(n) {
+        if (n !== 1) return;
+        // The second writer appends a revision using a previously stored object.
+        // Simulate catalog maintenance after the SQLite backup was frozen.
+        const peer = new DatabaseSync(join(root, "catalog.sqlite"));
+        try {
+          peer.exec(`BEGIN IMMEDIATE;
+        INSERT INTO history(name,digest,mode,bytes,width,height)
+        SELECT 'b.png',digest,mode,bytes,width,height FROM history WHERE revision=1;`);
+          if (change === "prune history") peer.exec("DELETE FROM history WHERE revision=2");
+          if (change === "remove object")
+            peer.exec("UPDATE history SET mode='reference' WHERE revision=2");
+          peer.exec("COMMIT");
+        } finally {
+          peer.close();
+        }
+        if (change === "remove object") unlinkSync(join(root, "objects", String(before[1].digest)));
+      },
+    });
+    if (change === "remove object") {
+      // Identical input bytes still exist. A managed snapshot must never
+      // silently substitute a linked source for a missing managed object.
+      await assert.rejects(backup, /ENOENT|unavailable/);
+      const [partial] = await readdir(dest);
+      assert.ok(!(await readdir(join(dest, partial))).includes("catalog.sqlite"));
+    } else {
+      const { directory } = await backup;
+      const frozen = await openLocalLibrary(directory);
+      t.after(() => frozen.close());
+      assert.deepEqual(frozen.list(), before);
+      assert.deepEqual(await frozen.read(2), second);
+    }
+    assert.deepEqual(await writer.read(3), png);
+  });
+}
+
+test("a second writer's replacement staging file survives final snapshot publication", async (t) => {
+  const { writer, dest } = await setup(t);
+  t.after(() => writer.close());
+  await writer.ingest(["a.png"], "copy");
+  // Pause at the asynchronous hard-link completion boundary.
+  const link = promises.link;
+  const hook = t.mock.method(promises, "link", async (...args: Parameters<typeof link>) => {
+    await link(...args);
+    if (String(args[0]).endsWith(".pending.sqlite")) {
+      unlinkSync(args[0]);
+      writeFileSync(args[0], "other writer", { flag: "wx" });
+    }
+  });
+  syncBuiltinESMExports();
+  try {
+    const { directory } = await writer.snapshot(dest);
+    assert.equal(await readFile(join(directory, ".pending.sqlite"), "utf8"), "other writer");
+    const saved = await openLocalLibrary(directory);
+    try {
+      assert.deepEqual(await saved.read(1), png);
+    } finally {
+      saved.close();
+    }
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

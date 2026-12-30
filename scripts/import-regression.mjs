@@ -135,7 +135,13 @@ try {
                 const saved = await request(
                   cabinet.transaction("pieces").objectStore("pieces").count(),
                 );
+                // Repair starts with a formerly complete record. A read of
+                // that record followed by six saved pages can straddle the
+                // pending transition. Require a fresh completion before reload.
+                const latest = await request(db.transaction("jobs").objectStore("jobs").getAll());
                 return (
+                  latest.length === 1 &&
+                  latest[0].state === expected &&
                   jobs.length === 1 &&
                   jobs[0].state === expected &&
                   saved === pageCount &&
@@ -316,11 +322,9 @@ try {
       if (url !== missingUrl) assert.equal(repaired[url].id, original.id);
     }
     await verify();
-    await page
-      .getByRole("dialog")
-      .getByRole("status")
-      .filter({ hasText: /\b0 findings\b/ })
-      .waitFor();
+    const report = page.getByRole("dialog").getByRole("status");
+    await report.filter({ hasText: /\b\d+ findings\b/ }).waitFor();
+    assert.match(await report.innerText(), /\b0 findings\b/);
     assert.equal(await button("Repair missing pages").count(), 0);
     console.log(
       "PASS",

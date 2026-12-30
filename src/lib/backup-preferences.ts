@@ -7,6 +7,13 @@ import { SERIES_METADATA_KEY, decodeSeriesRecords } from "./series-metadata.ts";
 import { STUDIO_KEY, readVolumes } from "./studio.ts";
 import { WAITING_KEY, readWaiting } from "./waiting-imports.ts";
 
+// Keep capture, restore and startup recovery on the same set of keys.
+// Shelf-specific reader settings are collected separately by shelf ID.
+export const backupKeys: readonly string[] = [
+  EXPORT_HISTORY_KEY, SERIES_METADATA_KEY, WAITING_KEY, STUDIO_KEY, NOTEBOOK_KEY,
+  "vitrine-progress", "vitrine-covers", "vitrine-theme", "vitrine-blocked-hashes",
+];
+
 function record(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object") return false;
   // The archive reviver also creates Blobs. A Blob with no enumerable

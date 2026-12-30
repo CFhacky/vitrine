@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 
 export async function checkStorageGate(freshCabinet) {
+  await damagedCheckpoints(freshCabinet);
   const paste = (page, url) => page.evaluate((url) => {
     const clipboardData = new DataTransfer();
     clipboardData.setData("text/plain", url);
@@ -70,4 +71,110 @@ export async function checkStorageGate(freshCabinet) {
   await check(failed, /could not open your library/);
   await failed.context().close();
   console.log("PASS cabinet boot failure shows recovery guidance without private diagnostics.");
+  await checkPendingRestore(freshCabinet);
+}
+
+// Seed the state after the journal commit or cabinet commit, then reload
+// the actual React entry. A newer journal must defer the entire recovery.
+async function checkPendingRestore(freshCabinet) {
+  for (const mode of ["rollback", "committed", "newer-journal"]) {
+    const page = await freshCabinet();
+    const checkpoint = (seed) => page.evaluate(async ({seed, mode}) => {
+      const id = "restore-test";
+      const committed = mode !== "rollback";
+      const change = { key: "vitrine-theme", before: "archive", after: "midnight" };
+      const row = (name, table, key, data) =>
+        new Promise((resolve, reject) => {
+          const open = indexedDB.open(name);
+          open.onerror = () => reject(open.error);
+          open.onsuccess = () => {
+            const db = open.result;
+            const tx = db.transaction(table, seed ? "readwrite" : "readonly");
+            const store = tx.objectStore(table);
+            const req = seed
+              ? table === "plans" ? store.put(data, key) : store.put(data)
+              : store.get(key);
+            tx.oncomplete = () => resolve(req.result);
+            tx.onabort = () => reject(tx.error);
+            db.close();
+          };
+        });
+      if (seed) localStorage.setItem(change.key, committed ? change.before : change.after);
+      const plan = await row("vitrine-restore", "plans", "pending", {id, changes:[change]});
+      const job = await row("vitrine-imports", "jobs", "chapter", {
+        url: "chapter", expected: [], missing: [], state: "complete", _restoreId: id,
+      });
+      const shelf = await row("vitrine", "shelves", "unsorted", {
+        id: "unsorted", name: "Unsorted", createdAt: 0, ...(committed ? { _restoreId: id } : {}),
+      });
+      if (seed && mode === "newer-journal") {
+        await new Promise((resolve, reject) => {
+          const open = indexedDB.open("vitrine-imports", 2);
+          open.onsuccess = () => { open.result.close(); resolve(); };
+          open.onerror = () => reject(open.error);
+        });
+      }
+      return [plan?.id, job?.url, shelf?._restoreId, localStorage.getItem(change.key)];
+    }, {seed, mode});
+    await checkpoint(true);
+    await page.reload();
+    if (mode === "newer-journal") {
+      await page.getByText(/needs a newer Vitrine/).waitFor();
+      assert.deepEqual(await checkpoint(false), ["restore-test", "chapter", "restore-test", "archive"]);
+    } else {
+      await page.getByText(mode === "committed" ? /Recovered a completed restore/ : /Interrupted restore rolled back/).waitFor();
+      assert.deepEqual(await checkpoint(false), mode === "committed"
+        ? [undefined, "chapter", undefined, "midnight"]
+        : [undefined, undefined, undefined, "archive"]);
+    }
+    await page.context().close();
+    console.log("PASS pending restore", mode, "checked on real editor startup.");
+  }
+}
+
+async function damagedCheckpoints(freshCabinet) {
+  const change = { key: "vitrine-theme", before: "archive", after: "midnight" };
+  const pending = [
+    null,
+    undefined,
+    { id: "restore-test", changes: [change, { ...change, after: "mono" }] },
+    { id: "restore-test", changes: [{ ...change, key: "vitrine-url" }] },
+    { id: "restore-test", changes: [{ ...change, after: "private-fixture" }] },
+  ];
+  const page = await freshCabinet();
+  // A stored undefined is distinct from an absent key in IndexedDB.
+  const inspect = (write, value) => page.evaluate(async ({ write, value }) => {
+    if (write) {
+      localStorage.setItem("vitrine-theme", "midnight");
+      localStorage.setItem("vitrine-url", "midnight");
+    }
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open("vitrine-restore");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        const tx = db.transaction("plans", write ? "readwrite" : "readonly");
+        const plans = tx.objectStore("plans");
+        if (write) plans.put(value, "pending");
+        const rows = plans.getAll("pending");
+        tx.oncomplete = () => resolve([
+          rows.result, localStorage.getItem("vitrine-theme"), localStorage.getItem("vitrine-url"),
+        ]);
+        tx.onabort = () => reject(tx.error);
+        db.close();
+      };
+    });
+  }, { write, value });
+  for (const value of pending) {
+    await inspect(true, value);
+    await page.reload();
+    const alert = page.getByRole("alert");
+    await alert.waitFor({ timeout: 5000 });
+    assert.match(await alert.innerText(), /restore checkpoint/i);
+    assert.doesNotMatch(await alert.innerText(), /private-fixture/);
+    assert.deepEqual(await inspect(false), [[value], "midnight", "midnight"]);
+    assert.equal(await page.getByRole("button", { name: "Cabinet backup" }).count(), 0);
+  }
+  await page.context().close();
+  console.log("PASS five unreadable recovery plans retained without editor startup or preference writes.");
 }

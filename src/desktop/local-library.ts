@@ -170,7 +170,63 @@ async function syncDirectory(path: string) {
 }
 
 const latestRows =
-  "SELECT * FROM history WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY name) ORDER BY name";
+  "SELECT * FROM history WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY name COLLATE BINARY) ORDER BY name COLLATE BINARY";
+
+function checkHistory(db: DatabaseSync) {
+  const table = db
+    .prepare(
+      "SELECT strict FROM pragma_table_list WHERE schema='main' AND type='table' AND name='history'",
+    )
+    .get();
+  const columns = db.prepare("PRAGMA table_xinfo(history)").all();
+  // Repeated names are normal history. Repeated revision IDs make an
+  // ordinal read ambiguous and must never be carried through migration.
+  if (
+    table?.strict !== 1 ||
+    columns.length !== 7 ||
+    columns.some(
+      (column, i) =>
+        column.name !== ["revision", "name", "digest", "mode", "bytes", "width", "height"][i] ||
+        column.type !== (i === 0 || i >= 4 ? "INTEGER" : "TEXT") ||
+        column.pk !== (i === 0 ? 1 : 0) ||
+        column.hidden !== 0,
+    )
+  )
+    throw Error("Unrecognized desktop catalog schema.");
+}
+
+// V1 and early V2 catalogs may have no queue. A view, missing key or
+// case-folding key can conceal jobs or cancel two distinct IDs at once.
+function hasCopyQueue(db: DatabaseSync) {
+  const table = db
+    .prepare(
+      "SELECT type, strict, wr FROM pragma_table_list WHERE schema='main' AND name='copy_queue' COLLATE NOCASE",
+    )
+    .get();
+  if (!table) return false;
+  if (table.type !== "table" || table.strict !== 1 || table.wr !== 0)
+    throw Error("Unrecognized desktop copy queue schema.");
+  const columns = db.prepare("PRAGMA table_xinfo(copy_queue)").all();
+  if (
+    columns.length !== 4 ||
+    columns.some(
+      (column, i) =>
+        column.name !== ["id", "name", "digest", "prior"][i] ||
+        column.type !== (i === 3 ? "INTEGER" : "TEXT") ||
+        column.pk !== (i < 2 ? i + 1 : 0) ||
+        column.notnull !== (i === 3 ? 0 : 1) ||
+        column.hidden !== 0,
+    ) ||
+    db
+      .prepare(
+        `SELECT 1 FROM pragma_index_list('copy_queue') i, pragma_index_xinfo(i.name) x
+      WHERE i.origin='pk' AND x.key=1 AND x.coll!='BINARY'`,
+      )
+      .get()
+  )
+    throw Error("Unrecognized desktop copy queue schema.");
+  return true;
+}
 
 function checkBinding(db: DatabaseSync, key?: string) {
   const binding = db
@@ -313,20 +369,10 @@ export async function openLocalLibrary(
     if (version === 0 && (existing || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()))
       throw Error("Unrecognized desktop catalog.");
     if (version !== 0) {
-      const schema = db
-        .prepare(
-          "SELECT strict FROM pragma_table_list WHERE schema='main' AND type='table' AND name='history'",
-        )
-        .get();
-      const columns = db
-        .prepare("PRAGMA table_info(history)")
-        .all()
-        .map((column) => column.name);
-      if (
-        schema?.strict !== 1 ||
-        columns.join(",") !== "revision,name,digest,mode,bytes,width,height"
-      )
-        throw Error("Unrecognized desktop catalog schema.");
+      checkHistory(db);
+      // Preserve disconnected access to managed images even when a queue
+      // needs recovery. Validate before attaching a source or migrating v1.
+      if (input) hasCopyQueue(db);
     }
     if (version === 2) checkBinding(db, key);
     const catalogFile = await lstat(catalog);
@@ -355,26 +401,28 @@ export async function openLocalLibrary(
         legacy?.clear();
       }
     }
-    const latest = db.prepare("SELECT * FROM history WHERE name=? ORDER BY revision DESC LIMIT 1");
+    const latest = db.prepare(
+      "SELECT * FROM history WHERE name=? COLLATE BINARY ORDER BY revision DESC LIMIT 1",
+    );
     const add = db.prepare(
       "INSERT INTO history(name,digest,mode,bytes,width,height) VALUES (?,?,?,?,?,?)",
     );
     // Keep the optional queue beside history so a successful import can
     // consume its request atomically. Offline opens never create the table.
-    const queueTable = db.prepare(
-      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='copy_queue'",
-    );
     // During a drain, probe the primary key instead of grouping every pending
     // page for each failed job. Another writer can consume it between checks.
     function hasPendingCopy(id: string) {
       return (
-        !!queueTable.get() && !!db.prepare("SELECT 1 FROM copy_queue WHERE id=? LIMIT 1").get(id)
+        hasCopyQueue(db) &&
+        !!db.prepare("SELECT 1 FROM copy_queue WHERE id=? COLLATE BINARY LIMIT 1").get(id)
       );
     }
     function pendingCopies() {
-      if (!queueTable.get()) return [];
+      if (!hasCopyQueue(db)) return [];
       return db
-        .prepare("SELECT id, count(*) AS pages FROM copy_queue GROUP BY id ORDER BY min(rowid)")
+        .prepare(
+          "SELECT id, count(*) AS pages FROM copy_queue GROUP BY id COLLATE BINARY ORDER BY min(rowid)",
+        )
         .all();
     }
     // The scan happens outside SQLite's write lock. Check file identities
@@ -427,6 +475,7 @@ export async function openLocalLibrary(
         db.exec(
           "CREATE TABLE IF NOT EXISTS copy_queue (id TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, prior INTEGER, PRIMARY KEY(id,name)) STRICT",
         );
+        hasCopyQueue(db);
         const addPage = db.prepare("INSERT INTO copy_queue(id,name,digest,prior) VALUES (?,?,?,?)");
         for (const { name, digest, prior } of entries) {
           if ((latest.get(name)?.revision ?? null) !== prior)
@@ -446,8 +495,8 @@ export async function openLocalLibrary(
       if (!key) throw Error("Reconnect the source before cancelling.");
       checkBinding(db, key);
       if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
-      if (!queueTable.get()) return 0;
-      return db.prepare("DELETE FROM copy_queue WHERE id=?").run(id).changes;
+      if (!hasCopyQueue(db)) return 0;
+      return db.prepare("DELETE FROM copy_queue WHERE id=? COLLATE BINARY").run(id).changes;
     }
     async function resumeCopy(
       id: string,
@@ -456,9 +505,11 @@ export async function openLocalLibrary(
       pollStop?: () => void,
     ) {
       await connectedSource();
-      if (!queueTable.get()) throw Error("Unknown or completed copy.");
+      if (!hasCopyQueue(db)) throw Error("Unknown or completed copy.");
       const rows = db
-        .prepare("SELECT name,digest,prior FROM copy_queue WHERE id=? ORDER BY rowid LIMIT 4097")
+        .prepare(
+          "SELECT name,digest,prior FROM copy_queue WHERE id=? COLLATE BINARY ORDER BY rowid LIMIT 4097",
+        )
         .all(id);
       if (!rows.length) throw Error("Unknown or completed copy.");
       if (rows.length > 4096) throw Error("Invalid queued copy.");
@@ -650,11 +701,8 @@ export async function openLocalLibrary(
       try {
         if (copied.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
           throw Error("Snapshot catalog failed verification.");
-        if (
-          copied
-            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='copy_queue'")
-            .get()
-        )
+        checkHistory(copied);
+        if (hasCopyQueue(copied))
           queued = Number(copied.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n);
         // Walk frozen history, including superseded revisions.
         for (const row of copied.prepare("SELECT * FROM history ORDER BY revision").iterate()) {
@@ -662,6 +710,7 @@ export async function openLocalLibrary(
           const { revision, mode, digest } = row;
           if (
             typeof revision !== "number" ||
+            typeof row.name !== "string" ||
             typeof digest !== "string" ||
             !/^[a-f0-9]{64}$/.test(digest) ||
             (mode !== "copy" && mode !== "reference")
@@ -678,15 +727,17 @@ export async function openLocalLibrary(
             if (shape !== existing.shape) throw Error("Conflicting snapshot metadata.");
             continue;
           }
-          const data = await read(revision, signal);
+          // The frozen catalog determines which managed bytes to copy.
+          // A concurrent writer can retire a revision or change its mode.
+          // Never consult a live reference as a fallback for a lost object.
+          checkObjectRoot();
+          const { bytes: data } = await readRegular(objects, digest, signal);
+          signal?.throwIfAborted();
+          checkObjectRoot();
+          if (sha(data) !== digest) throw Error("Snapshot image changed or damaged.");
           const size = requireImage(data);
-          if (
-            data.length !== row.bytes ||
-            size.width !== row.width ||
-            size.height !== row.height ||
-            sha(data) !== digest
-          )
-            throw Error("Revision changed during backup.");
+          if (data.length !== row.bytes || size.width !== row.width || size.height !== row.height)
+            throw Error("Snapshot metadata does not match the image.");
           check();
           const info = await persist(target, digest, data, check, signal);
           saved.set(digest, { info, shape });
@@ -712,7 +763,11 @@ export async function openLocalLibrary(
         }
       }
       await link(stage, published);
-      unlinkSync(stage);
+      // A second process may have replaced the staging name while the
+      // hard link was in flight. Only retire our own link.
+      if (!sameIdentity(staged, lstatSync(published))) throw Error("Published catalog changed.");
+      const pending = lstatSync(stage, { throwIfNoEntry: false });
+      if (pending && sameIdentity(staged, pending)) unlinkSync(stage);
       if (process.platform === "linux") {
         await syncDirectory(directory);
         await syncDirectory(base);

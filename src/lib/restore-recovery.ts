@@ -1,8 +1,8 @@
-import { preferenceChanges } from "./backup-preferences";
+import { backupKeys, preferenceChanges, validateBackupPreferences } from "./backup-preferences";
 import { WAITING_KEY, readWaiting } from "./waiting-imports";
 import type { CabinetCopy } from "./backup";
 import { hasCabinetCommit, restoreEmptyCabinet, retireCabinetCommit } from "./cabinet-store";
-import { restoreEmptyJournal, storageSession, undoJournalRestore } from "./import-journal";
+import { readyImportJournal, restoreEmptyJournal, storageSession, undoJournalRestore } from "./import-journal";
 
 // A sidecar keeps the original v1 stores readable by older builds. Save only
 // the undo plan here, never a second copy of a potentially huge collection.
@@ -40,13 +40,38 @@ async function planStore<T>(run: (db: IDBDatabase) => Promise<T>) {
   }
 }
 
-function loadPlan(db: IDBDatabase): Promise<Plan | undefined> {
-  return new Promise((resolve, reject) => {
+function checkedPlan(plan: Plan): Plan {
+  const damaged = () => Error("Unreadable restore checkpoint. No changes made.");
+  if (!plan || typeof plan.id !== "string" || !plan.id.trim() || !Array.isArray(plan.changes))
+    throw damaged();
+  const intended = new Map<string, string | null>();
+  for (const item of plan.changes) {
+    if (!item || typeof item.key !== "string" ||
+        !(backupKeys.includes(item.key) || /^vitrine-reader:[\s\S]+$/.test(item.key)) ||
+        intended.has(item.key) ||
+        (item.before !== null && typeof item.before !== "string"))
+      throw damaged();
+    intended.set(item.key, item.after);
+  }
+  // Only the incoming values passed preflight. A prior value can be damaged
+  // or obsolete and must still be recoverable byte for byte on rollback.
+  try {
+    validateBackupPreferences(Object.fromEntries(intended));
+  } catch {
+    throw damaged();
+  }
+  return plan;
+}
+
+async function loadPlan(db: IDBDatabase): Promise<Plan | undefined> {
+  const rows = await new Promise<Plan[]>((resolve, reject) => {
     const tx = db.transaction("plans");
-    const read = tx.objectStore("plans").get(KEY);
+    // get() cannot distinguish a missing key from a stored undefined.
+    const read = tx.objectStore("plans").getAll(KEY);
     tx.oncomplete = () => resolve(read.result);
     tx.onabort = () => reject(tx.error);
   });
+  return rows.length ? checkedPlan(rows[0]) : undefined;
 }
 
 function savePlan(db: IDBDatabase, plan?: Plan): Promise<void> {
@@ -83,25 +108,13 @@ async function recover(db: IDBDatabase) {
   if (!plan) return "none" as const;
   if (!navigator.locks)
     throw Error("Open this cabinet in a browser with Web Locks to finish restore recovery.");
-  const storedValue = (v: unknown) => v === null || typeof v === "string";
-  if (
-    !plan.id ||
-    typeof plan.id !== "string" ||
-    !Array.isArray(plan.changes) ||
-    plan.changes.some(
-      (item) =>
-        !item ||
-        typeof item.key !== "string" ||
-        !item.key.startsWith("vitrine-") ||
-        !storedValue(item.before) ||
-        !storedValue(item.after),
-    )
-  ) {
-    throw Error("Unreadable restore checkpoint. No changes made.");
-  }
   const committed = await hasCabinetCommit(plan.id);
-  storageSession.throwIfAborted();
   if (committed) {
+    // Rollback opens the journal itself. A committed recovery must also
+    // check that both stores are compatible before replaying preferences
+    // or retiring the only checkpoint for a newer client.
+    await readyImportJournal();
+    storageSession.throwIfAborted();
     // Chromium can acknowledge localStorage changes before flushing them to
     // disk. A browser crash can leave the cabinet committed but preferences
     // still at their pre-restore values. Preserve any intervening tab edits.

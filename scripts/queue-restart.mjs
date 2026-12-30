@@ -13,6 +13,7 @@ export async function partialChapterRestart(bundle, queue, submit) {
   // node scripts/queue-browser.mjs --versionchange targets the interrupted upgrade.
   if (process.argv.includes("--versionchange")) return restart(bundle, queue, submit, null, true);
   for (const drift of [null, "truncated", "reordered"]) await restart(bundle, queue, submit, drift);
+  await restart(bundle, queue, submit, null, true);
 }
 
 async function restart(bundle, queue, submit, drift, versionchange = false) {

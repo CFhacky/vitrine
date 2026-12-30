@@ -1,7 +1,7 @@
 import { PdfOriginals } from "./pdf-originals";
 import { captureWithPreferences } from "@/lib/backup-snapshot";
 import { restoreCabinetCopy, withImportAccess } from "@/lib/restore-recovery";
-import { validateBackupPreferences } from "@/lib/backup-preferences";
+import { backupKeys as keys, validateBackupPreferences } from "@/lib/backup-preferences";
 import { pageDigest } from "@/lib/page-digest";
 import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
 import { readProgress } from "@/lib/progress";
@@ -11,11 +11,11 @@ import { Database } from "lucide-react";
 import { Button } from "./button";
 import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
 import { readImportArchive, type HeldPage } from "@/lib/import-journal";
-import { encodeBackup, inspectBackup, type BackupOptions, type CabinetCopy } from "@/lib/backup";
+import { encodeBackup, inspectBackup, type BackupOptions } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
+type VerifiedCopy = Awaited<ReturnType<typeof inspectBackup>> & { update?: string };
 type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
-const keys = ["vitrine-export-history-v1","vitrine-series-meta-v1","vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
 // Keep the result or action in view when the dialog reflows. The first
 // line of a long warning must remain readable even on a short screen.
 function revealBackupFocus(target: EventTarget | null) {
@@ -42,8 +42,13 @@ export function BackupPanel({disabled=false, held, onRepair}: {
 }) {
  const cabinet = useCabinet();
  const [full,setFull] = useState<File|null>(null);
- const [copy,setCopy] = useState<CabinetCopy|null>(null);
- const [integrity,setIntegrity] = useState<{mismatched:number; unverified:number}|null>(null);
+ const [verified, setVerified] = useState<VerifiedCopy | null>(null);
+ const copy = verified?.data;
+ const integrity = verified?.integrity;
+ const warning = integrity && (integrity.mismatched > 0 || integrity.unverified > 0);
+ const restoreDescription = [
+   verified?.update && "backup-update", warning && "backup-integrity",
+ ].filter(Boolean).join(" ");
  const [message,setMessage] = useState("");
  const [busy,setBusy] = useState(false);
  const [storage,setStorage] = useState("");
@@ -170,7 +175,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    setMessage("Restored previous bytes for "+page.title+". Verify again to inspect them.");
  }
  async function verifyFile(file: File, base?: File) {
-   setCopy(null);
+   setVerified(null);
    if (!base) setFull(null);
    await runBackup(async (options) => {
      const { data, integrity } = await inspectBackup(file, base, options).catch(error => {
@@ -182,8 +187,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
      options.signal?.throwIfAborted();
      validateBackupPreferences(data.preferences);
      if (!base) setFull(file);
-     setIntegrity(integrity);
-     setCopy(data);
+     setVerified({ data, integrity, update: base ? file.name : undefined });
      const pages = data.pages.length;
      const hidden = data.journal.quarantine.length;
      const counts = pages + (pages === 1 ? " page" : " pages") + " and " +
@@ -230,7 +234,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    location.reload();
  }
  return <Dialog.Root onOpenChange={open=>{
-   if(!open){cancel.requested=true;setReplacement(null);setCopy(null);setFull(null);setIssues([]);setMessage("");return}
+   if(!open){cancel.requested=true;setReplacement(null);setVerified(null);setFull(null);setIssues([]);setMessage("");return}
    navigator.storage?.estimate?.().then(({usage,quota})=>{
      if(quota) setStorage(formatBytes(usage??0)+" used of "+formatBytes(quota)+" browser allowance");
    }).catch(()=>{});
@@ -310,6 +314,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
        if(file) void verifyFile(file,full);
      }}/>
    </label>
+   {verified?.update && <p id="backup-update" className="break-words">Selected update · {verified.update}</p>}
  </section>}
  {operation && <Button tone="quiet" autoFocus className="scroll-mb-16" aria-disabled={operation.signal.aborted} onClick={()=>{
    if(operation.signal.aborted) return;
@@ -317,13 +322,13 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    setMessage("Stopping after the current file operation…");
  }}>Stop backup</Button>}
  <p ref={status} tabIndex={-1} role="status">{message}</p>
- {copy && integrity && (integrity.mismatched > 0 || integrity.unverified > 0) && (
+ {warning && (
    <div role="alert" aria-atomic="true" id="backup-integrity" className="text-sm">
      {integrity.mismatched > 0 && <p>Original checksum mismatches ({integrity.mismatched}). Restoring keeps these potentially damaged images. Keep any older backups and run Verify cabinet after recovery.</p>}
      {integrity.unverified > 0 && <p>Images without original checksums ({integrity.unverified}). Changes made before backup cannot be detected.</p>}
    </div>
  )}
- {copy && !cabinet.pieces.length && <Button aria-describedby={integrity && (integrity.mismatched || integrity.unverified) ? "backup-integrity" : undefined} disabled={busy} onClick={()=>void run(restore)}>Restore into empty cabinet</Button>}
+ {copy && !cabinet.pieces.length && <Button aria-describedby={restoreDescription || undefined} disabled={busy} onClick={()=>void run(restore)}>Restore into empty cabinet</Button>}
  <Dialog.Close disabled={busy}>Close</Dialog.Close>
  </Dialog.Content></Dialog.Portal></Dialog.Root>
 }

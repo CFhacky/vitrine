@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkDialogWrap } from "./dialog-wrap.mjs";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -316,7 +317,40 @@ async function run() {
   await focusedInDialog(recovery);
   if (focusOnly) {
     await review.keyboard.press("Shift+Tab");
-    await focusedInDialog(review.locator("input[accept='.vitrine-delta']"));
+    const update = review.locator("input[accept='.vitrine-delta']");
+    await focusedInDialog(update);
+    // The status for a damaged original looks the same for full and incremental
+    // copies. Restore must identify the selected update as well as the warning.
+    await p.locator("input[accept='.vitrine']").setInputFiles(salvagePath);
+    await waitMessage(p, "Backup contains source mismatches.");
+    const [download] = await Promise.all([
+      p.waitForEvent("download"),
+      button(p, "Download incremental backup").press("Enter"),
+    ]);
+    const path = join(dir, "edition-with-a-long-name.vitrine-delta");
+    await download.saveAs(path);
+    await update.setInputFiles(path);
+    const label = sheet.getByText(basename(path), { exact: false });
+    await label.waitFor();
+    assert(await sheet.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await focusedInDialog(sheet.getByRole("status"));
+    await review.keyboard.press("Tab");
+    await focusedInDialog(recovery);
+    const description = await recovery.evaluate(el => el.getAttribute("aria-describedby")
+      .split(" ").map(id => document.getElementById(id).textContent).join(" "));
+    assert(description.includes(basename(path)) && description.includes("checksum mismatches"));
+    await stallRead(review, "header", () => update.setInputFiles(path));
+    await cancelBackup(review);
+    await focusedInDialog(sheet.getByRole("status"));
+    assert.equal(await recovery.count() + await label.count(), 0);
+    const damaged = await readFile(path);
+    damaged[damaged.length - 1] ^= 1;
+    await update.setInputFiles({ name: "bad.vitrine-delta", mimeType: "application/octet-stream", buffer: damaged });
+    await waitMessage(review, /damaged|invalid|corrupt/i);
+    await focusedInDialog(sheet.getByRole("status"));
+    assert.equal(await recovery.count() + await label.count(), 0);
+    await review.keyboard.press("Shift+Tab");
+    await focusedInDialog(update);
     await review.keyboard.press("Escape");
     await sheet.waitFor({ state: "hidden" });
   }
@@ -324,6 +358,18 @@ async function run() {
   await review.context().close();
   console.log("PASS damaged source flagged despite valid backup file; recovery still available.");
   if (focusOnly) {
+    await p.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    await p.evaluate(() => localStorage.setItem("vitrine-studio-v1", JSON.stringify([{
+      id: "test", title: "Incomplete", shelfId: "s1", items: [{ key: "old", label: "Missing chapter" }],
+    }])));
+    await button(p, "Studio").press("Enter");
+    await dialog.getByRole("alert").filter({ hasText: "missing chapters" }).waitFor();
+    const close = button(p, "Close Studio");
+    await checkDialogWrap(p, close, button(p, "Export history"));
+    await dialog.getByLabel("Relink Missing chapter").selectOption({ index: 1 });
+    await checkDialogWrap(p, close, button(p, "Export PDF"));
+    console.log("PASS selected update, cancellation, corruption and Studio wrap before and after relink.");
     assert.deepEqual(await snapshot(), before);
     assert.deepEqual(errors, []);
     console.log("PASS backup results, stop, retry and reverse navigation at 200% text in",
