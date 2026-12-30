@@ -18,8 +18,9 @@ const runList = process.argv.includes("--read-later");
 const runNotes = process.argv.includes("--notes");
 const largeHistory = process.argv.includes("--progress");
 const forced = process.argv.includes("--forced-colors");
+const runContinuous = process.argv.includes("--continuous");
 const longSpread = process.argv.includes("--long-spread");
-const full = !runList && !runNotes && !largeHistory && !forced && !longSpread;
+const full = !runList && !runNotes && !largeHistory && !forced && !runContinuous && !longSpread;
 let browser;
 try {
   await writeFile(
@@ -102,7 +103,10 @@ try {
   }
   const button = (page, name) =>
     page.getByRole("button", { name, exact: true });
-  const seed = (page, pairs = false, count = 0) => page.evaluate(async ({pairs, count}) => {
+  const seed = (page, sample = "standard") => page.evaluate(async (sample) => {
+    const pairs = sample === "pairs";
+    const mixed = sample === "mixed";
+    const long = sample === "long";
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
@@ -113,11 +117,14 @@ try {
       canvas.width = 240;
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
-      const names = count ? ["Collected edition"] : pairs ? ['Twin panels'] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const names = long ? ["Collected edition"] : mixed ? ["Mixed pages"] : pairs ? ["Twin panels"] :
+        ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const chapterCount = pairs || long ? 1 : mixed ? 2 : 8;
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
-        for (let n = 1; n <= (pairs || count ? 1 : 8); n++)
-          for (let j = 1; j <= (count || (pairs ? 4 : 6)); j++) {
+        for (let n = 1; n <= chapterCount; n++)
+          for (let j = 1; j <= (long ? 124 : pairs ? 4 : 6); j++) {
+            if (mixed) canvas.height = j === 2 || j === 6 ? 120 : 360;
             if (pairs) { canvas.width = 480; canvas.height = j % 2 ? 480 : 240; }
             const id = [s, n, j].join("-");
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
@@ -150,6 +157,12 @@ try {
               order: 100000 * n + j,
               savedAt: n * 100 + j,
             });
+            if (mixed) {
+              const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+              rows.at(-1).sourceDigest = Array.from(new Uint8Array(digest), b =>
+                b.toString(16).padStart(2, "0"),
+              ).join("");
+            }
           }
       }
       const t = db.transaction(["shelves", "pieces"], "readwrite");
@@ -166,9 +179,10 @@ try {
     } finally {
       db.close();
     }
-  }, {pairs, count});
+  }, sample);
   const fixture = { freshCabinet, button, seed, errors };
   if (full || longSpread) await checkLongSpread(fixture);
+  if (full || runContinuous) await checkContinuous(fixture);
   if (full || forced) await checkForcedColors(fixture);
   if (largeHistory) await checkProgress(fixture);
   if (full || runNotes) await checkNotes(fixture);
@@ -182,11 +196,101 @@ try {
   }
 }
 
+// Landscape pages can fit entirely above or below the midpoint in a tall
+// viewport. Wait for the resulting scroll events before checking progress.
+async function checkContinuous({ freshCabinet, button, seed, errors }) {
+  const fresh = () => freshCabinet({ viewport: { width: 320, height: 840 } });
+  const snapshot = (page) => page.evaluate(async () => {
+    const request = (req) => new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const db = await request(indexedDB.open("vitrine"));
+    try {
+      const rows = await request(db.transaction("pieces").objectStore("pieces").getAll());
+      return {
+        pages: await Promise.all(rows.map(async ({ id, order, sourceDigest, blob }) => ({
+          id, order, sourceDigest,
+          digest: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()))),
+        }))),
+        progress: JSON.parse(localStorage.getItem("vitrine-progress")),
+        reader: JSON.parse(localStorage.getItem("vitrine-reader:s1")),
+      };
+    } finally {
+      db.close();
+    }
+  });
+  async function check(page, chapter, number) {
+    const img = page.locator(".vr-pages").getByAltText("Chapter " + chapter + " image " + number);
+    await img.evaluate(async (el) => {
+      await el.decode();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.equal(await page.locator(".vr output").textContent(), number + " of 6");
+    assert.equal(await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("vitrine-progress")).history[0],
+    ), [1, chapter, number].join("-"));
+    assert.ok(await img.evaluate((el) => {
+      const stage = el.closest(".vr-stage").getBoundingClientRect();
+      const box = el.getBoundingClientRect();
+      return box.top < stage.bottom && box.bottom > stage.top;
+    }));
+  }
+  const page = await fresh();
+  await seed(page, "mixed");
+  await page.reload();
+  await button(page, "Start reading").press("Enter");
+  await button(page, "Reading settings").press("Enter");
+  await page.getByLabel("Layout").selectOption("scroll");
+  await page.getByLabel("Direction").selectOption("ltr");
+  await button(page, "Done").press("Enter");
+  await page.locator('.vr-pages[data-fit="scroll"][data-rtl="false"]').waitFor();
+  await check(page, 1, 1);
+  await page.keyboard.press("ArrowDown");
+  await check(page, 1, 2);
+  await page.keyboard.press("Shift+ArrowDown"); // manual pan resumes midpoint tracking
+  await check(page, 1, 3);
+  await page.keyboard.press("End");
+  await check(page, 1, 6);
+  await page.keyboard.press("PageDown");
+  await check(page, 2, 1);
+  await page.keyboard.press("PageUp");
+  await check(page, 1, 6);
+  await button(page, "Library").press("Enter");
+  const before = await snapshot(page);
+  assert.equal(before.pages.length, 12);
+  await button(page, "Cabinet backup").click();
+  const [file] = await Promise.all([
+    page.waitForEvent("download"),
+    button(page, "Download backup").click(),
+  ]);
+  const backup = join(dir, "continuous.vitrine");
+  await file.saveAs(backup);
+  await page.context().close();
+
+  const restored = await fresh();
+  assert.equal((await snapshot(restored)).pages.length, 0);
+  await button(restored, "Cabinet backup").click();
+  await restored.locator("input[accept='.vitrine']").setInputFiles(backup);
+  await restored.getByText(/Verified 12 pages and 0 hidden images\./).waitFor();
+  await button(restored, "Restore into empty cabinet").click();
+  await button(restored, "Resume").waitFor();
+  assert.deepEqual(await snapshot(restored), before);
+  await button(restored, "Resume").press("Enter");
+  await restored.locator('.vr-pages[data-fit="scroll"][data-rtl="false"]').waitFor();
+  await check(restored, 1, 6);
+  await restored.keyboard.press("ArrowRight");
+  await check(restored, 2, 1);
+  await restored.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS continuous turns, manual pan, verified backup, 12 restored IDs, hashes and order, fresh-profile resume and chapter turn.");
+}
+
 // A three-digit spread can collapse the page slider even when the footer
 // itself fits the viewport. Check the actual keyboard target in both directions.
 async function checkLongSpread({ freshCabinet, button, seed, errors }) {
   const p = await freshCabinet({ viewport: { width: 320, height: 480 } });
-  await seed(p, false, 124);
+  await seed(p, "long");
   await p.reload();
   await button(p, "Start reading").press("Enter");
   const slider = p.getByRole("slider", { name: "Page", exact: true });
@@ -223,7 +327,7 @@ async function checkLongSpread({ freshCabinet, button, seed, errors }) {
 async function checkForcedColors({ freshCabinet, button, seed, errors }) {
   const p = await freshCabinet({ forcedColors: "active", reducedMotion: "reduce" });
   const press = name => button(p, name).press("Enter");
-  await seed(p, true);
+  await seed(p, "pairs");
   await p.reload();
   await p.locator(".vt-volume").first().press("Enter");
   await p.getByRole("button", { name: /Chapter 1 4 pages/ }).press("Enter");
@@ -408,7 +512,7 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
 
   // Exercise the real stitching and both un-stitching paths with four PNGs.
   const joined = await freshCabinet();
-  await seed(joined, true);
+  await seed(joined, "pairs");
   await joined.reload();
   const click = name => button(joined,name).click();
   const openNotes = () => click("Notebook");
@@ -763,6 +867,27 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   const originalDigest = () => phone.locator(".vr-pages img").first().evaluate(async img =>
     Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await (await fetch(img.src)).arrayBuffer())))
   );
+  // Separate persistence failures from a stalled or unavailable library.
+  // Only inspect the synthetic reader position and its trim preference.
+  const savedReader = () => phone.evaluate(() => {
+    const page = JSON.parse(localStorage.getItem("vitrine-progress") ?? "{}").history?.[0];
+    const key = "vitrine-reader:s" + page?.split("-")[0];
+    return { page, trim: JSON.parse(localStorage.getItem(key) ?? "{}").trim };
+  });
+  async function reopenTrimmedPage() {
+    const saved = await savedReader();
+    assert.match(saved.page ?? "", /^[123]-1-[1-6]$/, "Missing Chapter 1 history before reload");
+    assert.equal(saved.trim, 5, "Trim preference did not persist before reload");
+    await phone.reload();
+    const ready = phone.locator('button[aria-label="Cabinet backup"]:enabled');
+    const unavailable = phone.getByRole("heading", { name: "Library unavailable" });
+    await ready.or(unavailable).first().waitFor();
+    assert.equal(await unavailable.count(), 0, "Storage unavailable after reader reload");
+    assert.deepEqual(await savedReader(), saved, "Reload changed the saved reader position or trim");
+    const resume = button(phone, "Resume");
+    assert(await resume.isVisible(), "Library opened without Resume for a saved page");
+    await resume.click();
+  }
   const white = [255,255,255,255];
   const original = await originalDigest();
   assert.deepEqual(await borderColor(phone),white);
@@ -770,16 +895,27 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   const margin = phone.getByRole("slider",{name:"Trim margins",exact:true});
   const supported = await phone.evaluate(()=>CSS.supports("object-view-box","inset(5%)"));
   if (supported) {
-    await margin.focus();
+    await phone.setViewportSize({ width: 320, height: 240 });
+    await phone.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    await phone.getByLabel("Direction").press("Tab");
     for(let i=0;i<5;i++) await phone.keyboard.press("ArrowRight");
     assert.equal(await margin.getAttribute("aria-valuetext"),"5% per edge");
+    assert(await margin.evaluate(input => {
+      const dialog = input.closest('[role="dialog"]');
+      const bounds = dialog.getBoundingClientRect();
+      const r = input.getBoundingClientRect();
+      return document.activeElement === input && r.width >= 128 && r.height >= 44 &&
+        r.top >= bounds.top && r.bottom <= bounds.bottom &&
+        dialog.scrollWidth <= dialog.clientWidth + 1;
+    }), "Trim slider must stay visible and usable at 320 × 240 with 200% text");
+    await phone.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+    await phone.setViewportSize({ width: 390, height: 780 });
     await press("Done");
     const trimmed = await borderColor(phone);
     assert.notDeepEqual(trimmed,white);
     await phone.keyboard.press("t");
     assert.deepEqual(await borderColor(phone),white);
-    await phone.reload();
-    await press("Resume");
+    await reopenTrimmedPage();
     assert.deepEqual(await borderColor(phone),trimmed);
     assert.deepEqual(await originalDigest(),original);
     await press("Reading settings");
@@ -797,8 +933,7 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
     const key = Object.keys(localStorage).find(key=>key.startsWith("vitrine-reader:"));
     localStorage.setItem(key,JSON.stringify({...JSON.parse(localStorage.getItem(key)), trim:5}));
   });
-  await phone.reload();
-  await press("Resume");
+  await reopenTrimmedPage();
   assert.deepEqual(await borderColor(phone),white);
   await press("Reading settings");
   await phone.getByText(/This browser cannot trim/).waitFor();

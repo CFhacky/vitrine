@@ -11,6 +11,19 @@ export async function checkCabinetWraps(page) {
   await resize(320, 240, 200);
   const button = (name) => page.getByRole("button", { name, exact: true });
   const open = (name) => button(name).press("Enter");
+  // Keep the same focused button visible when a wide Studio pane
+  // reflows into several screens of controls, without another Tab.
+  const resizeFocused = async (name) => {
+    await resize(1280, 720, 100);
+    const control = button(name);
+    await control.focus();
+    await resize(320, 240, 200);
+    await page.waitForFunction((el) => {
+      const r = el.getBoundingClientRect();
+      return el === document.activeElement &&
+        el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }, await control.elementHandle());
+  };
   const back = async (name, nested = true) => {
     const opener = button(name);
     await opener.waitFor({ state: "hidden" });
@@ -51,6 +64,7 @@ export async function checkCabinetWraps(page) {
       await checkPointerFocus(page);
       await resize(320, 240, 200);
     }
+    if (nested) await resizeFocused(last);
     await checkDialogWrap(page, typeof first === "string" ? button(first) : first, button(last));
     assert.ok(
       await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
@@ -75,6 +89,34 @@ export async function checkCabinetWraps(page) {
   await open("Studio");
   await open("Add Chapter 1");
   await button("Export PDF").waitFor();
+  const print = (name) => page.getByRole("combobox", { name, exact: true });
+  const checkResize = async (control, width, height) => {
+    await resize(width, height, 200);
+    await page.evaluate(() => new Promise((done) =>
+      requestAnimationFrame(() => requestAnimationFrame(done)),
+    ));
+    assert.ok(await control.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return el === document.activeElement && box.top >= 0 && box.bottom <= innerHeight &&
+        el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+    }), String(control) + " lost visible focus after resizing to " + width);
+  };
+  await print("PDF paper").selectOption("B5");
+  await print("Duplex binding").focus();
+  await print("Duplex binding").selectOption("right");
+  await page.keyboard.press("Tab");
+  const gutter = print("Extra inner margin");
+  await checkResize(gutter, 568, 320);
+  await checkResize(gutter, 320, 240);
+  await button("Close Studio").focus();
+  await page.keyboard.press("Shift+Tab");
+  await checkResize(button("Export PDF"), 800, 400);
+  await checkResize(button("Export PDF"), 320, 240);
+  assert.equal(await print("PDF paper").inputValue(), "B5");
+  assert.equal(await print("Duplex binding").inputValue(), "right");
+  await print("PDF paper").selectOption("image");
+  console.log("PASS visible Studio print presets and PDF export focus after rotation at 200% text.");
+  await resizeFocused("Export PDF");
   await checkDialogWrap(page, button("Close Studio"), button("Export PDF"));
   const sheet = "Arrange pages in Chapter 1";
   await modal("Front and back", page.getByLabel(/Front page text/), "Apply text pages", true);
@@ -82,6 +124,7 @@ export async function checkCabinetWraps(page) {
   await open("Export history");
   await back("Export history");
   await open(sheet);
+  await resizeFocused("Apply order");
   await checkDialogWrap(page, button("Page 1, original 1"), button("Apply order"));
   await open("Page 3, original 3");
   await modal("Crop", page.getByLabel("Top trim (px)"), "Use crop", true);

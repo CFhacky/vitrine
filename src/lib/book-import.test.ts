@@ -371,3 +371,21 @@ test("explicit local chapter labels share stable IDs with equivalent numbered im
   duplicate.series[0].chapters[1].label = "第１２話";
   assert.throws(() => folderSelection(duplicate), /different label/);
 });
+
+test("ComicInfo preserves distinct releases if an external reader renames the folders", async () => {
+  const tokens = ["12.1", "12.10", "12A", "12B", "12-extra-2"];
+  const archive = await cbzStored(tokens.flatMap((token, i) => {
+    const title = "000" + (i + 1) + "-Chapter 0" + token;
+    const xml = comicInfo({
+      title, series: "Sky", number: parseFloat(token), pageCount: 1, web: "", pageWidth: 1, pageHeight: 1,
+    });
+    return [
+      { name: "set" + i + "/ComicInfo.xml", blob: new Blob([xml]) },
+      { name: "set" + i + "/001.png", blob: page },
+    ];
+  }));
+  const book = await readBook(new File([archive], "Sky.cbz"));
+  assert.deepEqual(book.pages.map(p => p.title),
+    ["12.1", "12.10", "12A", "12B", "12 Extra 2"].map(n => "Chapter " + n + " Page 1"));
+  assert.equal(new Set(book.pages.map(p => p.sourcePage)).size, tokens.length);
+});

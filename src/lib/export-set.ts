@@ -110,7 +110,9 @@ export async function zipStored(
     ]);
     const central = join([
       u32(0x02014b50),
-      u16(20),
+      // Match ZIP64's Unix file attributes. Info-ZIP can recode DOS names
+      // as OEM text despite the UTF-8 flag, breaking manifest paths.
+      u16(0x0314),
       u16(20),
       u16(0x800),
       u16(0),
@@ -124,7 +126,7 @@ export async function zipStored(
       u16(0),
       u16(0),
       u16(0),
-      u32(0),
+      u32(0o100644 * 65536),
       u32(offset),
       name,
     ]);

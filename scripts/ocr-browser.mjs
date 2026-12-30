@@ -18,11 +18,11 @@ try {
   await writeFile(
     join(dir, "entry.ts"),
     `
-    import { bootCabinet, replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
+    import { bootCabinet, replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, ensureShelf, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
     import { recognizePage } from "../src/lib/local-ocr";
     bootCabinet().then(() => {
-      window.test = {replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
+      window.test = {replaceDamagedImage, undoImageReplacement, savePageText, updatePiece, addPiece, ensureShelf, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
     });
   `,
   );
@@ -132,6 +132,25 @@ try {
       const { recognizePage, getCabinetSnapshot } = window.test;
       const controller = new AbortController();
       const events = [];
+      // Observe the real browser transfer and backing dimensions without
+      // retaining the image bytes. Restore both hooks before the next job.
+      const transfer = {};
+      const send = Worker.prototype.postMessage;
+      const encode = HTMLCanvasElement.prototype.toBlob;
+      let canvasPixels;
+      HTMLCanvasElement.prototype.toBlob = function (...args) {
+        canvasPixels = () => this.width * this.height;
+        return encode.apply(this, args);
+      };
+      Worker.prototype.postMessage = function (message, ...args) {
+        const image = message.action === "recognize" && message.payload.image;
+        if (image) {
+          transfer.pixels = canvasPixels();
+          transfer.bytes = image.byteLength;
+        }
+        send.call(this, message, ...args);
+        if (image) transfer.remaining = image.byteLength;
+      };
       const start = performance.now();
       window.outcome = null;
       recognizePage(getCabinetSnapshot().pieces[0], controller.signal, (event) => {
@@ -139,15 +158,23 @@ try {
         if (cancel && event.startsWith("Recognizing text")) controller.abort();
       }).then(
         () => {
-          window.outcome = { events, ms: Math.round(performance.now() - start) };
+          window.outcome = { events, transfer, ms: Math.round(performance.now() - start) };
         },
         (error) => {
-          window.outcome = { events, error: error.name, message: error.message };
+          window.outcome = { events, transfer, error: error.name, message: error.message };
         },
-      );
+      ).finally(() => {
+        Worker.prototype.postMessage = send;
+        HTMLCanvasElement.prototype.toBlob = encode;
+      });
     }, cancel);
     await page.waitForFunction(() => window.outcome, null, { timeout: 60000 });
-    return page.evaluate(() => window.outcome);
+    const outcome = await page.evaluate(() => window.outcome);
+    const { transfer } = outcome;
+    assert.ok(transfer.bytes > 0, JSON.stringify(outcome));
+    assert.equal(transfer.pixels, 0, JSON.stringify(transfer));
+    assert.equal(transfer.remaining, 0, JSON.stringify(transfer));
+    return outcome;
   }
   // Refuse a stale digest and never overwrite a native PDF text layer.
   const refusals = await page.evaluate(async (piece) => {
@@ -177,6 +204,32 @@ try {
   }, piece);
   assert.match(refusals[0], /checksum/i);
   assert.match(refusals[1], /PDF text/i);
+  assert.ok(![...paths].some((path) => path.includes("traineddata")));
+  // An encoder can finish well after cancellation. Do not wait for its
+  // callback or keep the page canvas alive to start a worker.
+  const interrupted = await page.evaluate(async (piece) => {
+    const stop = new AbortController();
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    let pixels;
+    let replied = false;
+    HTMLCanvasElement.prototype.toBlob = function (callback) {
+      pixels = () => this.width * this.height;
+      stop.abort();
+      setTimeout(() => {
+        replied = true;
+        callback(null);
+      }, 0);
+    };
+    try {
+      await window.test.recognizePage(piece, stop.signal, () => {});
+      return "unexpected success";
+    } catch (error) {
+      return [error.name, pixels(), replied];
+    } finally {
+      HTMLCanvasElement.prototype.toBlob = encode;
+    }
+  }, piece);
+  assert.deepEqual(interrupted, ["AbortError", 0, false]);
   assert.ok(![...paths].some((path) => path.includes("traineddata")));
   const cancelled = await recognize(true);
   assert.match(cancelled.events.at(-1), /^Recognizing text/);
@@ -302,6 +355,51 @@ try {
       await page.evaluate(() => window.test.undoImageReplacement(window.test.getCabinetSnapshot().pieces[0]));
   }
   console.log("PASS prior text layers restored across four repairs and reloads.");
+  // A queued chapter page can move to another chapter or past the read
+  // limit on a title edit, without the image or its stable ID changing.
+  const target = await page.evaluate(async (original) => {
+    const { addPiece, ensureShelf, pieceBlob } = window.test;
+    const image = pieceBlob(original.id);
+    const blob = new Blob([await image.arrayBuffer()], { type: image.type });
+    const shelf = await ensureShelf("Peer test");
+    return addPiece({
+      ...original,
+      blob,
+      title: "Chapter 1 Page 1",
+      shelfId: shelf.id,
+      sourcePage: "https://example.invalid/ash-chapter-1/",
+    });
+  }, piece);
+  const peer = await context.newPage();
+  peer.on("pageerror", (error) => errors.push(error.message));
+  await peer.goto(origin);
+  await peer.waitForFunction(() => !!window.test);
+  const edit = (patch) =>
+    peer.evaluate(({ id, patch }) => window.test.updatePiece(id, patch), { id: target.id, patch });
+  const save = (guard) =>
+    page.evaluate(({ guard, pageText }) => window.test.savePageText(guard, pageText), {
+      guard,
+      pageText,
+    });
+  const reloadTarget = async () => (await load(true)).find((row) => row.id === target.id);
+  let guard = target;
+  for (const title of ["Chapter 2 Page 1", "Chapter 2 Page 3"]) {
+    await edit({ title });
+    await assert.rejects(save(guard), /Page changed/);
+    guard = await reloadTarget();
+    assert.equal(guard.title, title);
+    assert.equal(guard.pageText, undefined);
+  }
+  const patch = { notes: "Peer note", artist: "Peer artist", tags: ["peer"] };
+  await edit(patch);
+  await save(guard);
+  await peer.close();
+  assert.deepEqual(await reloadTarget(), { ...guard, ...patch, pageText });
+  assert.equal(
+    await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), target.id),
+    piece.sourceDigest,
+  );
+  console.log("PASS peer title changes block stale OCR and preserve notes, artist and tags.");
   if (process.env.VITRINE_OCR_PAGES) {
     const { exerciseSeries } = await import("./ocr-series.mjs");
     await exerciseSeries(page, load, Number(process.env.VITRINE_OCR_PAGES));
@@ -314,6 +412,7 @@ try {
   console.log(
     JSON.stringify({
       words: boxes.length,
+      transfer: run.transfer,
       minIoU: Math.min(...overlaps),
       ms: run.ms,
       assets: [...paths],

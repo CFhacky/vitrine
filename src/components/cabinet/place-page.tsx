@@ -1,4 +1,4 @@
-import { revealDialogFocus } from "./dialog-focus";
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useState } from "react";
 import type { Chapter } from "@/lib/library";
@@ -20,7 +20,7 @@ export function PlacePage(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[80] bg-black/60" />
-        <Dialog.Content onFocusCapture={revealDialogFocus}
+        <Dialog.Content {...dialogFocus}
           className="vs-window vs-crop"
           onKeyDown={(event) => event.stopPropagation()}
         >

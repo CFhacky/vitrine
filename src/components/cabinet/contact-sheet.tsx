@@ -1,4 +1,4 @@
-import { revealDialogFocus } from "./dialog-focus";
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowLeft, ArrowRight, RotateCcw, RotateCw, Undo2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -37,7 +37,7 @@ export function ContactSheet(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/60" />
-        <Dialog.Content onFocusCapture={revealDialogFocus} className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
+        <Dialog.Content {...dialogFocus} className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
           <PageEditor {...props} />
         </Dialog.Content>
       </Dialog.Portal>

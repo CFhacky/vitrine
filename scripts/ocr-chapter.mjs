@@ -1,119 +1,146 @@
-// node scripts/text-search-browser.mjs --chapter-ocr --chapter-race
-// Reuse the offline Reader profile seeded by text-search-browser.mjs.
-// Ash chapter one has a blank layer on page one, a stale digest on page
-// three and three current PDF pages. Other chapters must remain untouched.
+// VITRINE_BROWSER=chromium node scripts/text-search-browser.mjs --chapter [--close-search]
 import assert from "node:assert/strict";
 
-export async function exerciseChapter(page, panel, query) {
+export async function checkChapterOcr(page, panel, modelGate, requests, second) {
+  const toggle = panel.getByText("Recognize chapter text", { exact: true });
   const button = (name) => panel.getByRole("button", { name, exact: true });
-  const start = button("Recognize 2 pages in this chapter");
-  const only = panel.getByRole("checkbox", { name: /Only pages read/ });
-  await only.check();
-  assert.equal(await start.count(), 0);
-  await only.uncheck();
-  await start.waitFor();
+  const start = button("Start chapter recognition");
+  const cancel = button("Cancel recognition");
+  const through = panel.getByRole("checkbox", { name: /Only pages read/ });
+  const search = panel.getByRole("searchbox");
+  const original = await inspect(page);
+  await panel.getByText("14 pages indexed").waitFor();
+  await through.check();
+  assert.equal(await toggle.count(), 0);
+  await through.uncheck();
+  await toggle.press("Enter");
+  await panel.getByText(/Process 4 pages/).waitFor();
+  const hint = await start.getAttribute("aria-describedby");
+  const description = () =>
+    panel
+      .locator("p")
+      .evaluateAll((items, id) => items.find((p) => p.id === id)?.textContent, hint);
+  assert.match(await description(), /Process 4 pages.*English.*Closing search/);
+  const closeSearch = process.argv.includes("--close-search");
+  const picker = panel.getByLabel("Local language model");
+  if (closeSearch) {
+    await panel.getByText("OCR language · English").press("Enter");
+    await picker.setInputFiles({
+      name: "private-model-test.traineddata",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(1130365),
+    });
+    await panel.getByText(/Unrecognized OCR model/).waitFor();
+    assert(await start.isDisabled());
+    assert.match(await description(), /Choose a verified language file or use English/);
+    assert.equal(requests(), 0);
+    assert.doesNotMatch(await panel.innerText(), /private-model-test/);
+    await button("Use English").press("Enter");
+    assert.equal(await picker.evaluate((el) => el.files.length), 0);
+    assert(await picker.evaluate((el) => el === document.activeElement));
+    assert(await start.isEnabled());
+    assert.match(await description(), /Process 4 pages.*English/);
+  }
+  await start.press("Enter");
+  await Promise.race([
+    second,
+    page.waitForTimeout(30000).then(() => {
+      throw Error("No second model request.");
+    }),
+  ]);
+  await panel.getByText(/Page 2 .*2 of 4/).waitFor();
+  assert.equal(await through.isDisabled(), true);
+  assert(await cancel.evaluate((el) => el === document.activeElement));
+  if (closeSearch) {
+    assert(await picker.isDisabled());
+    const workers = page.workers().filter((worker) => worker.url().includes("worker.min"));
+    assert.equal(workers.length, 1);
+    try {
+      await Promise.all([
+        workers[0].waitForEvent("close", { timeout: 5000 }),
+        button("Close text search").press("Enter"),
+      ]);
+    } finally {
+      modelGate.resolve();
+    }
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute("aria-label") === "Search page text",
+    );
+    await page.keyboard.press("Enter");
+    await panel.getByText("OCR language · English").waitFor();
+    assert.equal(await picker.evaluate((el) => el.files.length), 0);
+    await panel.getByText("15 pages indexed").waitFor();
+  } else {
+    await cancel.press("Enter");
+    await panel.getByText("Recognition cancelled. 1 page saved.").waitFor();
+    modelGate.resolve();
+  }
+  assert(await search.evaluate((el) => el === document.activeElement));
+  const partial = await inspect(page);
+  assert.equal(partial.Ash11.source, "ocr");
+  assert.equal(partial.Ash12.source, undefined);
+  await page.reload();
+  if (closeSearch) {
+    assert.equal(requests(), 2);
+    assert.equal(partial.Ash11.digest, original.Ash11.digest);
+    for (const [id, row] of Object.entries(original))
+      if (id !== "Ash11") assert.deepEqual(partial[id], row);
+    assert.deepEqual(await inspect(page), partial);
+    console.log(
+      "PASS invalid model blocked, English restored, closing search stopped the held worker and preserved one layer and all 20 originals after reload.",
+    );
+    return;
+  }
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await page.getByRole("button", { name: "Search page text" }).click();
+  await toggle.press("Enter");
+  await panel.getByText(/Process 3 pages/).waitFor();
+  await start.press("Enter");
+  await panel
+    .getByText("Chapter recognition finished. 2 pages saved. No text found on 1 page.")
+    .waitFor({ timeout: 60000 });
+  assert(await search.evaluate((el) => el === document.activeElement));
+  await page.reload();
+  const saved = await inspect(page);
+  for (const [id, row] of Object.entries(original)) {
+    assert.equal(saved[id].digest, row.digest);
+    if (["Ash11", "Ash12", "Ash14"].includes(id)) assert.equal(saved[id].source, "ocr");
+    else assert.deepEqual(saved[id], row);
+  }
+  assert.deepEqual(saved.Ash11, partial.Ash11);
+  assert.equal(requests(), 5);
+  console.log(
+    "PASS chapter OCR stopped after one save, resumed three pages, skipped stale and saved text, left a blank unindexed and preserved all 20 originals.",
+  );
+}
 
-  const snapshot = () => page.evaluate(async () => {
+async function inspect(page) {
+  return page.evaluate(async () => {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
     try {
-      return await new Promise((resolve, reject) => {
-        const rows = db.transaction("pieces").objectStore("pieces").getAll();
-        rows.onerror = () => reject(rows.error);
-        rows.onsuccess = () => resolve(Object.fromEntries(rows.result.map(({ id, pageText, sourceDigest }) =>
-          [id, { pageText, sourceDigest }])));
+      const rows = await new Promise((resolve, reject) => {
+        const req = db.transaction("pieces").objectStore("pieces").getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
       });
+      return Object.fromEntries(
+        await Promise.all(
+          rows.map(async (row) => {
+            const digest = Array.from(
+              new Uint8Array(await crypto.subtle.digest("SHA-256", await row.blob.arrayBuffer())),
+              (b) => b.toString(16).padStart(2, "0"),
+            ).join("");
+            if (digest !== row.sourceDigest) throw Error("Changed original.");
+            return [row.id, { digest, source: row.pageText?.source, layer: row.pageText }];
+          }),
+        ),
+      );
     } finally {
       db.close();
     }
   });
-  const before = await snapshot();
-  // Delay only the second image, after the first write has committed.
-  await page.evaluate(() => {
-    const decode = window.createImageBitmap;
-    let remaining = 2;
-    window.createImageBitmap = async (...args) => {
-      if (--remaining === 0) {
-        window.createImageBitmap = decode;
-        await new Promise((resolve) => { window.resumeChapter = resolve; });
-      }
-      return decode(...args);
-    };
-  });
-  await start.press("Enter");
-  await page.waitForFunction(() => !!window.resumeChapter, null, { timeout: 90000 });
-  const cancel = button("Cancel recognition");
-  assert(await cancel.evaluate((el) => el === document.activeElement));
-  assert(await only.isDisabled());
-  if (process.argv.includes("--chapter-race")) {
-    const peer = await page.context().newPage();
-    await peer.goto(page.url());
-    await peer.waitForSelector('button[aria-label="Cabinet backup"]:enabled');
-    const layer = await peer.evaluate(async () => {
-      const db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open("vitrine");
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      try {
-        const page = await new Promise((resolve, reject) => {
-          const req = db.transaction("pieces").objectStore("pieces").get("Ash13");
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
-        });
-        page.blob = new Blob([await page.blob.arrayBuffer()], { type: page.blob.type });
-        page.pageText = {
-          source: "ocr", digest: page.sourceDigest,
-          boxes: [{ text: "PEER", x: 0, y: 0, w: 1, h: 1 }],
-        };
-        const tx = db.transaction("pieces", "readwrite");
-        tx.objectStore("pieces").put(page);
-        await new Promise((resolve, reject) => {
-          tx.oncomplete = resolve;
-          tx.onabort = () => reject(tx.error);
-        });
-        return page.pageText;
-      } finally {
-        db.close();
-      }
-    });
-    await peer.close();
-    await page.evaluate(() => window.resumeChapter());
-    const problem = panel.getByRole("alert");
-    await problem.waitFor({timeout: 90000});
-    assert.match(await problem.innerText(), /Stopped at page 3. 1 saved. Text changed during recognition/);
-    assert(await problem.evaluate((el) => el === document.activeElement));
-    await page.reload();
-    const after = await snapshot();
-    assert.equal(after.Ash11.pageText.source, "ocr");
-    assert.deepEqual(after.Ash13.pageText, layer);
-    for (const id of Object.keys(before))
-      if (id !== "Ash11" && id !== "Ash13") assert.deepEqual(after[id], before[id]);
-    console.log("PASS chapter OCR stopped at peer update, retained both results and focused recovery.");
-    return;
-  }
-  await cancel.press("Enter");
-  await page.evaluate(() => window.resumeChapter());
-  await panel.getByText("Recognition cancelled. 1 saved.", { exact: true }).waitFor();
-  const retry = button("Recognize 1 page in this chapter");
-  assert(await retry.evaluate((el) => el === document.activeElement));
-  const halfway = await snapshot();
-  assert.equal(halfway.Ash11.pageText.source, "ocr");
-  assert.deepEqual(halfway.Ash13, before.Ash13);
-  await retry.press("Enter");
-  await panel.getByText("Chapter finished. 1 saved.", { exact: true }).waitFor({ timeout: 90000 });
-  assert(await query.evaluate((el) => el === document.activeElement));
-  await query.fill("Moon valley");
-  await panel.getByText(/1 matching page ·/).waitFor();
-  await page.reload();
-  const after = await snapshot();
-  assert.deepEqual(after.Ash11, halfway.Ash11);
-  assert.equal(after.Ash13.pageText.source, "ocr");
-  assert.equal(after.Ash13.pageText.digest, before.Ash13.sourceDigest);
-  for (const id of Object.keys(before))
-    if (id !== "Ash11" && id !== "Ash13") assert.deepEqual(after[id], before[id]);
-  console.log("PASS chapter OCR scope, stop after first save, resume just the stale page, search and cold readback.");
 }

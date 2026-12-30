@@ -101,8 +101,12 @@ export async function streamZip64(
     const stream = Array.isArray(files) ? files : checkedArchive(files, signal);
     for await (const file of stream) {
       signal.throwIfAborted();
-      await writer.add(file.name, new BlobReader(file.blob), { signal });
+      const size = file.blob.size;
+      const entry = await writer.add(file.name, new BlobReader(file.blob), { signal });
       signal.throwIfAborted();
+      // ZIP CRC covers the bytes actually read, even if the stream ended early.
+      if (entry.uncompressedSize !== size)
+        throw new ExportIssue("Source size changed while preparing ZIP64. Check the original files and retry.");
       progress?.(++done, files.length);
     }
     signal.throwIfAborted();

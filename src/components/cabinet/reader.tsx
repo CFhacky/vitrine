@@ -89,6 +89,7 @@ export function ReadView({
   const trimSlider = useRef<HTMLInputElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const scrollCursor = useRef<string | null>(null);
+  const alignedTop = useRef<number | null>(null);
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
   const current = pieces[index];
   const sources = current ? noteSources(current) : { leaves: [], joins: [] };
@@ -130,11 +131,21 @@ export function ReadView({
     focalPoint.current = null;
   }, [zoom]);
 
+  function alignPage(i: number) {
+    const node = stage.current;
+    const image = node?.querySelectorAll("img")[i];
+    if (!node || !image) return;
+    node.scrollTop += image.getBoundingClientRect().top - node.getBoundingClientRect().top;
+    // A short spread may never reach the viewport midpoint, especially at
+    // the chapter end. Remember the actual position after browser clamping.
+    alignedTop.current = node.scrollTop;
+  }
+
   function jump(i: number) {
     const page = pieces[i];
     if (!page) return;
     scrollCursor.current = null;
-    if (scrolling && i === index) stage.current?.querySelectorAll("img")[i]?.scrollIntoView({ block: "start" });
+    if (scrolling && i === index) alignPage(i);
     onCursor(page.id);
   }
   function advance(delta: number) {
@@ -161,10 +172,7 @@ export function ReadView({
     const node = stage.current;
     if (!node) return;
     if (scrolling) {
-      if (cursorId !== scrollCursor.current) {
-        const image = node.querySelectorAll("img")[index];
-        if (image) node.scrollTop += image.getBoundingClientRect().top - node.getBoundingClientRect().top;
-      }
+      if (cursorId !== scrollCursor.current) alignPage(index);
       scrollCursor.current = null;
     } else {
       node.scrollTop = 0;
@@ -174,7 +182,8 @@ export function ReadView({
 
   function trackScroll() {
     const node = stage.current;
-    if (!node || !scrolling) return;
+    if (!node || !scrolling || node.scrollTop === alignedTop.current) return;
+    alignedTop.current = null;
     const y = node.getBoundingClientRect().top + node.clientHeight / 2;
     const images = node.querySelectorAll("img");
     const page = Array.from(images).findIndex(image => image.getBoundingClientRect().bottom > y);

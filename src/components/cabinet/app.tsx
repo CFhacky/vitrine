@@ -1,4 +1,4 @@
-import { dialogFocus } from "./dialog-focus";
+import { dialogFocus, revealDialogFocus } from "./dialog-focus";
 import { useModalFocus } from "./use-modal-focus";
 import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
@@ -474,7 +474,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     const rows = queueRegion.current?.querySelectorAll<HTMLElement>("[data-waiting-row]");
     const target = before.row.isConnected ? before.row :
       rows?.[Math.min(before.index, waiting.length - 1)] ?? emptyNotice.current;
-    target?.focus();
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
   }, [waiting]);
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
@@ -1523,8 +1524,9 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     }
     const bySeries = new Map<string, ManifestChapter[]>();
 
-    let sequence = 0;
-    for (const [key, group] of groups) {
+    // A series can cross 999 even when only two chapters were selected.
+    const widths = new Map<string, number>();
+    const sections = Array.from(groups, ([key, group]) => {
       signal?.throwIfAborted();
       const chapter = placements.get(group[0].id);
       const ordered = chapter ? group : [...group].sort((a, b) => {
@@ -1536,9 +1538,19 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       const source = chapter?.sourcePage ?? key.split("\n").slice(1).join("\n");
       const series = shelfNames.get(ordered[0]?.shelfId ?? "") || fallbackSeries;
       const number = chapter ? chapter.number : chapterNumber(source, ordered[0]?.title ?? "");
+      if (!assembly && number !== null) {
+        widths.set(series, Math.max(widths.get(series) ?? 3, String(Math.floor(number)).length));
+      }
+      return { chapter, ordered, source, series, number };
+    });
+
+    let sequence = 0;
+    for (const { chapter, ordered, source, series, number } of sections) {
+      signal?.throwIfAborted();
       const release = chapterLabel("", chapter?.label) ?? chapterLabel(source, ordered[0]?.title) ?? "Section " + (sequence + 1);
       sequence++;
-      const folder = (assembly ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + "-" : "") + chapterFolder(number, release);
+      const prefix = assembly ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + "-" : "";
+      const folder = prefix + chapterFolder(number, release, widths.get(series));
       // Use a consistent width for readers that sort filenames as strings.
       const sheetCount = ordered.length - (chapter?.spreads?.length ?? 0)
         + Number(sequence === 1 && !!matter?.front.trim())
@@ -1848,7 +1860,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 : !mixedPart && first != null && last != null
                   ? `${prefix}-ch-${first}-${last}.pdf`
                   : `${prefix}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
-            yield { name: String(i + 1).padStart(4, "0") + "-" + name, blob: pdf };
+            yield { name: String(i + 1).padStart(Math.max(4, String(chapters.length).length), "0") + "-" + name, blob: pdf };
           }
         }
         const files = { length: Math.ceil(chapters.length / chunkSize), produce: parts };
@@ -2404,7 +2416,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 inputMode="url"
                 className="h-11 min-w-0 sm:flex-1 rounded-md border border-muted bg-raised px-3 text-base text-fg placeholder:text-muted"
               />
-              <div className="vt-range flex items-center gap-1.5">
+              <div className="vt-range flex items-center gap-1.5" onFocusCapture={revealDialogFocus}>
                 <label className="sr-only" htmlFor="from-chapter">
                   From chapter
                 </label>
@@ -2551,7 +2563,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
           </p>
         )}
         {!readingChapter && waiting.length > 0 && (
-          <section ref={queueRegion} aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
+          <section ref={queueRegion} onFocusCapture={revealDialogFocus} aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
               {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}

@@ -1,6 +1,7 @@
 // VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --repair-cycles=8
 // Add --round-trip to batch-tag 24 distinct pages and restore the edited
-// cabinet from a full and incremental pair before each restart.
+// cabinet from a full and incremental pair before each restart. Exercise
+// legacy and protected archive versions with deterministic text layers.
 // Two replacements followed by two Undo operations. Check every persisted
 // byte against an independent inventory before and after each restart.
 import { PDFDocument } from "pdf-lib";
@@ -32,6 +33,11 @@ export async function checkStorage(tab, cycle, count) {
         ctx.putImageData(pixels, 0, 0);
         return new Promise((resolve) => canvas.toBlob(resolve));
       }
+      const layer = (hash, depth) => ({
+        digest: hash,
+        source: depth ? "ocr" : "pdf",
+        boxes: [{ text: depth ? "Repair " + depth : "Vitrine synthetic repair", x: 0, y: 0, w: 1, h: 1 }],
+      });
       if (!cycle) {
         const blob = await image(1);
         const original = new Blob([new Uint8Array(pdf)], { type: "application/pdf" });
@@ -71,6 +77,7 @@ export async function checkStorage(tab, cycle, count) {
           if (new Set(inputs.map((row) => row.sourceDigest)).size !== 24)
             throw Error("Duplicate fixture images");
         }
+        if (roundTrip) inputs[0].pageText = layer(sourceDigest, 0);
         const [page, ...others] = await api.addPiecesBatch(inputs);
         localStorage.setItem(
           "repair",
@@ -109,6 +116,11 @@ export async function checkStorage(tab, cycle, count) {
         for (const [i, part] of history.entries())
           await checkBlob(part, expected.images[i], "history " + i);
         if (roundTrip) {
+          for (const [depth, row] of [...history, page].entries()) {
+            const text = layer(expected.images[depth], depth);
+            if (JSON.stringify(row.pageText) !== JSON.stringify(text))
+              throw Error(stage + " changed text at depth " + depth);
+          }
           const visible = await createImageBitmap(api.pieceBlob(page.id));
           if (visible.width !== 512 || visible.height !== 512)
             throw Error(stage + " invalid image dimensions");
@@ -131,7 +143,13 @@ export async function checkStorage(tab, cycle, count) {
       async function backup(base) {
         const { pages, shelves } = await api.readRawCabinet();
         const journal = await api.readImportArchive();
-        return api.encodeBackup({ pages, shelves, journal, preferences: {} }, base);
+        const archive = await api.encodeBackup({ pages, shelves, journal, preferences: {} }, base);
+        const size = new DataView(await archive.slice(0, 4).arrayBuffer()).getUint32(0);
+        const { format } = JSON.parse(await archive.slice(68, 68 + size).text());
+        // Every delta either adds revision text or depends on a v2 base.
+        const required = base ? "vitrine-delta-2" : expected.images.length === 1 ? "vitrine-1" : "vitrine-2";
+        if (format !== required) throw Error("Expected " + required + ", got " + format);
+        return archive;
       }
       const page = await check("start " + cycle, cycle);
       const result = { pages: expected.others.length + 1 };
@@ -146,6 +164,10 @@ export async function checkStorage(tab, cycle, count) {
             new File([blob], "replacement.png", { type: blob.type }),
           );
           expected.images.push(await digest(blob));
+          if (roundTrip) {
+            const current = api.getCabinetSnapshot().pieces.find(row => row.id === page.id);
+            await api.savePageText(current, layer(expected.images.at(-1), expected.images.length - 1));
+          }
           payload = blob.size;
         } else {
           await api.undoImageReplacement(page);

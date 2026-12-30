@@ -5,6 +5,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkSeriesExport } from "./series-export.mjs";
 import { checkPrintProfiles } from "./print-profiles.mjs";
 import { chromium } from "playwright";
 import tailwind from "@tailwindcss/vite";
@@ -172,6 +173,7 @@ try {
     const {studioZip64} = await import("./studio-zip64.mjs");
     await studioZip64(await freshCabinet(),Number(process.env.VITRINE_STUDIO_BENCH));
   }
+  await checkSeriesExport(freshCabinet, snapshot);
   await checkPrintProfiles(await freshCabinet());
   const p = await freshCabinet();
   await p.evaluate(async () => {

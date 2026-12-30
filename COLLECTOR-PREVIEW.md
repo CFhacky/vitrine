@@ -160,6 +160,10 @@ In **Studio**, use **Front and back** to enter a title page and closing note. Le
 
 In the reader choose **Search page text**. New PDF imports can supply searchable text automatically. For a verified image without text, choose **Recognize this page** to run the bundled English model locally. Recognition can be cancelled. Search across saved pages and preview highlighted lines or words before jumping. A new image checksum hides old results.
 
+For more than one image, open **Recognize chapter text**. Check the number of pages and language, then choose **Start chapter recognition**. Vitrine works through the current chapter in reading order, one image at a time. **Only pages read in this series through here** limits this operation as well as search. Pages with a saved text layer or no checksum are skipped. If only the current page qualifies, use **Recognize this page**.
+
+Keep search open during recognition. **Cancel recognition** or closing search stops remaining work. Completed pages stay searchable. Start again to process pages still missing text. An image with no recognized words remains eligible. If another tab changes a page, reload and review it before trying again. This operation runs locally. OCR text travels with your cabinet backups.
+
 Recognition is approximate. Check quotations against the page. Text, including potentially hidden PDF content, stays with the private cabinet and travels in backups. OCR accepts images up to 48 megapixels, reducing them to at most 8 megapixels and 3,000 pixels per side. Search retains up to 5,000 regions per page and 512 characters per region.
 
 In Studio's contact sheet, join adjacent pages horizontally and choose reading direction. The output uses one page for the pair. Split the pair to return to separate pages. The original images stay unchanged.
@@ -256,7 +260,10 @@ These checks generate disposable data. The first two commands exercise browser w
 
 - Run `VITRINE_BROWSER=chromium npm run test:recovery` for a separate recovery drill. Repeat with `firefox` and `webkit`. The fixtures check restored and repeated queue items, stale tabs, interrupted restoration on startup, repeated profile restarts, repaired originals and stitch history. The regular Chromium suite also interrupts a queued chapter during a storage upgrade and verifies the missing pages after restart.
 - Run `VITRINE_BROWSER=chromium VITRINE_VISUAL_PAGES=512 npm run test:reader` for the reader checks. Select `firefox` or `webkit` for the other Playwright engines. The quota case fills only an isolated browser profile. It checks the failure message, frees space and verifies the bookmark and reading position after reload.
-- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. In two more processes with separate browser profiles it verifies a moved recovery copy without the original catalog, saves an independent position and checks the next launch displays the expected chapter and pixel. The launcher removes the temporary directory when it exits.
+- Run `node --test scripts/electron-bundle.test.mjs` on Linux to check that the fixture rejects extra files, linked files and modified code. This test runs without Electron.
+- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a read-only app directory containing only `main.cjs`, `preload.cjs`, `index.html` and `reader.js`. Profiles, test images, catalogs and recovery files stay in a separate temporary directory. The launcher checks the four files and their SHA-256 hashes after each launch.
+  - The first process copies synthetic pages, records a linked page and removes its source. It checks offline reading, interrupted work, damage and retry.
+  - Two fresh profiles then verify a moved snapshot without the original catalog, save a bookmark and resume at the expected chapter and pixel. The launcher removes both temporary directories on exit.
 - To exercise the catalog and queue under the same Electron runtime, run `ELECTRON_RUN_AS_NODE=1 /absolute/path/to/electron --experimental-strip-types --test --test-concurrency=1 src/desktop/*.test.ts`.
 
 ### Offline preview controls
@@ -287,7 +294,7 @@ node --experimental-strip-types scripts/native-import.mjs transfer Trial Trial.v
 ```
 
 1. **Stage** records the paths and hashes of up to 4,096 images. Hidden entries, links and other files are skipped. Review the selected and ignored counts. If input validation fails before the queue is saved, keep any partial folder separate and start again with an unused catalog name.
-2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. Check the pending count before resuming. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
+2. **Resume** runs the copy worker. Keep the input directory connected. Ctrl+C requests a stop. Check `pendingJobs` and `pendingPages` before resuming. These totals include jobs the worker could not reach after a storage error. If the command stops without a summary, use **Check** before resuming. The older `pending` field counts jobs on Resume and pages on Check. If files changed, recover the exact original files or start a new trial. Repeating a completed request saves zero pages.
 3. **Check** reports unique managed images, integrity failures, pending page count and linked pages. Check for `managedIntact: true` and zero pending pages before disconnecting the input. Check again after disconnecting. A managed checksum cannot establish that the original image is visually correct.
 4. **Snapshot** creates and independently verifies a new directory. Keep the returned folder name and `catalogDigest` in a private record separate from the backup. Use a filesystem that supports hard links.
 5. **Transfer** exports the current series to a new file. This step uses the browser transfer limits, including 256 MiB of images. Verify the file under **Cabinet backup** in an empty disposable profile. The transfer includes private relative paths in page notes. Keep the native snapshot for earlier revisions and pending work.
@@ -346,11 +353,21 @@ Check for `"verified":true` and a zero exit status. The tool checks the closed c
 
 If the check fails, retain both copies. An opened catalog may have SQLite recovery files. Leave them intact. Retry on a fresh detached snapshot with its own saved digest. This check never opens the source drive, repairs images or runs pending jobs.
 
+A newly created snapshot contains a standalone catalog. Verification can run on a read-only volume. The verifier rejects catalog paths or job keys over 128 KiB in SQLite storage, embedded null characters and invalid prior revisions. If verification fails, keep the source and the entire snapshot intact. Do not delete SQLite side files to make a check pass.
+
+**Which pages can I read offline?** The reader uses the latest revision of each path. A managed copy followed by a reference still requires the source, even if both revisions have identical bytes. Reversing that order gives the same counts, but the reader now opens the managed copy. Check the page itself before retiring the original. To keep a referenced page offline, reconnect the original source, explicitly import it as a copy in the working catalog and reopen the reader.
+
+Run `node --experimental-strip-types --test src/desktop/snapshot-counts.test.ts` to try both orders with synthetic pages. Each case includes one queued job with two pages.
+
 ### Practice a recovery across two filesystems
 
 Run `node --experimental-strip-types scripts/native-recovery.mjs FIRST SECOND` with two existing scratch folders on different filesystems that support hard links. The drill creates its own temporary subdirectories and synthetic pages. It removes the simulated original, rejects an incomplete transfer, checks the intact working copy before opening it, then reconnects the input and finishes the queued job. It verifies the separate backup again and removes the temporary folders.
 
 Keep an untouched, verified snapshot on another drive. Copy its entire directory to a fresh working folder and verify that folder against the same saved digest before opening it. An ordinary SQLite open can create files beside the catalog. If the copy fails verification, use a different empty working folder and keep the backup intact.
+
+## Repeat storage checks
+
+To test an isolated Playwright profile across 25 launches, run `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --cycles=24`. The first 12 edits add tags to 24 sample pages. The next 12 change individual notes. Every restart checks the original images and the edits, then verifies a full and incremental backup together. For a separate repair test use `--repair-cycles=12`. Both commands use temporary profiles and remove them afterward.
 
 ## Check that a restored copy is independent
 
@@ -387,19 +404,28 @@ The launcher verifies the snapshot, copies the catalog and managed images to a p
 
 For an automated Linux check, substitute `--check-snapshot`. It opens offscreen, checks the first available page reached the canvas and closes. For generated input use `node --experimental-strip-types scripts/reader-session-check.mjs /absolute/path/to/electron`. Windows and the visible window still need hands-on testing.
 
+
 ### Publishing camera scans
 
 PDF export follows JPEG camera orientation, including mirrored scans, when fitting a page to paper. For direct JPEG embedding it removes EXIF and XMP (APP1), Photoshop (APP13) and comment segments, including between progressive scans, and discards trailing bytes after the JPEG end marker. The compressed picture stays intact. The original in the cabinet stays unchanged. This is not complete anonymization. Inspect titles, bookmarks, visible content and other embedded information before sharing. Original-file exports and backups can retain camera metadata.
 
 To reproduce the placement check run `python scripts/jpeg-publication.py` with Pillow and PyMuPDF installed and Node 22.16 on PATH. To exercise detached recovery, set `VITRINE_TEST_VOLUME` to a writable scratch folder on another filesystem than the OS temporary folder. Run `node --experimental-strip-types --test src/desktop/cross-volume.test.ts`. Use disposable storage. A failed catalog identity check requires reopening the intended library before making a fresh snapshot.
 
-### Recognizing a chapter
-
-Open **Search page text** in the reader. Choose **Recognize this page** for just the current image. When other images in the chapter need text, a second button shows how many pages you can recognize together. Choose a language before starting. To exclude unread pages and later pages, check **Only pages read in this series through here** first.
-
-The chapter action uses one local worker at a time and saves each result as it finishes. It skips pages without a stored checksum and pages with current text. A blank page can be tried again. Cancel or close search to stop. Reopen search and select the remaining pages to resume. Checksum, storage or conflicting edits stop the run at the reported page. Resolve that issue first. Undoing a repair now recovers text saved for the previous image as well. This cannot reconstruct text already lost in an older version.
+### Migration checks
 
 To test migration, run `node scripts/profile-roundtrip.mjs ../older` and `node --experimental-strip-types scripts/backup-compatibility.mjs ../older`. Use a trusted version 1 source checkout with dependencies and scripts/restore-fixture.ts, such as 453f662. Never supply a browser profile. Run `node scripts/revision-upgrade.mjs` for interruption tests. The React keyboard fixture runs with `node scripts/audit-browser.mjs --storage-gate --blocked-upgrade`.
+
+## Check the first browser database
+
+Run `VITRINE_BROWSER=chromium node scripts/historical-profile.mjs` in a checkout containing the history of commit `307861a`. You can also pass a separate source checkout of that revision as the final argument. The script checks four original source files against their recorded digests and uses disposable profiles. Never supply a browser profile or a collection directory.
+
+The current reader displays the first two pages in sequence while keeping their stored order values of 40 and 41. The original client rewrites those values to 0 and 1 on startup. It runs only on a closed copy of the synthetic restore. On Linux WebKit, that old client lost immediate access to the image data after rewriting. The current reader recovered both copies on reopening. Preserve the original profile before trying another version. Use a verified backup and an empty profile for recovery.
+
+## Test a native catalog upgrade
+
+Run `node --experimental-strip-types scripts/historical-catalog.mjs` in a full checkout with the original native revisions `ccd9778` and `4cb5be1`. The drill uses temporary directories, pinned source files and generated images. It checks two historical revisions of an image, a linked page, source changes and queued work.
+
+Keep the verified snapshot separate. The first native version can change SQLite's journal mode before it refuses to open a newer catalog. Even this failed attempt changes the catalog digest. Open only a disposable working copy with an older client. If that copy changes, return to an untouched snapshot and verify it with the digest saved at creation.
 
 ## Save long chapters and interrupt an export
 

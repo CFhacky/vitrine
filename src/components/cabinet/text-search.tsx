@@ -4,7 +4,7 @@ import { ScanText, X } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
-import { identifyModel, NoTextFound, recognizePage } from "@/lib/local-ocr";
+import { identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
 import { indexPageText, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
@@ -43,7 +43,7 @@ function recognitionMessage(error: unknown) {
     "Page changed. Verify again before editing.",
     "This browser is out of room for more pictures.",
   ].includes(error.message)) return error.message;
-  return "Recognition failed. Check the image and free space.";
+  return "Recognition failed. Check the image and browser storage, then try again.";
 }
 
 // A single Tab stop for all contributing boxes, including a phrase split
@@ -137,6 +137,7 @@ function SearchPanel({ current, onJump }: Props) {
   const modelInput = useRef<HTMLInputElement>(null);
   const modelHint = useId();
   const modelStatus = useId();
+  const chapterHint = useId();
   const modelFeedback = useRef<HTMLParagraphElement>(null);
   const [model, setModel] = useState<{ file: File; label?: string; invalid?: boolean }>();
   useLayoutEffect(() => {
@@ -176,12 +177,6 @@ function SearchPanel({ current, onJump }: Props) {
     field.current?.scrollIntoView({ block: "nearest" });
   });
   const cancelButton = useRef<HTMLButtonElement>(null);
-  const recognizeButton = useRef<HTMLButtonElement>(null);
-  const recognitionFeedback = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const trigger = chapterRun.current ? chapterButton.current ?? recognizeButton.current : recognizeButton.current;
-    revealFeedback(cancelButton.current ?? trigger, recognitionFeedback.current);
-  }, [phase]);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
@@ -225,23 +220,22 @@ function SearchPanel({ current, onJump }: Props) {
     });
   }, [query, pages]);
 
-  // Pin this ordered selection for the run. Every individual save still
-  // checks the original bytes and rejects edits made by a second tab.
-  const pending = useMemo(() => {
-    const chapter = library.find((s) => s.shelfId === current.shelfId)?.chapters
-      .find((c) => c.pieces.some((p) => p.id === current.id));
-    if (!chapter) return [];
-    const records = new Map(pieces.map((p) => [p.id, p]));
+  const recognizeButton = useRef<HTMLButtonElement>(null);
+  const recognitionFeedback = useRef<HTMLDivElement>(null);
+  // Identify the active chapter by page, even for same-number editions.
+  const targets = useMemo(() => {
+    const chapter = library.find((series) => series.shelfId === current.shelfId)
+      ?.chapters.find((item) => item.pieces.some(({ id }) => id === current.id));
+    if (!chapter || chapter.pieces.length < 2) return [];
+    const byId = new Map(pieces.map((piece) => [piece.id, piece]));
     return chapter.pieces.flatMap(({ id }, i) => {
-      const page = records.get(id);
-      if (!page?.sourceDigest || (throughOnly && !allowed.has(id)) ||
-          page.pageText?.digest === page.sourceDigest) return [];
-      return [{ page, number: i + 1 }];
+      const piece = byId.get(id);
+      if (!piece?.sourceDigest || piece.pageText || (throughOnly && !allowed.has(id))) return [];
+      return [{ piece, number: i + 1 }];
     });
-  }, [library, pieces, current.id, current.shelfId, throughOnly, allowed]);
-  const chapterAvailable = pending.some(({ page }) => page.id !== current.id);
+  }, [pieces, library, current.shelfId, current.id, throughOnly, allowed]);
+  const offerChapter = targets.some(({ piece }) => piece.id !== current.id);
   const chapterButton = useRef<HTMLButtonElement>(null);
-  const chapterRun = useRef(false);
   useLayoutEffect(() => {
     const input = field.current;
     const panel = input?.closest('[role="dialog"]');
@@ -259,58 +253,54 @@ function SearchPanel({ current, onJump }: Props) {
     observer.observe(feedback);
     return () => observer.disconnect();
   }, []);
-  const restoreChapterFocus = useRef(false);
+  const focusCancel = useRef(false);
   useLayoutEffect(() => {
-    if (!chapterRun.current) return;
-    if (phase === "running") {
-      cancelButton.current?.focus();
-      revealFeedback(cancelButton.current, recognitionFeedback.current);
-    }
-    if (phase === "idle" && restoreChapterFocus.current) {
-      const retry = chapterButton.current ?? recognizeButton.current;
-      (retry ?? field.current)?.focus();
-      revealFeedback(retry, recognitionFeedback.current);
-      restoreChapterFocus.current = false;
-    }
-  }, [phase]);
+    if (busy && focusCancel.current) cancelButton.current?.focus();
+    focusCancel.current = false;
+  }, [busy]);
 
-  async function recognize(wholeChapter = false) {
+  async function recognize(chapter = false) {
     if (active.current || (model && !model.label)) return;
     const task = new AbortController();
     active.current = task;
-    chapterRun.current = wholeChapter;
+    focusCancel.current = chapter;
     setFailure("");
     setPhase("running");
     setStatus("Starting recognition…");
     let saved = 0;
     let empty = 0;
-    let position = 0;
-    const selection = wholeChapter ? pending : [{ page: current, number: 0 }];
-    const summary = () => saved + " saved" + (empty ? ", " + empty + " without text" : "") + ".";
+    let at = 0;
+    const summary = () => saved + (saved === 1 ? " page saved." : " pages saved.") +
+      (empty ? " No text found on " + empty + (empty === 1 ? " page." : " pages.") : "");
     try {
-      for (const { page, number } of selection) {
+      // Keep this snapshot through all commits. savePageText checks for peer edits.
+      const plan = chapter ? targets : [{ piece: current, number: 0 }];
+      for (const [index, { piece, number }] of plan.entries()) {
         task.signal.throwIfAborted();
-        position = number;
+        at = number;
+        const prefix = chapter ? "Page " + number + " (" + (index + 1) + " of " + plan.length + ") · " : "";
         try {
-          await recognizePage(page, task.signal, (message) => {
-            if (!task.signal.aborted)
-              setStatus(wholeChapter ? (saved + empty + 1) + " of " + selection.length + " · " + message : message);
+          await recognizePage(piece, task.signal, (message) => {
+            if (task.signal.aborted) return;
+            // Announce a single recognition milestone per page in chapter mode.
+            setStatus(prefix + (chapter && message.startsWith("Recognizing text") ? "Recognizing text" : message));
           }, model?.file);
           saved++;
         } catch (error) {
-          if (!wholeChapter || !(error instanceof NoTextFound)) throw error;
+          if (!chapter || !(error instanceof NoPageTextError)) throw error;
           empty++;
         }
       }
+      // An abort that arrives after the final commit cannot undo saved text.
       if (document.activeElement === cancelButton.current) field.current?.focus();
-      setStatus(wholeChapter ? "Chapter finished. " + summary() : "Recognition finished.");
+      setStatus(chapter ? "Chapter recognition finished. " + summary() : "Recognition finished.");
     } catch (error) {
       if (task.signal.aborted) {
-        restoreChapterFocus.current = wholeChapter && document.activeElement === cancelButton.current;
-        setStatus("Recognition cancelled." + (wholeChapter ? " " + summary() : ""));
+        if (chapter && document.activeElement === cancelButton.current) field.current?.focus();
+        setStatus("Recognition cancelled." + (chapter ? " " + summary() : ""));
       } else {
         focusProblem.current = document.activeElement === cancelButton.current;
-        setFailure((wholeChapter ? "Stopped at page " + position + ". " + summary() + " " : "") + recognitionMessage(error));
+        setFailure((chapter ? "Stopped on page " + at + ". " + summary() + " " : "") + recognitionMessage(error));
         setStatus("");
       }
     } finally {
@@ -356,7 +346,7 @@ function SearchPanel({ current, onJump }: Props) {
         />
         Only pages read in this series through here
       </label>
-      {(!source || chapterAvailable) && (
+      {(!source || offerChapter) && (
         <details ref={attachChooser} className="vt-model">
           <summary>
             OCR language · {model ? model.label ?? (model.invalid ? "Check file" : "Checking…") : "English"}
@@ -380,7 +370,7 @@ function SearchPanel({ current, onJump }: Props) {
           </label>
           <p id={modelStatus} ref={modelFeedback} role="status">
             {model && (model.invalid
-              ? "Unrecognized OCR model. Try another file."
+              ? "Unrecognized OCR model. Choose another file or use English."
               : model.label ? model.label + " model verified." : "Checking language file…")}
           </p>
           {model && (
@@ -425,15 +415,32 @@ function SearchPanel({ current, onJump }: Props) {
           )
         )}
       </div>
-      <div>
-        <div ref={recognitionFeedback} role="status" aria-atomic="true">{status}</div>
-        {!busy && chapterAvailable && (
-          <button type="button" ref={chapterButton} disabled={!!model && !model.label}
-            onClick={() => void recognize(true)}>
-            Recognize {pending.length} {pending.length === 1 ? "page" : "pages"} in this chapter
+      {!busy && offerChapter && (
+        <details className="vt-model">
+          <summary>Recognize chapter text</summary>
+          <p id={chapterHint}>
+            {model && !model.label
+              ? model.invalid ? "Choose a verified language file or use English." : "Checking the language file…"
+              : "Process " + targets.length + (targets.length === 1 ? " page" : " pages") +
+                " in this chapter" + (throughOnly ? " within your reading limit" : "") +
+                " using " + (model?.label ?? "English") + "."}{" "}
+            Pages with saved text or no checksum are skipped. Closing search cancels
+            the remaining pages. Completed pages stay saved.
+          </p>
+          <button
+            type="button"
+            ref={chapterButton}
+            aria-describedby={chapterHint}
+            disabled={!!model && !model.label}
+            onClick={() => void recognize(true)}
+          >
+            Start chapter recognition
           </button>
-        )}
-        <p role="status" aria-atomic="true">
+        </details>
+      )}
+      <div ref={recognitionFeedback} role="status" aria-atomic="true">
+        {status && <p>{status}</p>}
+        <p>
           {results
             ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
               " · "

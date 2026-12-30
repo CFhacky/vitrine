@@ -1,4 +1,4 @@
-import { revealDialogFocus } from "./dialog-focus";
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useRef, useState } from "react";
 import { drawMatter, MATTER_LIMIT, type Matter, validMatter } from "@/lib/volume-matter";
@@ -14,7 +14,7 @@ export function VolumeMatter(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/60" />
-        <Dialog.Content onFocusCapture={revealDialogFocus}
+        <Dialog.Content {...dialogFocus}
           className="vs-window vs-sheet"
           onKeyDown={(e) => e.stopPropagation()}
           onPaste={(e) => e.stopPropagation()}

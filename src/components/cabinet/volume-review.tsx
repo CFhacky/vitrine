@@ -1,4 +1,4 @@
-import { revealDialogFocus } from "./dialog-focus";
+import { dialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCabinetSnapshot, pieceBlob } from "@/lib/cabinet-store";
@@ -19,7 +19,7 @@ export function VolumeReview({ chapters, print, pageOffset }: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/60" />
-        <Dialog.Content onFocusCapture={revealDialogFocus} className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
+        <Dialog.Content {...dialogFocus} className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
           <CheckPages chapters={chapters} print={print} pageOffset={pageOffset} />
         </Dialog.Content>
       </Dialog.Portal>

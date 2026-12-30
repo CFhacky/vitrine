@@ -252,3 +252,21 @@ test("Stop releases a blocked Studio render and ignores its late result", async 
   await cleaned;
   assert.deepEqual(log, ["abort"]);
 });
+
+test("ZIP64 rejects a shortened or extended input stream before reporting the entry or committing", async () => {
+  for (const actual of ["short", "longer than declared"]) {
+    const blob = new Blob(["original"]);
+    Object.defineProperty(blob, "stream", { value: () => new Blob([actual]).stream() });
+    const events: string[] = [];
+    const sink = new WritableStream<Uint8Array>({
+      close() { events.push("close"); },
+      abort() { events.push("abort"); },
+    });
+    await assert.rejects(
+      streamZip64([{ name: "page", blob }], async () => sink, new AbortController().signal,
+        () => events.push("progress")),
+      /size changed/,
+    );
+    assert.deepEqual(events, ["abort"]);
+  }
+});

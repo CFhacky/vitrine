@@ -14,6 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -345,3 +346,117 @@ for (const event of ["lost", "retarget"]) {
     },
   );
 }
+
+test("a blocked worker reports the untouched jobs and pages, then drains them on retry", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-queue-counts-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const input = join(root, "private-input");
+  const directory = join(root, "private-catalog");
+  await mkdir(input);
+  await mkdir(directory);
+  const pages = ["a.png", "b.png", "c.png"];
+  const image = fixturePng(3);
+  for (const name of pages) await writeFile(join(input, name), image);
+  const db = await openLocalLibrary(directory, input);
+  try {
+    await db.queueCopy(pages.slice(0, 1));
+    await db.queueCopy(pages.slice(1));
+  } finally {
+    db.close();
+  }
+  function run(status, ...args) {
+    const proc = spawnSync(process.execPath, ["--experimental-strip-types", command, ...args], {
+      timeout: 30000,
+      encoding: "utf8",
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    });
+    assert.ifError(proc.error);
+    assert.equal(proc.status, status, proc.stderr);
+    assert.doesNotMatch(proc.stdout + proc.stderr, /private-|\.png|\.sqlite/i);
+    return proc.stdout.trim().split("\n").map((row) => JSON.parse(row));
+  }
+  const peer = new DatabaseSync(join(directory, "catalog.sqlite"));
+  try {
+    peer.exec("BEGIN IMMEDIATE");
+    const result = run(1, "resume", input, directory);
+    assert.equal(result.at(-2).blockedBy, "catalog");
+    assert.equal(result.at(-1).pending, 2);
+    assert.equal(result.at(-1).pendingJobs, 2);
+    assert.equal(result.at(-1).pendingPages, 3);
+  } finally {
+    peer.close();
+  }
+  const [check] = run(0, "check", directory);
+  assert.equal(check.pending, 3);
+  assert.equal(check.pendingJobs, 2);
+  assert.equal(check.pendingPages, 3);
+  const saved = run(0, "resume", input, directory).at(-1);
+  assert.equal(saved.saved, 3);
+  assert.equal(saved.pendingJobs, 0);
+  assert.equal(saved.pendingPages, 0);
+});
+
+test("resume reports pending work only from the drained catalog after a disconnect", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-private-summary-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const input = join(root, "private-input");
+  const directory = join(root, "private-catalog");
+  const other = directory + "-other";
+  await mkdir(input);
+  await writeFile(join(input, "a.png"), fixturePng(1));
+  for (const catalog of [directory, other]) {
+    await mkdir(catalog);
+    const db = await openLocalLibrary(catalog, input);
+    try {
+      if (catalog === directory) await db.queueCopy(["a.png"]);
+    } finally {
+      db.close();
+    }
+  }
+  // Leave a real pending job. Disconnect only after the worker has closed
+  // its handle, before the CLI reopens the catalog to report the totals.
+  await writeFile(join(input, "a.png"), fixturePng(2));
+  const disconnect = `
+    import { renameSync } from "node:fs";
+    process.once("worker", worker => worker.once("exit", () => {
+      const [input, directory] = process.argv.slice(3);
+      const { mode } = process.env;
+      const path = mode === "source" ? input : directory;
+      renameSync(path, path + "-away");
+      if (mode === "replace") renameSync(directory + "-other", directory);
+    }));
+  `;
+  const preload = "data:text/javascript," + encodeURIComponent(disconnect);
+  for (const mode of ["source", "missing", "replace"]) {
+    const proc = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "--import", preload, command, "resume", input, directory],
+      { timeout: 30000, encoding: "utf8", env: { ...process.env, mode, NODE_NO_WARNINGS: "1" } },
+    );
+    assert.ifError(proc.error);
+    assert.doesNotMatch(proc.stdout + proc.stderr, /private-|\.png|\.sqlite/i);
+    assert.equal(proc.status, 1, proc.stderr);
+    const rows = proc.stdout
+      .trim()
+      .split("\n")
+      .map((row) => JSON.parse(row));
+    assert.equal(rows[0].state, "pending");
+    if (mode === "source") {
+      assert.deepEqual(rows.at(-1), {
+        state: "finished",
+        saved: 0,
+        pending: 1,
+        pendingJobs: 1,
+        pendingPages: 1,
+      });
+      await rename(input + "-away", input);
+    } else {
+      assert.equal(
+        rows.some((row) => row.state === "finished"),
+        false,
+      );
+      if (mode === "replace") await rename(directory, other);
+      await rename(directory + "-away", directory);
+    }
+  }
+});

@@ -267,19 +267,27 @@ export function chapterRanges(numbers: number[]): string {
   return parts.join(", ");
 }
 
-export function chapterFolder(number: number | null, label: string): string {
+function printedRelease(number: number, label: string): string {
+  const token = tokenIn(label);
+  return token && tokenNumber(token) === number ? token : String(number);
+}
+
+export function chapterFolder(number: number | null, label: string, digits = 3): string {
   if (number !== null) {
-    const token = tokenIn(label);
-    const value = token && tokenNumber(token) === number ? token : String(number);
-    return "Chapter " + value.replace(/^\d+/, (whole) => whole.padStart(3, "0"));
+    const value = printedRelease(number, label);
+    return "Chapter " + value.replace(/^\d+/, (whole) => whole.padStart(digits, "0"));
   }
   const cleaned = label.replace(/[^\w.-]+/g, " ").trim().replace(/\s+/g, "-").slice(0, 42);
   return cleaned || "Chapter";
 }
 
 export function safeSegment(value: string): string {
-  const clean = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-"))
-    .slice(0, 64).join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
+  const characters = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-")).slice(0, 64);
+  // 64 supplementary letters can exceed a 255-byte directory entry.
+  // Reserve room for the optional .pdf suffix and keep code points intact.
+  const encoder = new TextEncoder();
+  while (encoder.encode(characters.join("")).length > 251) characters.pop();
+  const clean = characters.join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
   return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
 }
 
@@ -311,7 +319,7 @@ export function comicInfo(input: {
   pageWidth: number;
   pageHeight: number;
 }): string {
-  const number = input.number === null ? "" : `<Number>${input.number}</Number>`;
+  const number = input.number === null ? "" : `<Number>${escapeXml(printedRelease(input.number, input.title))}</Number>`;
   return `<?xml version="1.0"?>
 <ComicInfo>
   <Series>${escapeXml(input.series)}</Series>

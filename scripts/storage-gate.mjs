@@ -230,7 +230,7 @@ async function damagedCheckpoints(freshCabinet) {
   const alert = page.getByRole("alert");
   await alert.waitFor({timeout: 5000});
   assert.doesNotMatch(await alert.innerText(), /private-fixture/);
-  assert.match(await alert.innerText(), /quota/i);
+  assert.match(await alert.innerText(), /quota.*free space.*reload/i);
   assert.deepEqual((await inspect(false))[0], [recovery]);
   await freeSpace();
   await page.reload();

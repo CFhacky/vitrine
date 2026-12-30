@@ -119,6 +119,13 @@ test("archive paths retain non-Latin titles and normalize dot and device segment
   assert.equal(archivePath("..", "CON", "001.jpg"), "item/_CON/001.jpg");
 });
 
+test("a long series directory leaves room for a PDF extension on UTF-8 volumes", () => {
+  const name = archivePath("𠮷".repeat(64), "Chapter 010", "001.png").split("/")[0];
+  assert.equal(name, "𠮷".repeat(62));
+  assert.ok(Buffer.byteLength(name + ".pdf") <= 255);
+  assert.equal(archivePath("墨".repeat(64), "A", "1.png").split("/")[0], "墨".repeat(64));
+});
+
 test("range controls distinguish printed releases and reject malformed boundaries", () => {
   const menu = ["prologue","chapter-12.1","chapter-12.10","chapter-12B","extra-2"].map(x=>"https://example.org/ash/"+x+"/");
   for (const [index,value] of ["Prologue","012.1","12.10","12b","Extra 2"].entries()) {
@@ -161,4 +168,11 @@ test("archive sorting keeps long chapters in reading order without renaming shor
     const paths = Array.from({ length: count }, (_, index) => pageFile(index, "image/png", count));
     assert.deepEqual(paths, [...paths].sort());
   }
+});
+
+test("chapter paths remain sortable across the thousandth release", () => {
+  const paths = [100, 101, 999, 1000].map(n => chapterFolder(n, "Chapter " + n, 4));
+  assert.deepEqual(paths, [...paths].sort());
+  assert.equal(chapterFolder(12.1, "Chapter 12.10", 5), "Chapter 00012.10");
+  assert.equal(chapterFolder(12, "Chapter 12B", 4), "Chapter 0012B");
 });
