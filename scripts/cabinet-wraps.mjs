@@ -4,26 +4,59 @@ import { checkDialogWrap } from "./dialog-wrap.mjs";
 // A focus trap can pass membership checks while its destination sits
 // several screens outside the dialog. Test both edges with real key events.
 export async function checkCabinetWraps(page) {
-  await page.setViewportSize({ width: 320, height: 240 });
-  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const resize = async (width, height, size) => {
+    await page.setViewportSize({ width, height });
+    await page.evaluate((size) => (document.documentElement.style.fontSize = size + "%"), size);
+  };
+  await resize(320, 240, 200);
   const button = (name) => page.getByRole("button", { name, exact: true });
   const open = (name) => button(name).press("Enter");
-  const modal = async (name, first, last) => {
+  const back = async (name, nested = true) => {
+    const opener = button(name);
+    await opener.waitFor({ state: "hidden" });
+    // Wait for the nested Radix layer to register Escape after autofocus.
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
+    await page.keyboard.press("Escape");
+    await opener.waitFor();
+    if (!nested) return;
+    await page.waitForFunction((el) => el === document.activeElement, await opener.elementHandle());
+    // The opener must be visible and above any overlays.
+    assert.ok(
+      await opener.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return (
+          el.matches(":focus-visible") &&
+          r.top >= -1 &&
+          r.bottom <= innerHeight + 1 &&
+          r.left >= -1 &&
+          r.right <= innerWidth + 1 &&
+          el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+        );
+      }),
+      name + " lost visible focus after Escape",
+    );
+    await page.keyboard.press("Tab");
+    assert.ok(
+      await page.getByRole("dialog").evaluate((el) => el.contains(document.activeElement)),
+      name + " lost keyboard reach",
+    );
+  };
+  const modal = async (name, first, last, nested = false) => {
     await open(name);
     const dialog = page.getByRole("dialog");
     await dialog.waitFor();
     if (name === "Inspect") {
       await checkPointerFocus(page);
-      await page.setViewportSize({ width: 320, height: 240 });
-      await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+      await resize(320, 240, 200);
     }
     await checkDialogWrap(page, typeof first === "string" ? button(first) : first, button(last));
     assert.ok(
       await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
       name + " overflow",
     );
-    await page.keyboard.press("Escape");
-    await button(name).waitFor();
+    await back(name, nested);
     console.log("PASS visible focus in", name);
   };
   await modal("Read later", "Close reading list", "Add chapter");
@@ -38,14 +71,41 @@ export async function checkCabinetWraps(page) {
   await open("Add Chapter 1");
   await button("Export PDF").waitFor();
   await checkDialogWrap(page, button("Close Studio"), button("Export PDF"));
-  await modal("Front and back", page.getByLabel(/Front page text/), "Apply text pages");
-  await modal("Check pages", "Close review", "Run review");
-  await open("Arrange pages in Chapter 1");
+  const sheet = "Arrange pages in Chapter 1";
+  await modal("Front and back", page.getByLabel(/Front page text/), "Apply text pages", true);
+  await modal("Check pages", "Close review", "Run review", true);
+  await open("Export history");
+  await back("Export history");
+  await open(sheet);
   await checkDialogWrap(page, button("Page 1, original 1"), button("Apply order"));
   await open("Page 3, original 3");
-  await modal("Crop", page.getByLabel("Top trim (px)"), "Use crop");
-  await modal("Insert or replace", page.getByLabel(/Source chapter/), "Insert after");
+  await modal("Crop", page.getByLabel("Top trim (px)"), "Use crop", true);
+  await modal("Insert or replace", page.getByLabel(/Source chapter/), "Insert after", true);
+  await back(sheet);
   console.log("PASS ten library, reader and Studio dialogs with 200% text at 320 px.");
+
+  await resize(1280, 720, 100);
+  for (const name of ["Front and back", "Check pages", "Export history"]) {
+    await open(name);
+    await back(name);
+  }
+  // Repeat across Studio's breakpoint while each nested editor is open.
+  for (const resizeOpen of [false, true]) {
+    await open(sheet);
+    for (const [name, width] of [
+      ["Crop", 701],
+      ["Insert or replace", 700],
+    ]) {
+      await open(name);
+      if (resizeOpen) await resize(width, 360, 125);
+      await back(name);
+    }
+    if (resizeOpen) await resize(1280, 720, 100);
+    await back(sheet);
+  }
+  console.log(
+    "PASS fifteen nested Escape returns including desktop, mobile and Studio breakpoint changes.",
+  );
 }
 
 // A partially visible text input matches :focus-visible even on a mouse

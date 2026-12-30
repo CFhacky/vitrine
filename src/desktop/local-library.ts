@@ -346,7 +346,8 @@ function bindCatalog(
     recheckSource();
     db.exec("PRAGMA user_version=2; COMMIT");
   } catch (error) {
-    db.exec("ROLLBACK");
+    // A WAL write failure can end the transaction inside COMMIT.
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
 }
@@ -543,7 +544,8 @@ export async function openLocalLibrary(
         db.exec("COMMIT");
         return id;
       } catch (error) {
-        db.exec("ROLLBACK");
+        // SQLITE_FULL can already have rolled back the transaction.
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     }
@@ -672,7 +674,8 @@ export async function openLocalLibrary(
         db.exec("COMMIT");
         return saved;
       } catch (error) {
-        db.exec("ROLLBACK");
+        // SQLITE_FULL can already have rolled back the transaction.
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     }
