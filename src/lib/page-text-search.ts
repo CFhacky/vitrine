@@ -12,6 +12,7 @@ export function indexPageText({ sourceDigest, pageText }: Page) {
   let text = "";
   const ranges: { start: number; end: number; box: TextBox }[] = [];
   for (const box of pageText.boxes) {
+    if (!box) return null; // Array.every skips holes in malformed layers.
     const word = clean(box.text);
     if (!word) continue;
     if (text) text += " ";
@@ -23,6 +24,42 @@ export function indexPageText({ sourceDigest, pageText }: Page) {
 }
 
 type PageIndex = NonNullable<ReturnType<typeof indexPageText>>;
+
+// Scope normalized text to an open search dialog. A chapter OCR save
+// replaces one layer and publishes the same objects for untouched pages.
+// Never share indexes by ID or digest: the same image can have new text
+// or different box coordinates, including corrections from another tab.
+export function createPageTextIndexer() {
+  const cache = new WeakMap<PageText, { digest: string; raw: string[]; index: PageIndex }>();
+  return (page: Page) => {
+    const layer = page.pageText;
+    if (!layer) return null;
+    if (layer.digest !== page.sourceDigest) {
+      cache.delete(layer);
+      return null;
+    }
+    const previous = cache.get(layer);
+    // Imported layers aren't frozen. Keep validation and reject reuse if
+    // the underlying text, box references, or source have changed in place.
+    if (
+      previous &&
+      previous.digest === page.sourceDigest &&
+      previous.index.source === layer.source &&
+      validPageText(layer) &&
+      previous.raw.length === layer.boxes.length &&
+      previous.raw.every(
+        (text, i) =>
+          layer.boxes[i] === previous.index.ranges[i]?.box && layer.boxes[i]?.text === text,
+      )
+    )
+      return previous.index;
+    const index = indexPageText(page);
+    if (index)
+      cache.set(layer, { digest: layer.digest, raw: layer.boxes.map((box) => box.text), index });
+    else cache.delete(layer);
+    return index;
+  };
+}
 
 export function pageMatcher(query: string) {
   const term = clean(query);

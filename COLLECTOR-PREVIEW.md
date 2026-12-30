@@ -206,7 +206,7 @@ Choose **Stop backup** while preparing or verifying a backup to cancel before do
 
 ## Optional OCR languages
 
-In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. Wait for the verified language name before starting. The preview checks the file contents and retains a temporary copy so recognition can finish if the drive disconnects. Other model versions are refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image. If another tab saves text for the same page first, reload to see that result. Cancellation stops an unfinished save. A completed save remains searchable.
+In **Search page text**, open **OCR language** on a page with no text layer. English is bundled. For French or Spanish, select the uncompressed fra.traineddata or spa.traineddata file from tessdata_fast 4.1.0. Wait for the verified language name before starting. The preview validates each selection once and retains the same checked bytes in memory so recognition can finish if the drive disconnects. Other model versions are refused. Choose **Use English** to clear the file, or close search. Only the recognized text and positions are saved with the page. Proofread names and accents against the image. If another tab saves text for the same page first, reload to see that result. Cancellation stops an unfinished save. A completed save remains searchable.
 
 If a held page and a visible page share a source address, move the visible page to another shelf before retrying Restore. The review queue keeps the held copy until the restore adds its own page.
 
@@ -393,9 +393,9 @@ VITRINE_BROWSER=chromium node scripts/profile-rollback.mjs "../vitrine-c2be466"
 node --experimental-strip-types scripts/native-rollback.mjs "../vitrine-c2be466"
 ```
 
-The browser check runs code from the earlier checkout, edits metadata in both versions, verifies a full backup and tests an incompatible IndexedDB upgrade in a disposable context. Both clients must read the restored images, OCR, journal and theme in a fresh context. Add `--restore-with-current` to restore with the current decoder before opening both clients. This is a separate compatibility test. With WebKit, an earlier historical decoder failed image verification after restoring its own copy. The c2be466 decoder passed.
+The browser check runs code from the earlier checkout, edits metadata in both versions, verifies a full backup and tests an incompatible IndexedDB upgrade in a disposable context. Both clients must read the restored images, OCR, journal and theme in a fresh context. Add `--restore-with-current` to restore with the current decoder before opening both clients. This is a separate compatibility test. In WebKit, the c4ac946 decoder twice failed image verification when restoring a current backup. Restoring with the current decoder let both clients reopen it. The c2be466 decoder passed on all three engines.
 
-The desktop check verifies two historical source files before loading them. It creates a v1 SQLite catalog, saves a detached snapshot and tests a source mismatch before migration. The older build refuses the upgraded v2 catalog. It can reopen a working copy of the v1 snapshot, which the current build can then upgrade independently. Keep the preserved copy closed and reconnect the original source for linked files.
+The desktop check verifies two historical source files before loading them. It creates a v1 SQLite catalog, saves a detached snapshot and tests a source mismatch before migration. The older build refuses the upgraded v2 catalog. It can reopen a working copy of the v1 snapshot, which the current build can then upgrade independently. Keep the preserved copy closed and reconnect the original source for linked files. Run older clients only on disposable copies. The ccd9778 client changed the catalog digest before refusing v2.
 
 ## Read a detached snapshot in Electron
 

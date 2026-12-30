@@ -6,7 +6,7 @@ import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabin
 import { buildLibrary } from "@/lib/library";
 import { identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
-import { indexPageText, pageMatcher } from "@/lib/page-text-search";
+import { createPageTextIndexer, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
 import { readProgress } from "@/lib/progress";
 import { pageIndex } from "@/lib/page-targets";
@@ -179,20 +179,21 @@ function SearchPanel({ current, onJump }: Props) {
       ),
     [library, current.id, current.shelfId],
   );
+  const byId = useMemo(() => new Map(pieces.map((piece) => [piece.id, piece])), [pieces]);
+  const indexPage = useMemo(createPageTextIndexer, []);
   const pages = useMemo(() => {
-    const visible = new Map(pieces.map((piece) => [piece.id, piece]));
     return library.flatMap((series) =>
       series.chapters.flatMap((chapter) =>
         chapter.pieces.flatMap(({ id }, i) => {
           if (throughOnly && !allowed.has(id)) return [];
-          const piece = visible.get(id);
-          const index = piece && indexPageText(piece);
+          const piece = byId.get(id);
+          const index = piece && indexPage(piece);
           if (!index) return [];
           return [{ id, label: series.name + " · " + chapter.label + " · p. " + (i + 1), index }];
         }),
       ),
     );
-  }, [pieces, library, throughOnly, allowed]);
+  }, [byId, indexPage, library, throughOnly, allowed]);
   const source = pages.find((page) => page.id === current.id)?.index.source;
   const results = useMemo(() => {
     const find = pageMatcher(query);
@@ -208,13 +209,12 @@ function SearchPanel({ current, onJump }: Props) {
     const chapter = library.find((series) => series.shelfId === current.shelfId)
       ?.chapters.find((item) => item.pieces.some(({ id }) => id === current.id));
     if (!chapter || chapter.pieces.length < 2) return [];
-    const byId = new Map(pieces.map((piece) => [piece.id, piece]));
     return chapter.pieces.flatMap(({ id }, i) => {
       const piece = byId.get(id);
       if (!piece?.sourceDigest || piece.pageText || (throughOnly && !allowed.has(id))) return [];
       return [{ piece, number: i + 1 }];
     });
-  }, [pieces, library, current.shelfId, current.id, throughOnly, allowed]);
+  }, [byId, library, current.shelfId, current.id, throughOnly, allowed]);
   const offerChapter = targets.some(({ piece }) => piece.id !== current.id);
   const focusCancel = useRef(false);
   useLayoutEffect(() => {
