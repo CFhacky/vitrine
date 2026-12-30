@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, open, rm, writeFile, type FileHandle } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { decodeBackup } from "../lib/backup.ts";
+import { openLocalLibrary } from "./local-library.ts";
+import { previewTransfer } from "./transfer.ts";
+
+// Equal dimensions and length, distinct pixels.
+const first = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgBAAAAwACS/Xd6gAAAABJRU5ErkJggg==",
+  "base64",
+);
+const second = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAgAABAAD7+QY5AAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-transfer-"));
+  const source = join(root, "source");
+  const output = join(root, "library");
+  await mkdir(source);
+  await mkdir(output);
+  const db = await openLocalLibrary(output, source);
+  t.after(async () => {
+    db.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 4 });
+  });
+  await writeFile(join(source, "2.png"), first);
+  await writeFile(join(source, "10.png"), second);
+  await db.ingest(["2.png", "10.png"], "copy");
+  return { db, source, output };
+}
+
+async function images(file: Blob) {
+  const { pages } = await decodeBackup(file);
+  return Promise.all(
+    pages.map(async (page) => [page.notes, Buffer.from(await page.blob.arrayBuffer())]),
+  );
+}
+
+test("a queued commit between reads cannot mix two native snapshots", async (t) => {
+  const { db, source, output } = await fixture(t);
+  await writeFile(join(source, "10.png"), first);
+  await writeFile(join(source, "3.png"), second);
+  const job = await db.queueCopy(["10.png", "3.png"]);
+  const worker = await openLocalLibrary(output, source);
+  try {
+    let reads = 0;
+    const snapshot = await previewTransfer(
+      {
+        ...db,
+        async read(revision) {
+          const bytes = await db.read(revision);
+          if (++reads === 1) assert.equal(await worker.resumeCopy(job), 2);
+          return bytes;
+        },
+      },
+      "Shelf",
+    );
+    assert.deepEqual(await images(snapshot), [
+      ["Shelf/2.png", first],
+      ["Shelf/10.png", second],
+    ]);
+    assert.deepEqual(await images(await previewTransfer(db, "Shelf")), [
+      ["Shelf/2.png", first],
+      ["Shelf/3.png", second],
+      ["Shelf/10.png", first],
+    ]);
+    assert.deepEqual(db.pendingCopies(), []);
+  } finally {
+    worker.close();
+  }
+});
+
+test("repointing a listed revision to another valid object invalidates the transfer", async (t) => {
+  const { db, output } = await fixture(t);
+  const writer = new DatabaseSync(join(output, "catalog.sqlite"));
+  try {
+    const [ten, two] = db.list();
+    await assert.rejects(
+      previewTransfer(
+        {
+          ...db,
+          async read(revision) {
+            if (revision === ten.revision)
+              writer
+                .prepare("UPDATE history SET digest=? WHERE revision=?")
+                .run(two.digest, revision);
+            return db.read(revision);
+          },
+        },
+        "Shelf",
+      ),
+      /catalog changed/i,
+    );
+  } finally {
+    writer.close();
+  }
+});
+
+test("cancellation before listing and after the first read leaves queued work pending", async (t) => {
+  const { db } = await fixture(t);
+  const job = await db.queueCopy(["2.png"]);
+  const controller = new AbortController();
+  let lists = 0,
+    reads = 0;
+  const catalog = {
+    ...db,
+    list() {
+      lists++;
+      return db.list();
+    },
+    async read(revision: number) {
+      reads++;
+      const bytes = await db.read(revision);
+      controller.abort();
+      return bytes;
+    },
+  };
+  await assert.rejects(previewTransfer(catalog, "Shelf", AbortSignal.abort()), {
+    name: "AbortError",
+  });
+  assert.equal(lists, 0);
+  await assert.rejects(previewTransfer(catalog, "Shelf", controller.signal), {
+    name: "AbortError",
+  });
+  assert.equal(reads, 1);
+  assert.ok(db.hasPendingCopy(job));
+});
+
+for (const phase of ["encoding", "verification"]) {
+  test("abort during " + phase + " stops subsequent backup reads", async (t) => {
+    const { db } = await fixture(t);
+    const controller = new AbortController();
+    const read = Blob.prototype.arrayBuffer;
+    let images = 0,
+      afterAbort = 0;
+    const hook = t.mock.method(Blob.prototype, "arrayBuffer", async function (this: Blob) {
+      if (controller.signal.aborted) afterAbort++;
+      const bytes = await read.call(this);
+      // Two image hashes prepare the folder. The next one encodes the first
+      // part. Verification starts by reading the four-byte manifest length.
+      if (phase === "encoding" ? this.type === "image/png" && ++images === 3 : this.size === 4)
+        controller.abort();
+      return bytes;
+    });
+    await assert.rejects(previewTransfer(db, "Shelf", controller.signal), { name: "AbortError" });
+    hook.mock.restore();
+    assert.equal(afterAbort, 0);
+    assert.equal((await decodeBackup(await previewTransfer(db, "Shelf"))).pages.length, 2);
+  });
+}
+
+test("transfer rejects over-limit snapshots before opening any image", async (t) => {
+  const { db } = await fixture(t);
+  const [row] = db.list();
+  for (const [count, limit] of [
+    [4097, /4,096/],
+    [9, /256 MiB/],
+  ] as const) {
+    const oversized = {
+      ...db,
+      list: () =>
+        Array.from({ length: count }, (_, i) => ({
+          ...row,
+          name: i + ".png",
+          bytes: 32 * 1024 * 1024,
+        })),
+      async read(): Promise<never> {
+        throw Error("Unexpected image read");
+      },
+    };
+    await assert.rejects(previewTransfer(oversized, "Shelf"), limit);
+  }
+});
+
+for (const mode of ["copy", "reference"] as const) {
+  test("cancel " + mode + " transfer between native chunks and on the last read", async (t) => {
+    const { db, source } = await fixture(t);
+    const path = join(source, "2.png");
+    // Pad the first page beyond one native read without a large fixture.
+    const padded = Buffer.concat([first, Buffer.alloc(256 * 1024)]);
+    await writeFile(path, padded);
+    await db.ingest(["2.png"], mode);
+    const revision = Number(db.list().find((row) => row.name === "2.png")!.revision);
+    const probe = await open(path, "r");
+    const prototype = Object.getPrototypeOf(probe) as FileHandle;
+    await probe.close();
+    const read = prototype.read;
+    let cancel = new AbortController();
+    const handles: FileHandle[] = [];
+    let stopAt = 1;
+    const hook = t.mock.method(
+      prototype,
+      "read",
+      async function (this: FileHandle, ...args: unknown[]) {
+        const result = await Reflect.apply(read, this, args);
+        handles.push(this);
+        if (handles.length === stopAt) cancel.abort();
+        return result;
+      },
+    );
+    await assert.rejects(previewTransfer(db, "Shelf", cancel.signal), { name: "AbortError" });
+    assert.equal(handles.length, 1);
+    assert.equal(handles[0].fd, -1);
+
+    handles.length = 0;
+    cancel = new AbortController();
+    stopAt = 2;
+    await assert.rejects(db.read(revision, cancel.signal), { name: "AbortError" });
+    assert.equal(handles.length, 2);
+    assert.equal(handles[0].fd, -1);
+    hook.mock.restore();
+    assert.deepEqual(await db.read(revision), padded);
+  });
+}

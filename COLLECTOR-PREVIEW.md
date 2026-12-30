@@ -52,7 +52,7 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop and OCR tests, the production build and fourteen Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and fifteen Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
@@ -156,7 +156,7 @@ If **PDF ready** appears after a long render, choose **Choose where to save** to
 
 Select chapters and open **PDF**. Choose one PDF per chapter or a split every ten chapters. In a browser with a local save picker, **Stream PDF ZIP64** asks for a file before rendering and writes each completed part in turn. The destination reader must support ZIP64. **Export PDF** still builds a classic ZIP for download. Choose smaller batches when individual chapters are too large to render comfortably.
 
-If a write is interrupted, inspect the destination before retrying. Only a completed direct write appears as saved in export history. A failed write never starts a second download automatically.
+Choose a new destination with space for the whole archive. Replacing a file can temporarily require space for both copies. If a write is interrupted, inspect the destination, keep the previous copy and retry with fewer chapters or a new file on a drive with more space. Only a completed direct write appears as saved in export history. A failed write never starts a second download automatically.
 
 ### Local launch and browser checks
 

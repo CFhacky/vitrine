@@ -431,6 +431,7 @@ function ReadyCabinet() {
 
   // Export & undo state
   const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
+  const [pdfError, setPdfError] = useState<string>();
   const [pdfProgress, setPdfProgress] = useState<PdfProgress>();
   const makingPdf = !!pdfProgress;
   const [handoff, setHandoff] = useState<{ label: string; files: ArchiveFiles; ids: string[] } | null>(null);
@@ -1566,6 +1567,7 @@ function ReadyCabinet() {
       });
     const sources = volume ? [...chosen, ...volume.chapters.flatMap(ch => ch.pieces)] : chosen;
     if (chosen.length === 0 || makingPdf || !allowPartialExport(sources)) return;
+    setPdfError(undefined);
     const options: PdfOptions | undefined =
       quality === "balanced"
         ? { maxWidth: 1600, jpegQuality: 0.88 }
@@ -1717,6 +1719,8 @@ function ReadyCabinet() {
               if (written === count) setPdfProgress({done:total,total});
             });
           } catch (error) {
+            if (error instanceof DOMException && error.name === "QuotaExceededError")
+              throw Error("Not enough space to save ZIP64. Check the destination, free space or export fewer chapters to a new file.");
             if (!signal.aborted && error instanceof DOMException && error.name === "AbortError")
               throw Error("ZIP64 write interrupted. Check the destination before retrying.");
             throw error;
@@ -1734,7 +1738,9 @@ function ReadyCabinet() {
       setPdfDialogOpen(false);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
-      toast.error(errorMessage(error, "Could not create that PDF."));
+      const message = errorMessage(error, "Could not create that PDF.");
+      if (volume) toast.error(message);
+      else setPdfError(message);
     } finally {
       setPdfProgress(undefined);
     }
@@ -3018,7 +3024,11 @@ function ReadyCabinet() {
           .reduce((sum, item) => sum + item.pieces.length, 0)}
         busy={makingPdf}
         progress={pdfProgress}
-        onClose={() => setPdfDialogOpen(false)}
+        error={pdfError}
+        onClose={() => {
+          setPdfError(undefined);
+          setPdfDialogOpen(false);
+        }}
         onExport={(mode, quality, stream) => void exportChaptersPdf(selectedChapters, mode, quality, undefined, stream)}
       />
 

@@ -283,6 +283,26 @@ try {
     page.evaluate(() => localStorage.getItem("vitrine-series-meta-v1"));
   const expected = await preferences(p);
   assert.ok(expected);
+  // A mixed-generation project can contain a legacy key and an anchored
+  // reference that now point to the same chapter. Another edition shares
+  // these printed labels. Neither a key nor a label can resolve this safely.
+  const [second, fourth] = JSON.parse(expected).s1.arcs[0].chapters;
+  const order = [6, 5, 4, 3, 2, 1].map((number) => "1-2-" + number);
+  const ambiguous = [
+    {
+      id: "mixed",
+      shelfId: "s1",
+      title: "Transferred order",
+      items: [
+        { key: second.key, label: second.label, pageOrder: order },
+        { ...fourth, anchor: second.anchor },
+      ],
+    },
+  ];
+  await p.evaluate(
+    (data) => localStorage.setItem("vitrine-studio-v1", JSON.stringify(data)),
+    ambiguous,
+  );
   await button(p, "Cabinet backup").click();
   const [download] = await Promise.all([
     p.waitForEvent("download"),
@@ -298,6 +318,40 @@ try {
   await button(restored, "Restore into empty cabinet").click();
   await restored.locator(".vt-volume").first().waitFor();
   assert.equal(await preferences(restored), expected);
+  const readVolumes = () =>
+    restored.evaluate(() =>
+      JSON.parse(localStorage.getItem("vitrine-studio-v1")),
+    );
+  await button(restored, "Studio").click();
+  await restored
+    .getByRole("alert")
+    .filter({ hasText: "Check 2 missing chapters" })
+    .waitFor();
+  assert.deepEqual(await readVolumes(), ambiguous);
+  for (const name of ["Save files", "Export PDF"])
+    assert.ok(await button(restored, name).isDisabled());
+  const relink = restored.getByLabel("Relink Chapter 4");
+  assert.equal(await relink.inputValue(), "");
+  assert.ok(
+    await relink.getByRole("option", { name: /Chapter 2 ·/ }).isDisabled(),
+  );
+  await relink.selectOption(fourth.key);
+  for (const name of ["Save files", "Export PDF"])
+    assert.ok(await button(restored, name).isEnabled());
+  assert.deepEqual(
+    await readVolumes(),
+    ambiguous,
+    "Relinking must not rewrite a saved project before Save",
+  );
+  await button(restored, "Save volume").click();
+  assert.deepEqual((await readVolumes())[0].items, [
+    { ...second, pageOrder: order },
+    fourth,
+  ]);
+  await button(restored, "Close Studio").click();
+  console.log(
+    "PASS ambiguous legacy Studio references across backup, blocked exports, explicit same-edition relink and preserved custom order.",
+  );
   await restored.locator("#search").fill("arc:harbour watch");
   assert.deepEqual(
     await restored.locator(".vt-chapter .truncate").allTextContents(),
@@ -448,13 +502,11 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS legacy arc upgrade, explicit missing chapter relink and anchored search after chapter key change.");
 
-  const readVolumes = () => restored.evaluate(()=>JSON.parse(localStorage.getItem("vitrine-studio-v1")));
   const setVolumes = async volumes => {
     await restored.evaluate(data=>localStorage.setItem("vitrine-studio-v1", JSON.stringify(data)),volumes);
     await restored.reload();
     await button(restored,"Studio").click();
   };
-  const order = [6,5,4,3,2,1].map(number=>"1-2-"+number);
   const oldVolume = {id:"legacy",shelfId:"s1",title:"Old order",items:[
     {key:originalRefs[0].key,label:"Chapter 2",pageOrder:order},
     {key:"unknown",label:"Chapter 4"}

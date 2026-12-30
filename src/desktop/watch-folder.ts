@@ -1,3 +1,4 @@
+import { storageFailure } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { openLocalLibrary } from "./local-library.ts";
@@ -57,7 +58,9 @@ export async function watchFolder(
           saved += await db.ingest([name], mode, signal);
         } catch (error) {
           signal.throwIfAborted();
-          if ((error as NodeJS.ErrnoException).code === "ENOSPC") throw error;
+          // A catalog or volume failure affects the scan. Repeating it for
+          // every file can block on the same SQLite lock thousands of times.
+          if (storageFailure(error)) throw error;
           failed.push(name);
         }
       }

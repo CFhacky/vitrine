@@ -58,10 +58,11 @@ function validInventory(items: unknown): items is string[] {
 
 // Check records before offering Restore. A valid file checksum can still cover
 // an invalid journal, for example from an interrupted or older migration.
-function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
-  const invalid = (detail = "records"): never => {
-    throw Error("Invalid Vitrine backup " + detail + ".");
-  };
+function invalidRecord(detail = "records"): never {
+  throw Error("Invalid Vitrine backup " + detail + ".");
+}
+
+function validateStructure(data: CabinetCopy) {
   if (
     !data ||
     !Array.isArray(data.shelves) ||
@@ -72,7 +73,7 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
     typeof data.preferences !== "object" ||
     Array.isArray(data.preferences)
   )
-    invalid();
+    invalidRecord();
   validateBackupPreferences(data.preferences);
   const { jobs, quarantine } = data.journal;
   const urls = new Set<string>();
@@ -87,13 +88,13 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
       !validInventory(job.expected) ||
       !validInventory(job.missing)
     )
-      invalid("import job");
+      invalidRecord("import job");
     const expected = new Set(job.expected);
     if (
       job.missing.some((url) => !expected.has(url)) ||
       (job.state === "complete" && (!expected.size || job.missing.length))
     )
-      invalid("source inventory");
+      invalidRecord("source inventory");
     urls.add(job.url);
   }
   // Held pages have PieceInput metadata, without the fields assigned on save.
@@ -107,12 +108,12 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
       typeof page.reason !== "string" ||
       !(page.input?.blob instanceof Blob)
     )
-      invalid("held page");
+      invalidRecord("held page");
     heldIds.add(page.id);
     return { ...page.input, id: page.id, savedAt: 0, bytes: page.input.blob.size };
   });
   const records = inspectRawRecords(data.shelves, [...data.pages, ...held]);
-  if (records.issues.some((issue) => issue.severity === "error")) invalid("shelf or page metadata");
+  if (records.issues.some((issue) => issue.severity === "error")) invalidRecord("shelf or page metadata");
   const shelves = new Set(data.shelves.map((s) => s.id));
   if (
     !shelves.has("unsorted") ||
@@ -120,8 +121,13 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
     new Set(data.pages.map((p) => p.id)).size !== data.pages.length ||
     data.pages.some((page) => !shelves.has(page.shelfId))
   )
-    invalid();
+    invalidRecord();
 
+  return records;
+}
+
+function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
+  const records = validateStructure(data);
   // Reuse the verified file parts, including parts resolved from a full base.
   // A repair can legitimately retain dormant text for the previous image.
   // Transport integrity cannot prove images still match their imports.
@@ -131,29 +137,43 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
     if (!page.sourceDigest) integrity.unverified++;
     else if (hashes.get(page.blob) !== page.sourceDigest) integrity.mismatched++;
     if (page.pdfSource && hashes.get(page.pdfSource.blob) !== page.pdfSource.digest)
-      invalid("original PDF checksum");
+      invalidRecord("original PDF checksum");
     if (
       page.pageText &&
       page.pageText.digest === page.sourceDigest &&
       hashes.get(page.blob) !== page.pageText.digest
     )
-      invalid("indexed image checksum");
+      invalidRecord("indexed image checksum");
     for (const original of page.originals ?? []) records.pages.push(original);
   }
   return integrity;
 }
 
+function readRecords(json: string, blobs: Blob[]): CabinetCopy {
+  return JSON.parse(json, (_, v) => {
+    if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
+    if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
+    return blobs[v.imagePart] ?? invalid();
+  });
+}
+
 // Deltas are relative to one independently verified full backup. Preserve a
 // complete current manifest (including deletions) and omit unchanged bytes.
 // The base index binds metadata and every ordered image digest.
-
 export async function encodeBackup(data: CabinetCopy, full?: Blob, options: BackupOptions = {}) {
   options.signal?.throwIfAborted();
-  const base = full ? await verifyBase(full, new Set(), options) : undefined;
+  // Snapshot before base verification or progress callbacks yield to edits.
+  // The serialized metadata and its binary parts must describe the same instant.
+  // Reject invalid raw values before JSON can coerce or omit them.
+  // Only this encoder may create a binary reference in the manifest.
+  validateStructure(data);
   const parts: Blob[] = [];
-  const json = JSON.stringify(data, (_, value) =>
-    value instanceof Blob ? { imagePart: parts.push(value) - 1 } : value,
-  );
+  const json = JSON.stringify(data, (_, value) => {
+    if (value instanceof Blob) return { imagePart: parts.push(value) - 1 };
+    if (value && typeof value === "object" && Object.hasOwn(value, "imagePart")) invalid();
+    return value;
+  });
+  const base = full ? await verifyBase(full, new Set(), options) : undefined;
   const images: Part[] = [];
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
@@ -169,7 +189,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     images.push(item);
     await report(images.length);
   }
-  validateRecords(data, hashes);
+  validateRecords(readRecords(json, parts), hashes);
   const manifest = new Blob([
     JSON.stringify({
       format: base ? "vitrine-delta-1" : "vitrine-1",
@@ -297,11 +317,7 @@ async function unpack(
     await report(blobs.length);
   }
   if (offset !== file.size) invalid();
-  const data: CabinetCopy = JSON.parse(json, (_, v) => {
-    if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
-    if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
-    return blobs[v.imagePart] ?? invalid();
-  });
+  const data = readRecords(json, blobs);
   const integrity = validateRecords(data, hashes);
   return { data, byHash, integrity };
 }

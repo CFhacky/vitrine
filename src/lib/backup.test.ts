@@ -508,3 +508,100 @@ test("legacy partial settings and notes retain exact strings across a metadata-o
   const delta = await encodeBackup({ ...legacy, preferences }, full);
   assert.deepEqual((await decodeBackup(delta, full)).preferences, preferences);
 });
+
+test("a delta captures the requested cabinet before base verification yields", async () => {
+  const full = await encodeBackup(source);
+  const current = structuredClone(source);
+  let edited = false;
+  const delta = await encodeBackup(current, full, {
+    onProgress({ phase }) {
+      if (phase !== "base" || edited) return;
+      edited = true;
+      current.pages.length = 0;
+      current.journal.quarantine.length = 0;
+      current.preferences["vitrine-theme"] = "archive";
+    },
+  });
+  assert.ok(edited);
+  const saved = await decodeBackup(delta, full);
+  assert.equal(saved.preferences["vitrine-theme"], "midnight");
+  assert.equal(await saved.pages[0].blob.text(), "joined");
+  assert.equal(await saved.journal.quarantine[0].input.blob.text(), "review");
+});
+
+test("a late metadata repair cannot make an invalid captured manifest exportable", async () => {
+  const current = structuredClone(source);
+  current.journal.jobs[0].missing = ["unknown"];
+  await assert.rejects(
+    encodeBackup(current, undefined, {
+      onProgress() {
+        current.journal.jobs[0].missing = ["two"];
+      },
+    }),
+    /Invalid Vitrine backup source inventory/,
+  );
+});
+
+for (const [label, damage] of Object.entries({
+  "a raw imagePart impersonating an original"(copy: CabinetCopy) {
+    // The held and visible images have different bytes but identical sizes.
+    // A reference to part zero would silently substitute the visible image.
+    Object.assign(copy.journal.quarantine[0].input, { blob: { imagePart: 0 } });
+  },
+  "a reserved binary reference hidden in extension metadata"(copy: CabinetCopy) {
+    Object.assign(copy.pages[0], { extension: { imagePart: 0 } });
+  },
+  "a sparse tag array serialized with a null entry"(copy: CabinetCopy) {
+    copy.pages[0].tags = new Array<string>(1);
+  },
+  "a preference map serialized as empty settings"(copy: CabinetCopy) {
+    Object.assign(copy, { preferences: new Map(Object.entries(copy.preferences)) });
+  },
+  "a nonfinite setting serialized as a reset"(copy: CabinetCopy) {
+    Object.assign(copy.preferences, { "vitrine-theme": NaN });
+  },
+  "an undefined setting dropped by JSON"(copy: CabinetCopy) {
+    Object.assign(copy.preferences, { "vitrine-theme": undefined });
+  },
+  "page notes converted from a Date"(copy: CabinetCopy) {
+    Object.assign(copy.pages[0], { notes: new Date(0) });
+  },
+})) {
+  test("full and incremental snapshots reject " + label, async () => {
+    const full = await encodeBackup(source);
+    for (const base of [undefined, full]) {
+      const copy = structuredClone(source);
+      damage(copy);
+      await assert.rejects(encodeBackup(copy, base), /invalid/i);
+    }
+  });
+}
+
+test("legacy pages and omitted optional fields survive cancellation and a fresh retry", async () => {
+  const copy = structuredClone(source);
+  const page = copy.pages[0];
+  Reflect.deleteProperty(page, "tags");
+  Reflect.deleteProperty(page, "order");
+  page.sourceDigest = undefined;
+  copy.preferences["vitrine-theme"] = null;
+  const full = await encodeBackup(copy);
+  for (const base of [undefined, full]) {
+    const controller = new AbortController();
+    const reason = new Error("Stop at the last binary part");
+    await assert.rejects(
+      encodeBackup(copy, base, {
+        signal: controller.signal,
+        onProgress({ phase, completed, total }) {
+          if (phase === "encode" && completed === total) controller.abort(reason);
+        },
+      }),
+      reason,
+    );
+    const restored = await decodeBackup(await encodeBackup(copy, base), base);
+    assert.equal(restored.pages[0].order, undefined);
+    assert.equal(restored.pages[0].tags, undefined);
+    assert.equal(restored.preferences["vitrine-theme"], null);
+    assert.equal(await restored.pages[0].blob.text(), "joined");
+    assert.equal(await restored.journal.quarantine[0].input.blob.text(), "review");
+  }
+});
