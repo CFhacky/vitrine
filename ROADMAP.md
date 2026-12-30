@@ -1,5 +1,11 @@
 # Vitrine development through 1.0
 
+## Codex checkpoint and handoff · 2026-12-30
+
+The owner has paused Codex development until 2027-01-05 21:14:22 Jamaica time (2027-01-06 02:14:22 UTC). Codex workers should save work now and stop. Finish only the current safe checkpoint, preserve partial work separately if unverified, record the revision, outstanding tests and next step, and end the run without starting another batch. This pause applies only to Codex.
+
+Antigravity continues independently on antigravity/vitrine-1-0 from c0cecc9918277ba75ba885377e973f8ea21a2a7e. On resumption, compare that branch and this branch with their common ancestor. Preserve both histories, review changes and test integration in isolation. Coordinate any overlapping work before updating the preview. No automatic release or main branch merge.
+
 Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and all live cabinets. Each implementation pass should start from the current remote head, identify overlapping work, make isolated changes, test them, and update this record with the evidence. Use npm run verify (Node 22.16 and Chrome). Never commit generated outputs, installed packages, test profiles or collection data. Keep failures actionable and distinguish an untested feature from a working one.
 
 ## Release readiness on 2026-12-30
