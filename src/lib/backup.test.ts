@@ -339,6 +339,54 @@ test("repair can preserve dormant text belonging to the previous image", async (
   }
 });
 
+test("history-aware archives require a newer writer across nested and held repairs", async () => {
+  const format = async (file: Blob) => {
+    const size = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    return JSON.parse(await file.slice(68, 68 + size).text()).format;
+  };
+  const old = await encodeBackup(source);
+  assert.equal(await format(old), "vitrine-1");
+  assert.equal(await format(await encodeBackup(source, old)), "vitrine-delta-1");
+  for (const kind of ["joined", "held", "dormant"]) {
+    const copy = structuredClone(source);
+    const row = kind === "held" ? copy.journal.quarantine[0].input : copy.pages[0].originals![0];
+    const digest = createHash("sha256").update("prior").digest("hex");
+    const text = {
+      source: "pdf" as const, digest, boxes: [{ text: "Earlier", x: 0, y: 0, w: 1, h: 1 }],
+    };
+    row.imageRevision = "r";
+    row.imageHistory = [{
+      revision: "r", blob: new Blob(["prior"]), bytes: 5, mime: "image/png",
+      width: 1, height: 1, sourceDigest: digest,
+    }];
+    assert.equal(await format(await encodeBackup(copy)), "vitrine-1");
+    if (kind === "dormant") row.pageText = text;
+    else row.imageHistory[0].pageText = text;
+    const full = await encodeBackup(copy);
+    assert.equal(await format(full), "vitrine-2");
+    async function check(result: CabinetCopy) {
+      const restored = kind === "held" ? result.journal.quarantine[0].input : result.pages[0].originals![0];
+      const previous = restored.imageHistory![0];
+      assert.deepEqual(kind === "dormant" ? restored.pageText : previous.pageText, text);
+      assert.equal(await previous.blob!.text(), "prior");
+    }
+    await check(await decodeBackup(full));
+    for (const base of [old, full]) {
+      const delta = await encodeBackup(copy, base);
+      assert.equal(await format(delta), "vitrine-delta-2");
+      await check(await decodeBackup(delta, base));
+      await assert.rejects(decodeBackup(delta), /unsupported/);
+      await assert.rejects(decodeBackup(full, base), /unsupported/);
+    }
+    const removed = await encodeBackup(source, full);
+    assert.equal(await format(removed), "vitrine-delta-2");
+    const plain = await decodeBackup(removed, full);
+    assert.equal(plain.pages[0].originals![0].imageHistory, undefined);
+    assert.equal(plain.journal.quarantine[0].input.imageHistory, undefined);
+    assert.equal(await plain.pages[0].originals![0].blob.text(), "original");
+  }
+});
+
 test("report original mismatches independently of transport integrity, including deltas", async () => {
   const copy = structuredClone(source);
   const page = copy.pages[0];

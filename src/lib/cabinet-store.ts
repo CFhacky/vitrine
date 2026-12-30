@@ -1,4 +1,4 @@
-import { openV1Database, storageSession } from "./import-journal.ts";
+import { openLibraryDatabase, storageSession } from "./import-journal.ts";
 import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
@@ -147,7 +147,7 @@ function openDb(): Promise<IDBDatabase> {
   }
   if (storageSession.aborted) return Promise.reject(storageSession.reason);
   if (!databasePromise) {
-    databasePromise = openV1Database("vitrine", (database) => {
+    databasePromise = openLibraryDatabase("vitrine", (database) => {
       if (!database.objectStoreNames.contains("shelves")) {
         database.createObjectStore("shelves", { keyPath: "id" }).add({
           id: UNSORTED_ID, name: "Unsorted", createdAt: 0,

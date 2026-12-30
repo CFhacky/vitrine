@@ -22,7 +22,7 @@ import { SeriesDetails } from "./series-details";
 import { useSeriesMetadata } from "./use-series-metadata";
 import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
-import { readyImportJournal, storageSession, holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
+import { UpgradeRequired, upgradeCopiedCabinet, readyImportJournal, storageSession, holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
 import { fileSave, supported as supportsFilePicker } from "browser-fs-access";
 import {
@@ -323,18 +323,43 @@ function pieceMatchesQuery(piece: Piece, needle: string, shelfName: string): boo
 }
 
 function StorageNotice() {
+  const [upgrading, setUpgrading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const needsUpgrade = storageSession.reason instanceof UpgradeRequired;
+  async function upgrade() {
+    if (upgrading) return;
+    setUpgrading(true);
+    try {
+      await upgradeCopiedCabinet();
+      location.reload();
+    } catch {
+      setFailed(true);
+      setUpgrading(false);
+    }
+  }
   const alert = useRef<HTMLDivElement>(null);
-  useEffect(() => { alert.current?.focus(); }, []);
+  useEffect(() => {
+    alert.current?.focus();
+    alert.current?.scrollIntoView({ block: "start" });
+  }, [failed]);
+  const confirm = needsUpgrade && !failed;
   return (
     <main className="mx-auto max-w-xl space-y-5 p-5 wrap-anywhere">
       <div ref={alert} role="alert" tabIndex={-1} className="space-y-3">
-        <h1 className="text-xl font-semibold">Library unavailable</h1>
-        <p>{storageSession.aborted
-          ? storageSession.reason.message
-          : "Vitrine could not open your library. Check browser storage and permissions."}</p>
-        <p>Editing is paused. Close other Vitrine tabs before reloading. Do not clear site data.</p>
+        <h1 className="text-xl font-semibold">{confirm ? "Upgrade a library copy" : "Library unavailable"}</h1>
+        <p id="storage-guidance">{failed
+          ? "Upgrade could not finish. Close other Vitrine tabs and reload to check the library."
+          : confirm
+            ? "Older versions cannot open an upgraded library. Keep an untouched backup and use a separate profile copy. To stay on the earlier version, close this tab without upgrading."
+            : storageSession.aborted
+              ? storageSession.reason.message
+              : "Vitrine could not open your library. Check browser storage and permissions."}</p>
+        <p>Editing is paused. Do not clear site data.</p>
       </div>
-      <Button className="h-auto min-h-11 max-w-full py-2" onClick={() => location.reload()}>Reload Vitrine</Button>
+      <Button aria-describedby="storage-guidance" className="h-auto min-h-11 max-w-full py-2"
+        disabled={upgrading} onClick={confirm ? upgrade : () => location.reload()}>
+        {upgrading ? "Upgrading…" : confirm ? "Upgrade this copy" : "Reload Vitrine"}
+      </Button>
     </main>
   );
 }

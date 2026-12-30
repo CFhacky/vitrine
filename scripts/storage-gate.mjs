@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { fillPreferenceStorage } from "./restore-quota.mjs";
 
 export async function checkStorageGate(freshCabinet) {
-  await damagedCheckpoints(freshCabinet);
   const paste = (page, url) => page.evaluate((url) => {
     const clipboardData = new DataTransfer();
     clipboardData.setData("text/plain", url);
@@ -14,11 +13,16 @@ export async function checkStorageGate(freshCabinet) {
     return window.dispatchEvent(event);
   }, url);
   const stored = (page) => page.evaluate(() => Object.entries(localStorage).sort());
-  const check = async (page, guidance) => {
+  const check = async (page, guidance, action = "Reload Vitrine") => {
     const alert = page.getByRole("alert");
     await alert.waitFor({ timeout: 5000 });
     assert.match(await alert.innerText(), guidance);
-    assert(await alert.evaluate(el => el === document.activeElement));
+    assert.match(await alert.innerText(), /Do not clear site data/);
+    assert(await alert.evaluate(el => {
+      const heading = el.querySelector("h1").getBoundingClientRect();
+      return el === document.activeElement && heading.top >= -1 &&
+        heading.bottom <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth;
+    }), "Library warning starts outside the viewport");
     assert.equal(await page.getByRole("dialog").count(), 0);
     assert.equal(await page.getByRole("button").count(), 1);
     assert.doesNotMatch(await page.locator("body").innerText(), /Start your collection|cabinet is empty|private-fixture/);
@@ -26,9 +30,17 @@ export async function checkStorageGate(freshCabinet) {
     assert.equal(await page.getByRole("dialog").count(), 0);
     assert.equal(await paste(page, "https://example.invalid/stale"), true, "Stale tab claimed paste");
     await page.keyboard.press("Tab");
-    assert(await page.getByRole("button", { name: "Reload Vitrine" }).evaluate(el =>
-      el === document.activeElement && el.getBoundingClientRect().bottom <= innerHeight));
+    const retry = page.getByRole("button", { name: action });
+    assert(await retry.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return el === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight;
+    }));
+    assert.match(await retry.evaluate(el =>
+      document.getElementById(el.getAttribute("aria-describedby"))?.innerText), guidance);
   };
+  await blockedUpgrade(freshCabinet, check, stored);
+  if (process.argv.includes("--blocked-upgrade")) return;
+  await damagedCheckpoints(freshCabinet);
   for (const name of ["vitrine", "vitrine-imports"]) {
     const page = await freshCabinet();
     const peer = await freshCabinet(page.context());
@@ -45,7 +57,7 @@ export async function checkStorageGate(freshCabinet) {
       localStorage.getItem("vitrine-url") && localStorage.getItem("vitrine-waiting-v1"));
     const before = await stored(page);
     await peer.evaluate(name => new Promise((resolve, reject) => {
-      const request = indexedDB.open(name, 2);
+      const request = indexedDB.open(name, name === "vitrine" ? 3 : 2);
       request.onsuccess = () => { request.result.close(); resolve(); };
       request.onerror = () => reject(request.error);
     }), name);
@@ -54,7 +66,7 @@ export async function checkStorageGate(freshCabinet) {
     assert(await peer.evaluate(() => window.pendingImport.aborted));
     assert.deepEqual(await stored(page), before);
     await Promise.all([page.waitForEvent("load"), page.keyboard.press("Enter")]);
-    await check(page, /needs a newer Vitrine/);
+    await check(page, /needs a newer Vitrine.*Update the app.*same browser profile/);
     assert.deepEqual(await stored(page), before, "Incompatible startup mutated preferences or queue");
     await page.context().close();
     console.log("PASS", name, "upgrade closed dialogs, aborted active import and blocked stale shortcuts, paste and preference writes.");
@@ -199,4 +211,97 @@ async function damagedCheckpoints(freshCabinet) {
   assert.deepEqual((await inspect(false))[0], []);
   await page.context().close();
   console.log("PASS quota failure hid the shelf key, retained the plan and retried legacy bytes exactly.");
+}
+
+// Keep a real v1 writer open in a disposable peer. Closing it must leave
+// the old catalog intact until the keyboard user explicitly retries.
+async function blockedUpgrade(freshCabinet, check, stored) {
+  const page = await freshCabinet();
+  const context = page.context();
+  try {
+    const legacy = await context.newPage();
+    const origin = new URL(page.url()).origin;
+    assert.equal(origin, "https://vitrine.test");
+    await legacy.route("**/*", (route) =>
+      route.request().url() === origin + "/legacy"
+        ? route.fulfill({ contentType: "text/html", body: "<!doctype html>" })
+        : route.abort());
+    await legacy.goto(origin + "/legacy");
+    await legacy.evaluate(async () => {
+      const read = window.requestResult = (req) => new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await read(indexedDB.deleteDatabase("vitrine"));
+      const req = indexedDB.open("vitrine", 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore("pieces", { keyPath: "id" });
+        req.result.createObjectStore("shelves", { keyPath: "id" })
+          .add({ id: "kept", name: "private-fixture", createdAt: 1 });
+      };
+      const db = await read(req);
+      db.onversionchange = () => { window.blockingUpgrade = true; };
+      window.release = async () => {
+        db.close();
+        const original = await read(indexedDB.open("vitrine", 1));
+        original.close();
+      };
+    });
+    const before = await stored(page);
+    await page.setViewportSize({ width: 320, height: 240 });
+    await page.addInitScript(() => {
+      document.addEventListener("DOMContentLoaded", () => {
+        document.documentElement.style.fontSize = "200%";
+        document.body.style.fontSize = "1rem";
+      });
+    });
+    await page.reload();
+    await legacy.waitForFunction(() => window.blockingUpgrade);
+    await check(page, /upgrade is waiting.*saves finish.*Close other Vitrine tabs, then reload/);
+    await legacy.evaluate(() => window.release());
+    assert.deepEqual(await stored(page), before);
+    await Promise.all([page.waitForEvent("load"), page.keyboard.press("Enter")]);
+    const consent = () => check(page,
+      /Older versions cannot open.*untouched backup.*separate profile copy.*close this tab without upgrading/,
+      "Upgrade this copy");
+    await consent();
+    // Leave the offer without accepting. The previous build can still open
+    // its v1 stores and the next visit must ask again.
+    await page.keyboard.press("Escape");
+    await page.goto("about:blank");
+    await legacy.evaluate(() => window.release());
+    await page.goto(origin);
+    await consent();
+    assert.deepEqual(await stored(page), before);
+
+    // Another old writer acquires the library while consent is visible.
+    await legacy.evaluate(async () => {
+      window.reopened = await window.requestResult(indexedDB.open("vitrine", 1));
+    });
+    await page.keyboard.press("Enter");
+    await page.getByText(/Upgrade could not finish/).waitFor();
+    await check(page, /Upgrade could not finish.*Close other Vitrine tabs/);
+    await legacy.evaluate(async () => {
+      window.reopened.close();
+      await window.release();
+    });
+    assert.deepEqual(await stored(page), before);
+    await Promise.all([page.waitForEvent("load"), page.keyboard.press("Enter")]);
+    await consent();
+    await Promise.all([page.waitForEvent("load"), page.keyboard.press("Enter")]);
+    await page.waitForSelector('button[aria-label="Cabinet backup"]:enabled');
+    const result = await legacy.evaluate(async () => {
+      const read = window.requestResult;
+      const previous = await read(indexedDB.open("vitrine", 1)).then(
+        db => { db.close(); return "opened"; }, error => error.name);
+      const db = await read(indexedDB.open("vitrine", 2));
+      const { name } = await read(db.transaction("shelves").objectStore("shelves").get("kept"));
+      db.close();
+      return [previous, name];
+    });
+    assert.deepEqual(result, ["VersionError", "private-fixture"]);
+    console.log("PASS v1 copy declined, blocked before and after consent, keyboard upgrade retained the shelf and refused a later v1 open.");
+  } finally {
+    await context.close();
+  }
 }

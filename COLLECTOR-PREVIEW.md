@@ -6,6 +6,12 @@ Extract this branch into its own folder. With Node 22.16 and npm installed, run 
 
 This preview opens a separate browser origin. An empty collection on first launch is expected. Your old library remains at its existing address in the original browser profile. Do not point the preview at a live cabinet. Use sample files or a copy.
 
+## Upgrade and rollback
+
+Use a disposable browser profile. If you already have a preview library, first close other tabs and preserve a complete verified backup and a closed copy of the original profile. Open only the copy with this build. The first time it sees a version 1 library, it pauses editing. Close the tab to stay on version 1. **Upgrade this copy** adds a version 2 marker without rewriting images. Older versions cannot reopen the upgraded library. Keep the original copy untouched. For rollback, open that original profile with its matching older build. New edits stay in the upgraded profile.
+
+Backups with text attached to earlier image revisions now use vitrine-2 or vitrine-delta-2. Older readers refuse these archives. Retain the corresponding full backup for each incremental file. The new reader accepts earlier archives. This preview has no installer or automated downgrade.
+
 ## What to try
 
 1. Import a chapter or local pictures. Look for failed chapters in **Incomplete imports**. Choose **Retry** beside the chapter to request missing images. Held for review lets you inspect and restore suspected credits.
@@ -302,4 +308,4 @@ Open **Search page text** in the reader. Choose **Recognize this page** for just
 
 The chapter action uses one local worker at a time and saves each result as it finishes. It skips pages without a stored checksum and pages with current text. A blank page can be tried again. Cancel or close search to stop. Reopen search and select the remaining pages to resume. Checksum, storage or conflicting edits stop the run at the reported page. Resolve that issue first. Undoing a repair now recovers text saved for the previous image as well. This cannot reconstruct text already lost in an older version.
 
-For a development migration drill run `node scripts/profile-roundtrip.mjs ../older` from the newer checkout. Supply an earlier trusted Vitrine source checkout with its dependencies and scripts/restore-fixture.ts. The test runs both builds on disposable synthetic data, copies closed profiles and checks that editing a note with the older build leaves the newer Undo history intact. Never supply a browser profile. This checks the storage modules, not the installer.
+To test migration, run `node scripts/profile-roundtrip.mjs ../older` and `node --experimental-strip-types scripts/backup-compatibility.mjs ../older`. Use a trusted version 1 source checkout with dependencies and scripts/restore-fixture.ts, such as 453f662. Never supply a browser profile. Run `node scripts/revision-upgrade.mjs` for interruption tests. The React keyboard fixture runs with `node scripts/audit-browser.mjs --storage-gate --blocked-upgrade`.

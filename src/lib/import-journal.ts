@@ -60,33 +60,93 @@ export function isCovered(job: ChapterJob, accounted: ReadonlySet<string>) {
 const session = new AbortController();
 export const storageSession = session.signal;
 
-export function openV1Database(
+export class UpgradeRequired extends Error {}
+
+// An outdated session stays closed. Use a separate, short-lived connection
+// only after the user elects to upgrade a disposable copy. Never create a
+// missing cabinet or grant the old editor permission to write again.
+export async function upgradeCopiedCabinet() {
+  if (!(storageSession.reason instanceof UpgradeRequired)) throw Error("No upgrade pending.");
+  const db = await connectLibrary("vitrine", () => {}, new AbortController());
+  db.close();
+}
+
+export function openLibraryDatabase(
   name: "vitrine" | "vitrine-imports",
   initialize: (db: IDBDatabase) => void,
+) {
+  return connectLibrary(name, initialize, session);
+}
+
+function connectLibrary(
+  name: "vitrine" | "vitrine-imports",
+  initialize: (db: IDBDatabase) => void,
+  controller: AbortController,
 ): Promise<IDBDatabase> {
+  const signal = controller.signal;
+  const explicit = controller !== session;
   return new Promise((resolve, reject) => {
-    storageSession.throwIfAborted();
-    const request = indexedDB.open(name, 1);
-    request.onupgradeneeded = () => {
-      if (storageSession.aborted) request.transaction!.abort();
-      else initialize(request.result);
+    signal.throwIfAborted();
+    // A v1 writer can Undo the pixels but discard the text of that
+    // revision. Reserve a versioned marker without rewriting any pages.
+    // The journal's format remains compatible with the previous release.
+    const cabinet = name === "vitrine";
+    const marker = "revision-text-v2";
+    const validCabinet = (db: IDBDatabase, upgrade?: IDBTransaction) => {
+      const required = ["shelves", "pieces"];
+      const names = upgrade ? required : [...required, marker];
+      if (db.objectStoreNames.length !== names.length ||
+          !names.every(key => db.objectStoreNames.contains(key))) return false;
+      const tx = upgrade ?? db.transaction(names, "readonly");
+      return names.every(key => {
+        const store = tx.objectStore(key);
+        return !store.autoIncrement && store.keyPath === (key === marker ? null : "id");
+      });
+    };
+    const request = indexedDB.open(name, cabinet ? 2 : 1);
+    request.onblocked = () => {
+      controller.abort(Error("The library upgrade is waiting. Let any saves finish. Close other Vitrine tabs, then reload."));
+      reject(signal.reason);
+    };
+    request.onupgradeneeded = (event) => {
+      const db = request.result;
+      if (signal.aborted) return request.transaction!.abort();
+      if (!event.oldVersion) initialize(db);
+      if (cabinet) {
+        // Refuse an incomplete or experimental database. Creating missing
+        // stores here would hide corruption behind an empty collection.
+        const tx = request.transaction!;
+        if (!validCabinet(db, tx)) {
+          controller.abort(Error("Unrecognized library storage. Keep the original and check your backup."));
+          tx.abort();
+          return;
+        }
+        if (event.oldVersion === 1 && !explicit) {
+          controller.abort(new UpgradeRequired("This copy needs a library upgrade."));
+          tx.abort();
+          return;
+        }
+        db.createObjectStore(marker);
+      }
     };
     request.onerror = () => {
       if (request.error?.name === "VersionError")
-        session.abort(Error("This library needs a newer Vitrine. Update and reload before editing."));
-      reject(storageSession.reason ?? request.error);
+        controller.abort(Error("This library needs a newer Vitrine. Update the app before reloading this address in the same browser profile."));
+      reject(signal.reason ?? request.error);
     };
     request.onsuccess = () => {
       const db = request.result;
-      if (storageSession.aborted) {
+      if (!signal.aborted && cabinet && !validCabinet(db))
+        controller.abort(Error("Unrecognized library version. Keep the original and check your backup."));
+      if (signal.aborted) {
         db.close();
-        reject(storageSession.reason);
+        reject(signal.reason);
         return;
       }
       // close() allows transactions already in progress to finish.
-      storageSession.addEventListener("abort", () => db.close(), { once: true });
+      signal.addEventListener("abort", () => db.close(), { once: true });
       db.onversionchange = db.onclose = () => {
-        session.abort(Error("Library storage changed. Reload Vitrine before editing."));
+        controller.abort(Error("Library storage changed. Close other Vitrine tabs, then reload before editing."));
       };
       resolve(db);
     };
@@ -97,7 +157,7 @@ let database: Promise<IDBDatabase> | undefined;
 function openJournal(): Promise<IDBDatabase> {
   if (storageSession.aborted) return Promise.reject(storageSession.reason);
   if (!database) {
-    database = openV1Database("vitrine-imports", (db) => {
+    database = openLibraryDatabase("vitrine-imports", (db) => {
       db.createObjectStore("jobs", { keyPath: "url" });
       db.createObjectStore("quarantine", { keyPath: "id" });
     }).catch((err) => {

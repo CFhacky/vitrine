@@ -1,6 +1,6 @@
 // Run with a trusted older source checkout containing scripts/restore-fixture.ts
 // and its installed dependencies. All profiles are created by this script.
-// Add --older-undo to gate use of the older writer on an upgraded copy.
+// Supply a v1 storage build. It must refuse to edit an upgraded copy.
 // An older release may restore pixels yet discard their matching index.
 import assert from "node:assert/strict";
 import { cp, mkdtemp, rm } from "node:fs/promises";
@@ -59,6 +59,18 @@ async function run(name, code, step) {
       const api = window.vitrine;
       await api.recoverInterruptedRestore();
       await api.bootCabinet();
+      if (step === "upgrade") {
+        if (!(api.storageSession.reason instanceof api.UpgradeRequired))
+          throw Error("Existing cabinet did not request consent.");
+        await api.upgradeCopiedCabinet();
+        return api.storageSession.aborted;
+      }
+      if (step === "refused") {
+        const state = api.getCabinetSnapshot();
+        if (state.pieces.length || !state.error) throw Error("Earlier build obtained write access");
+        const blocked = await Promise.allSettled([api.addShelf("Unexpected"), api.readRawCabinet()]);
+        return [state.error, ...blocked.map((x) => x.status)];
+      }
       const current = () => api.getCabinetSnapshot().pieces[0];
       const digest = async (blob) => Array.from(
         new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())),
@@ -111,6 +123,7 @@ try {
   assert.equal(seed.original, seed.text.digest);
   assert.notEqual(seed.hash, seed.original);
   await cp(join(scratch, "original"), join(scratch, "upgrade"), { recursive: true });
+  assert.equal(await run("upgrade", newer, "upgrade"), true);
   const indexed = await run("upgrade", newer, "index");
   assert.equal(indexed.id, seed.id);
   assert.equal(indexed.hash, seed.hash);
@@ -118,37 +131,24 @@ try {
   assert.equal(indexed.text.digest, indexed.hash);
   assert.deepEqual(indexed.prior, seed.text);
   await cp(join(scratch, "upgrade"), join(scratch, "rollback"), { recursive: true });
-  const edited = await run("rollback", older, "note");
-  assert.deepEqual(edited, { ...indexed, notes: "Earlier version" });
+  const [error, write, read] = await run("rollback", older, "refused");
+  assert.match(error, /newer Vitrine/i);
+  assert.equal(write, "rejected");
+  assert.equal(read, "rejected");
+  assert.deepEqual(await run("rollback", newer, "read"), indexed);
   const undone = await run("rollback", newer, "undo");
   assert.equal(undone.hash, seed.original);
   assert.equal(undone.digest, seed.original);
   assert.deepEqual(undone.text, seed.text);
-  assert.equal(undone.notes, edited.notes);
   assert.deepEqual(await run("upgrade", newer, "read"), indexed);
+  await cp(join(scratch, "original"), join(scratch, "pre-upgrade"), { recursive: true });
+  const restored = await run("pre-upgrade", older, "undo");
+  assert.equal(restored.id, seed.id);
+  assert.equal(restored.hash, seed.original);
+  assert.equal(restored.digest, restored.hash);
+  assert.deepEqual(restored.text, seed.text);
   assert.deepEqual(await run("original", older, "read"), seed);
-  console.log("PASS", channel, "six launches, copied profile, earlier writer, restored text and two unchanged controls");
-  if (process.argv.includes("--older-undo")) {
-    await cp(join(scratch, "original"), join(scratch, "pre-upgrade"), { recursive: true });
-    const restored = await run("pre-upgrade", older, "undo");
-    assert.equal(restored.id, seed.id);
-    assert.equal(restored.hash, seed.original);
-    assert.equal(restored.digest, restored.hash);
-    assert.deepEqual(restored.text, seed.text);
-    assert.deepEqual(await run("original", older, "read"), seed);
-    console.log("PASS", channel, "older Undo on a copy of the untouched pre-upgrade profile");
-    await cp(join(scratch, "upgrade"), join(scratch, "older-undo"), { recursive: true });
-    const legacy = await run("older-undo", older, "undo");
-    const reopened = await run("older-undo", newer, "read");
-    assert.deepEqual(reopened, legacy);
-    assert.deepEqual(await run("upgrade", newer, "read"), indexed);
-    assert.equal(legacy.id, seed.id);
-    assert.equal(legacy.hash, seed.original, "The earlier writer could not restore the original image.");
-    assert.equal(legacy.digest, legacy.hash);
-    assert.deepEqual(legacy.text, seed.text,
-      "Older Undo lost the original text. Roll back with an untouched pre-upgrade profile.");
-    console.log("PASS", channel, "older Undo restored image and text and preserved the upgrade control");
-  }
+  console.log("PASS", channel, "nine launches, explicit upgrade, older writer refused, both Undos and two unchanged controls");
 } finally {
   await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
 }
