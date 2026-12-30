@@ -1,3 +1,4 @@
+import { clearBlobStore } from "./clear-blob-store.ts";
 import { openV1Database, storageSession } from "./import-journal.ts";
 import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, pdfSourceKey, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
@@ -357,21 +358,36 @@ export type PieceInput = Omit<Piece, "id" | "savedAt" | "bytes" | "order"> & {
   order?: number;
 };
 
+// Repairs have a revision, but edits to notes, tags, links or OCR do not.
+// Order is reassigned for display and old rows may have no tags.
+function samePageEdits(row: StoredPiece, expected: Piece) {
+  return sameImage(row, expected) &&
+    row.title === expected.title && row.artist === expected.artist && row.notes === expected.notes &&
+    JSON.stringify(row.pageText) === JSON.stringify(expected.pageText) &&
+    JSON.stringify(row.tags ?? []) === JSON.stringify(expected.tags ?? []) &&
+    JSON.stringify(row.relinkedIds) === JSON.stringify(expected.relinkedIds) &&
+    JSON.stringify(row.joinedIds) === JSON.stringify(expected.joinedIds);
+}
+
+// Clear must check nested placements too. Splitting a stitch separately
+// reconciles a retired shelf by moving its originals to Unsorted.
+function samePageVersion(row: StoredPiece, expected: Piece): boolean {
+  return !!samePageEdits(row, expected) &&
+    row.host === expected.host && row.width === expected.width && row.height === expected.height &&
+    row.mime === expected.mime && row.bytes === expected.bytes &&
+    row.pdfSource?.digest === expected.pdfSource?.digest && row.pdfSource?.name === expected.pdfSource?.name &&
+    (row.originals?.length ?? 0) === (expected.originals?.length ?? 0) &&
+    (row.originals ?? []).every((child, i) => samePageVersion(child, expected.originals![i]));
+}
+
 // Check the source rows in the same write transaction as the replacement.
 // A stale tab must never replace a repaired, moved or already restored page.
 function guardReplacement(store: IDBObjectStore, expected: Piece) {
   const read = store.get(expected.id);
   read.onsuccess = () => {
-    const row: StoredPiece | undefined = read.result;
-    if (!row || !sameImage(row, expected) ||
-        row.title !== expected.title || row.artist !== expected.artist || row.notes !== expected.notes ||
-        attachments(row) !== attachments(expected) ||
-        JSON.stringify(row.pageText) !== JSON.stringify(expected.pageText) ||
-        JSON.stringify(row.tags ?? []) !== JSON.stringify(expected.tags) ||
-        JSON.stringify(row.relinkedIds) !== JSON.stringify(expected.relinkedIds) ||
-        JSON.stringify(row.joinedIds) !== JSON.stringify(expected.joinedIds)) {
+    const row = read.result as StoredPiece | undefined;
+    if (!row || !samePageEdits(row, expected) || attachments(row) !== attachments(expected))
       store.transaction.abort();
-    }
   };
 }
 
@@ -786,24 +802,67 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
 }
 
 
-export async function clearAllPieces(): Promise<void> {
+export async function clearAllPieces(expected = snapshot): Promise<void> {
+  // A peer may have committed an import before this tab took the clear lock.
+  // Compare the displayed shelves and pages under the deletion transaction.
   const database = await openDb();
+  const shelves = new Map(expected.shelves.map(shelf => [shelf.id, shelf]));
+  const remaining = new Map(expected.pieces.map(piece => [piece.id, piece]));
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
-  const pieces = tx.objectStore("pieces");
-  if (detachStoredBlobs()) {
-    // On WebKit, clear() can leave every IndexedDB Blob file behind
-    // after restart. Delete live keys in this same transaction without
-    // loading images or trusting a possibly stale tab's inventory.
-    const keys = pieces.getAllKeys();
-    keys.onsuccess = () => {
-      for (const key of keys.result) pieces.delete(key);
-    };
-  } else pieces.clear();
+  const done = transactionDone(tx);
   const shelfStore = tx.objectStore("shelves");
-  for (const shelf of snapshot.shelves) {
-    if (shelf.id !== UNSORTED_ID) shelfStore.delete(shelf.id);
+  const pieces = tx.objectStore("pieces");
+  const current = shelfStore.getAll(undefined, shelves.size + 1);
+  let failure: unknown;
+  const changed = () => Error("Cabinet changed or contains unreadable records. Reload and review before clearing.");
+  const fail = (error: unknown) => {
+    failure = error;
+    tx.abort();
+  };
+  current.onsuccess = () => {
+    try {
+      const changedShelf = current.result.some((row: Shelf) => {
+        const prior = shelves.get(row.id);
+        return !prior || prior.name !== row.name || prior.createdAt !== row.createdAt;
+      });
+      if (!expected.ready || expected.error || changedShelf || current.result.length !== shelves.size)
+        throw changed();
+      scan();
+    } catch (error) {
+      fail(error);
+    }
+  };
+
+  // Check a bounded batch of row handles at a time. Never read image bytes
+  // or retain stored rows between requests, even on a multi-volume shelf.
+  function scan(range?: IDBKeyRange) {
+    const batch = 32;
+    const read = pieces.getAll(range, batch);
+    read.onsuccess = () => {
+      try {
+        const rows = read.result as StoredPiece[];
+        for (const row of rows) {
+          const prior = remaining.get(row.id);
+          if (!prior || !samePageVersion(row, prior)) throw changed();
+          remaining.delete(row.id);
+        }
+        if (rows.length === batch) return scan(IDBKeyRange.lowerBound(rows[batch - 1].id, true));
+        if (remaining.size) throw changed();
+        clearBlobStore(pieces);
+        for (const id of shelves.keys()) {
+          if (id !== UNSORTED_ID) shelfStore.delete(id);
+        }
+      } catch (error) {
+        fail(error);
+      }
+    };
   }
-  await transactionDone(tx);
+
+  try {
+    await done;
+  } catch (error) {
+    throw explain(failure ?? error);
+  }
   resetImageCache();
   publish({
     ...snapshot,

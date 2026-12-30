@@ -1,5 +1,5 @@
 // VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96
-// Add --illustrated for 3–1024 skyline pages and pixel checks after restart.
+// Add --illustrated for 3–2048 skyline pages and pixel checks after restart.
 // Only this disposable Chromium instance reports process memory on Linux.
 // Sampling PSS apportions shared pages and excludes the fixture generator.
 import assert from "node:assert/strict";
@@ -148,9 +148,14 @@ export async function profileRestore(page, root, count, mode, reopen, illustrate
   const check = await reopen();
   const result = await check.evaluate(
     async ({ illustrated, delta }) => {
+      const start = performance.now();
       const state = await window.vitrine.recoverInterruptedRestore();
       await window.vitrine.bootCabinet();
+      const bootMs = Math.round(performance.now() - start);
+      const snapshot = window.vitrine.getCabinetSnapshot();
+      if (snapshot.error || !snapshot.ready) throw Error("Failed to open restored cabinet");
       const { pages, issues } = await window.vitrine.readRawCabinet();
+      if (snapshot.pieces.length !== pages.length) throw Error("Cabinet page count differs on restart");
       const hashes = [];
       const canvas = document.createElement("canvas");
       canvas.width = 1024;
@@ -193,11 +198,12 @@ export async function profileRestore(page, root, count, mode, reopen, illustrate
         }
         hashes.push(hash);
       }
-      return { state, hashes, issues: issues.length, theme: localStorage.getItem("vitrine-theme") };
+      return { bootMs, state, hashes, issues: issues.length, theme: localStorage.getItem("vitrine-theme") };
     },
     { illustrated, delta: mode === "delta" },
   );
-  assert.deepEqual(result, { state: "none", hashes, issues: 0, theme });
+  const { bootMs, ...restored } = result;
+  assert.deepEqual(restored, { state: "none", hashes, issues: 0, theme });
   console.log(
     "PASS",
     JSON.stringify({
@@ -205,6 +211,7 @@ export async function profileRestore(page, root, count, mode, reopen, illustrate
       count,
       decoded: illustrated ? result.hashes.length : 0,
       sizes,
+      bootMs,
       baselinePssKiB,
       verify,
       restore,

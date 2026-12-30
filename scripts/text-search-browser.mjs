@@ -14,7 +14,10 @@ const dir = await mkdtemp(join(root, ".text-search-test-"));
 const origin = "https://vitrine.test";
 let browser;
 const chapterMode = process.argv.includes("--chapter");
+const rollover = process.argv.includes("--rollover");
 async function exercise() {
+  if (rollover && (!chapterMode || process.argv.includes("--close-search")))
+    throw Error("Use --chapter --rollover without --close-search.");
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
     join(dir, "index.html"),
@@ -97,7 +100,7 @@ async function exercise() {
   }
   const button = (page, name) => page.getByRole("button", { name, exact: true });
   const p = await freshCabinet();
-  await p.evaluate(async (chapterMode) => {
+  await p.evaluate(async ({ chapterMode, rollover }) => {
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("vitrine");
       request.onsuccess = () => resolve(request.result);
@@ -182,6 +185,15 @@ async function exercise() {
           });
         }
     }
+    if (rollover) {
+      // Keep the stale third and blank fifth pages. Repeat the small first
+      // scan under distinct page IDs to isolate progress and worker reuse.
+      const first = pages.find(({ id }) => id === "Ash11");
+      for (let n = 6; n <= 112; n++) pages.push({
+        ...first, id: "Ash-x-" + n, title: "page-" + n, order: 100 + n, savedAt: 100 + n,
+        imageUrl: "https://example.org/x" + n + ".png",
+      });
+    }
     const t = db.transaction(["shelves", "pieces"], "readwrite");
     for (const id of ["Ash", "Orchard"])
       t.objectStore("shelves").put({ id, name: id, createdAt: 1 });
@@ -191,7 +203,7 @@ async function exercise() {
       t.onabort = () => reject(t.error);
     });
     db.close();
-  }, chapterMode);
+  }, { chapterMode, rollover });
   await p.reload();
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
@@ -204,7 +216,7 @@ async function exercise() {
   assert(await query.evaluate((el) => el === document.activeElement));
   if (chapterMode) {
     const { checkChapterOcr } = await import("./ocr-chapter.mjs");
-    await checkChapterOcr(p, panel, () => modelRequests);
+    await checkChapterOcr(p, panel, () => modelRequests, rollover);
     assert.deepEqual(errors, []);
     return;
   }

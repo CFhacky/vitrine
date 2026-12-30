@@ -3,7 +3,7 @@ import { useModalFocus } from "./use-modal-focus";
 import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore, withImportAccess, RestoreRecoveryError } from "@/lib/restore-recovery";
-import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
+import { type ReviewedImports, watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
 import { waitingEntries, type WaitingImport } from "@/lib/waiting-imports";
 import { pagePlacements } from "@/lib/cabinet-audit";
 import { copyHeldPage } from "@/lib/pdf-retention";
@@ -492,7 +492,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   }
   const [edgeReviewShelfId, setEdgeReviewShelfId] = useState<string | null>(null);
   const [cursorPieceId, setCursorPieceId] = useState<string | null>(null);
-  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const journalJobs = useRef<string | undefined>(undefined);
+  const [confirmClearAll, setConfirmClearAll] = useState<(ReviewedImports & { cabinet: typeof cabinet }) | false>(false);
   const [stitching, setStitching] = useState(false);
 
   // Quarantine & perceptual blocklist state
@@ -728,6 +729,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     const urls = heldUrls.current;
     void readJournalSnapshot().then(({ jobs, quarantine, revisions }) => {
       if (!mounted) return;
+      journalJobs.current = JSON.stringify(jobs);
       setFailedChapters(jobs.filter(job => job.state !== "complete"));
       const entries: Record<string, QuarantinedPage[]> = {};
       for (const page of quarantine) {
@@ -757,10 +759,37 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
 
   async function clearAllQuarantined() {
     await replaceImportArchive({ jobs: [], quarantine: [] });
+    journalJobs.current = "[]";
     for (const url of heldUrls.current) URL.revokeObjectURL(url);
     heldUrls.current.clear();
     setQuarantined({});
     setQuarantineOpen(new Set());
+  }
+
+  async function clearCabinet() {
+    if (!confirmClearAll) return;
+    stopImport.current = true;
+    importAbortRef.current?.abort();
+    setConfirmClearAll(false);
+    try {
+      await clearWithQueue(confirmClearAll, async () => {
+        await clearAllPieces(confirmClearAll.cabinet);
+        dismissedRef.current.clear();
+        undoStack.current = [];
+        setUndoCount(0);
+        setSelectedChapters(new Set());
+        setExpandedChapter(null);
+        setEdgeReviewShelfId(null);
+        setPickedPages(new Set());
+        await clearAllQuarantined();
+        setFailedChapters([]);
+        setImportStatus("");
+        setImportDetail("");
+      });
+      toast.success("Cleared cabinet.");
+    } catch (error) {
+      toast.error(errorMessage(error, "Could not finish clearing the cabinet."));
+    }
   }
 
   async function restoreQuarantined(item: QuarantinedPage) {
@@ -1385,6 +1414,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     } finally {
       try {
         const { jobs } = await readImportArchive();
+        journalJobs.current = JSON.stringify(jobs);
         setFailedChapters(jobs.filter(job => job.state !== "complete"));
       } catch {
         if (!storageSession.aborted) toast.error("Could not verify the import history.");
@@ -2436,22 +2466,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                       <Button
                         type="button"
                         tone="danger"
-                        onClick={() => {
-                          stopImport.current = true;
-                          importAbortRef.current?.abort();
-                          setConfirmClearAll(false);
-                          dismissedRef.current.clear();
-                          undoStack.current = [];
-                          setUndoCount(0);
-                          setSelectedChapters(new Set());
-                          setExpandedChapter(null);
-                          setEdgeReviewShelfId(null);
-                          setPickedPages(new Set());
-                          setFailedChapters([]);
-                          setImportStatus("");
-                          setImportDetail("");
-                          void clearWithQueue(() => clearAllPieces().then(clearAllQuarantined)).then(() => toast.success("Cleared cabinet.")).catch(error => toast.error(errorMessage(error, "Could not finish clearing the cabinet.")));
-                        }}
+                        onClick={clearCabinet}
                       >
                         Confirm clear
                       </Button>
@@ -2460,7 +2475,12 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                       </Button>
                     </>
                   ) : (
-                    <Button type="button" tone="quiet" onClick={() => setConfirmClearAll(true)}>
+                    <Button type="button" tone="quiet" onClick={() => setConfirmClearAll({
+                      cabinet,
+                      jobs: journalJobs.current,
+                      revisions: new Map(Object.values(quarantined).flat().map(page => [page.id, page.revision])),
+                      waiting,
+                    })}>
                       Clear all
                     </Button>
                   )

@@ -2,16 +2,11 @@
 // Count only the synthetic profile's backing files after the browser exits.
 // This detects repeated retention, not secure erasure on physical storage.
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { webkit } from "playwright";
-import ts from "typescript";
-
-const source = await readFile(new URL("../src/lib/import-journal.ts", import.meta.url), "utf8");
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-});
+import { outputText } from "./journal-module.mjs";
 const profile = await mkdtemp(join(tmpdir(), "vitrine-held-"));
 const origin = "https://vitrine.test/";
 const size = 1024 * 1024;

@@ -105,6 +105,7 @@ export function watchTree(
   }
   // Avoid exposing private paths from a native filesystem error.
   function sanitize(error: unknown): never {
+    close();
     signal.throwIfAborted();
     if (error instanceof SourceUnavailable) throw error;
     throwSourceUnavailable();

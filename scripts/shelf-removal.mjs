@@ -18,6 +18,24 @@ try {
     `
     import * as db from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
+    import { clearWithQueue } from "../src/lib/import-coordinator";
+    import { saveJobs, readImportArchive, replaceImportArchive } from "../src/lib/import-journal";
+    import { WAITING_KEY } from "../src/lib/waiting-imports";
+    window.stageImport = async () => {
+      const url = "https://shelf.test/chapter";
+      localStorage.setItem(WAITING_KEY, JSON.stringify([{url, from: "", to: ""}]));
+      await saveJobs([{url, state: "pending"}]);
+    };
+    window.imports = async () => [JSON.parse(localStorage.getItem(WAITING_KEY)), await readImportArchive()];
+    window.confirmClear = async () => {
+      const cabinet = db.getCabinetSnapshot();
+      const [waiting, { jobs }] = await window.imports();
+      const reviewed = { waiting, jobs: JSON.stringify(jobs), revisions: new Map() };
+      return clearWithQueue(reviewed, async () => {
+        await db.clearAllPieces(cabinet);
+        await replaceImportArchive({ jobs: [], quarantine: [] });
+      });
+    };
     window.input = async (shelfId, title) => {
       const blob = new Blob([title], { type: "image/png" });
       const pdf = new Blob(["source " + title], { type: "application/pdf" });
@@ -65,6 +83,17 @@ try {
   // A local book may finish rendering after another tab renamed its
   // destination. Neither the stale ID nor a same-name replacement is safe.
   await first.evaluate((id) => window.db.renameShelf(id, "Peer shelf"), shelf);
+  // The exclusive clear lock cannot detect changes committed before the
+  // user confirmed in a different tab. Preserve the journal and queue too.
+  await first.evaluate(() => window.stageImport());
+  const pending = await first.evaluate(() => window.imports());
+  async function refuseClear(tab) {
+    const before = await inventory();
+    await assert.rejects(tab.evaluate(() => window.confirmClear()), /cabinet changed.*reload/i);
+    assert.deepEqual(await inventory(), before);
+    assert.deepEqual(await tab.evaluate(() => window.imports()), pending);
+  }
+  await refuseClear(second);
   const renamed = await inventory();
   for (const name of ["Shared", "Peer shelf"]) {
     const message = await second.evaluate(async (name) => {
@@ -82,6 +111,8 @@ try {
   console.log("PASS peer rename blocked stale book placement and a duplicate destination shelf.");
   await second.evaluate((id) => window.db.removePiece(id), removed);
   await second.evaluate((id) => window.add(id, "new"), shelf);
+  // Same shelf and page count, different page identity.
+  await refuseClear(first);
   await first.evaluate((id) => window.db.removeShelf(id), shelf);
   async function inventory() {
     return first.evaluate(async () => {
@@ -116,11 +147,14 @@ try {
     "PASS shelf removal keeps arrivals, deletion, originals, PDF and history after reload.",
   );
 
+  await second.reload();
+  await second.waitForFunction(() => !!window.db);
   const next = await first.evaluate(async () => {
     const { id } = await window.db.addShelf("Busy");
     await window.add(id, "old");
     return id;
   });
+  await refuseClear(second);
   await second.reload();
   await second.waitForFunction(() => !!window.db);
   // Pause after the initial read, outside the write transaction.
@@ -238,9 +272,15 @@ try {
     ];
   });
 
+  await first.reload();
+  await first.waitForFunction(() => !!window.db);
+  await first.evaluate(() => window.confirmClear());
+  assert.deepEqual(await inventory(), { shelves: ["Unsorted"], rows: [], issues: [] });
+  assert.deepEqual(await first.evaluate(() => window.imports()), [[], { jobs: [], quarantine: [] }]);
+  console.log("PASS stale clear preserved shelves, arrivals, replacements and imports until reload.");
+
   const backup = await first.evaluate(async () => {
     const db = window.db;
-    await db.clearAllPieces();
     const defaults = { id: "unsorted", name: "Unsorted", createdAt: 0 };
     const legacy = { id: "v1:章/5", name: "Legacy", createdAt: 3 };
     const record = {
@@ -276,6 +316,7 @@ try {
     "PASS undo, split and legacy restore retain bytes without orphaning active or nested pages.",
   );
   await checkCoverRefresh(tab);
+  await checkClearBatches(first, second);
 } finally {
   await browser?.close();
   await rm(dir, { recursive: true, force: true });
@@ -340,6 +381,8 @@ async function checkCoverRefresh(open) {
     const png = await new Promise((resolve) => canvas.toBlob(resolve));
     await db.replaceDamagedImage(page, hash, new File([png], "new.png"));
   }, id);
+  // A repair preserves the page ID. A stale tab must still reload first.
+  await assert.rejects(owner.evaluate(() => window.db.clearAllPieces()), /cabinet changed.*reload/i);
   const [replacement, ...blue] = await preview(true);
   assert.deepEqual(blue, [0, 0, 255, 255]);
   assert.notEqual(initial, replacement);
@@ -370,4 +413,55 @@ async function checkCoverRefresh(open) {
   console.log(
     "PASS peer repair, Undo and removal refreshed pixels and released the old preview URL.",
   );
+}
+
+// Put the changed page past the first batch in IndexedDB key order. The
+// metadata edit leaves the image digest, page ID and image revision intact.
+async function checkClearBatches(owner, peer) {
+  const last = await owner.evaluate(async () => {
+    const db = window.db;
+    await db.refreshForImport();
+    await db.clearAllPieces();
+    const page = await window.input("unsorted", "batch");
+    delete page.originals;
+    delete page.imageHistory;
+    delete page.imageRevision;
+    await db.addPiecesBatch(
+      Array.from({ length: 33 }, (_, index) => ({ ...page, imageUrl: "page-" + index })),
+    );
+    return (await db.readRawCabinet()).pages.at(-1).id;
+  });
+  await peer.evaluate(async (id) => {
+    await window.db.refreshForImport();
+    await window.db.updatePiece(id, { notes: "Peer edit" });
+  }, last);
+  const { message, limits } = await owner.evaluate(async () => {
+    const limits = [];
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (...args) {
+      if (this.name === "pieces") limits.push(args[1]);
+      return getAll.apply(this, args);
+    };
+    try {
+      const message = await window.db.clearAllPieces().then(
+        () => "unexpected clear",
+        (error) => error.message,
+      );
+      return { message, limits };
+    } finally {
+      IDBObjectStore.prototype.getAll = getAll;
+    }
+  });
+  assert.match(message, /cabinet changed.*reload/i);
+  assert.ok(limits.length >= 2 && limits.every((n) => n > 0 && n <= 32));
+  assert.deepEqual(await peer.evaluate(async () => {
+    const { pages } = await window.db.readRawCabinet();
+    return [pages.length, pages.at(-1).notes, await pages.at(-1).blob.text()];
+  }), [33, "Peer edit", "batch"]);
+  await owner.evaluate(async () => {
+    await window.db.refreshForImport();
+    await window.db.clearAllPieces();
+  });
+  assert.equal(await peer.evaluate(async () => (await window.db.readRawCabinet()).pages.length), 0);
+  console.log("PASS bounded clear checks rejected same-ID image and late metadata changes.");
 }

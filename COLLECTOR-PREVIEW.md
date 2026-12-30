@@ -194,6 +194,8 @@ If **Library unavailable** appears, editing has stopped. Close other Vitrine tab
 
 During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.
 
+Before choosing **Clear all**, verify a backup in a different browser profile. **Confirm clear** affects every shelf and removes held images, import history and queued requests. If another tab changed the shelves, page list, saved jobs, held images or queue, reload and review before trying again. Keep other tabs closed during the operation. Clearing the cabinet and its import records uses separate storage transactions. If interrupted, inspect both before retrying.
+
 If a restore reports that it rolled back after running out of space, keep your backup files. Free space or use an empty browser profile and verify the same files again. For an incremental restore, select the full backup first. Avoid clearing a profile that contains your only copy.
 
 A backup can faithfully preserve a page that was already damaged. Before restoring, check for original checksum warnings, including hidden images and pages inside a spread. Keep older backups if you see a mismatch. Pages without an original checksum can only be checked against the saved archive. Verification and restore keep the dialog open while busy.
@@ -379,6 +381,8 @@ Keep an untouched, verified snapshot on another drive. Copy its entire directory
 
 To test an isolated Playwright profile across 25 launches, run `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --cycles=24`. The first 12 edits add tags to 24 sample pages. The next 12 change individual notes. Every restart checks the original images and the edits, then verifies a full and incremental backup together. For a separate repair test use `--repair-cycles=12`. Both commands use temporary profiles and remove them afterward.
 
+To measure WebKit storage, use `VITRINE_BROWSER=webkit node scripts/restore-browser.mjs --repair-cycles=48 --round-trip --measure-storage`. Each sample counts logical bytes in a closed test profile, including browser journals. Use `--clear-storage` on its own to add 513 pages and 513 held images, clear them and check a fresh launch. WebKit can leave image files behind after clearing a whole database store, so Vitrine removes records by key in batches of 256 within the same transaction on affected engines. This prevents accumulation in the tested profile. It cannot remove files already orphaned by older versions or guarantee secure erasure.
+
 ## Check that a restored copy is independent
 
 In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
@@ -448,8 +452,20 @@ On Linux, run `node scripts/electron-background.mjs /absolute/path/to/electron` 
 
 This test does not install a background service, send system notifications or certify recovery after power loss. Continue to keep the command window open for normal preview transfers.
 
+### Checking ZIP64 reader compatibility
+
+For synthetic data, run `node --experimental-strip-types scripts/zip64-check.mjs --java` with Node 22.16 and Python 3. The optional mode prepares sizes and CRCs before each file header for Java ZipInputStream. It reads each file twice and checks for accidental changes before closing the staged output. Normal streaming still reads each file once. With a JDK installed, `node --experimental-strip-types scripts/zip-stream-study.mjs` compares sequential and random-access Java readers. The test reports the known sequential-reader limitation of the default STORED descriptors. These commands use their own temporary directories.
+
+To check ZIP64 offsets around 4 GiB with minimal storage, run `node --experimental-strip-types scripts/zip64-boundary.mjs`. Python reads a virtual archive suffix. The separate `--large` scale test writes actual payload bytes and requires free disk space.
+
 ## Check a large illustrated restore
 
-Run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=1024 --illustrated` with Node 22.16 after npm ci. Use 3 to 1,024 synthetic pages. The test reopens disposable profiles after full and incremental restores, verifies each image hash and reads each page number from decoded pixels. For a larger byte load use the separate uncompressed stripe test without --illustrated and up to 255 pages.
+Run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=1024 --illustrated` with Node 22.16 after npm ci. Use 3 to 2,048 synthetic pages. The test reopens disposable profiles after full and incremental restores, verifies each image hash and reads each page number from decoded pixels. For a larger byte load use the separate uncompressed stripe test without --illustrated and up to 255 pages.
 
 In edition comparison, **Find similar pages** reports how many available images it checked. Missing, unreadable and low-detail pages are counted separately from suggestions. **Cancel search** also works while reusing a previous comparison. In the library, press Escape in reading history to return to its button.
+
+### Repeating upgrade and recognition checks
+
+For an isolated Linux worker upgrade, use `node --experimental-strip-types scripts/worker-update.mjs CHECKOUT`. Supply a separate source checkout of d01e6d04ac2fecedee55ba800cf97d7da9b11422. The test checks the old source file digests, builds both workers with current dependencies and keeps every generated catalog in a temporary directory. It retries after a missing source and tests the old worker only against a separate rollback copy.
+
+To repeat sustained recognition with synthetic pages, run `VITRINE_BROWSER=chromium node scripts/text-search-browser.mjs --chapter --rollover`. It checks cancellation across two worker batches, a blank scan, restart, saved text and the original hashes. Real language accuracy and spoken feedback need separate review.

@@ -1,5 +1,7 @@
 // Standalone scale test. Needs Python 3 and 6 GiB free for the large case.
-// node --experimental-strip-types scripts/zip64-check.mjs --large
+// node --experimental-strip-types scripts/zip64-check.mjs [--large] [--java]
+// --java preflights CRCs for Java ZipInputStream. This doubles input reads.
+// Only the new, private fixture directory receives output, even on failure.
 import assert from "node:assert/strict";
 import { mkdtemp, rm, statfs, stat } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
@@ -10,7 +12,11 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { streamZip64 } from "../src/lib/stream-archive.ts";
 
-const large = process.argv.includes("--large");
+const flags = process.argv.slice(2);
+if (flags.some((arg) => arg !== "--java" && arg !== "--large"))
+  throw Error("Use --large or --java. This scale check only generates synthetic files.");
+const large = flags.includes("--large");
+const mode = flags.includes("--java") ? "java" : "descriptor";
 const dir = await mkdtemp(join(tmpdir(), "vitrine-zip64-"));
 try {
   const { bsize, bavail } = await statfs(dir);
@@ -34,6 +40,8 @@ try {
       files,
       async () => Writable.toWeb(createWriteStream(path, { flags: "wx" })),
       new AbortController().signal,
+      undefined,
+      mode,
     );
   } finally {
     clearInterval(timer);
@@ -52,16 +60,20 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     if len(entries)!=int(sys.argv[2]): raise ValueError("wrong count")
     for n, f in enumerate(entries):
         if f.filename!=f"pages/{n}.bin" or f.file_size!=4194304: raise ValueError(f.filename)
+        if f.compress_type!=zipfile.ZIP_STORED or bool(f.flag_bits & 8)!=(sys.argv[4]=="descriptor"):
+            raise ValueError("unexpected descriptor or compression mode")
         if hashlib.sha256(z.read(f)).hexdigest()!=sys.argv[3]: raise ValueError("different bytes")
     if len(entries)>1024 and entries[-1].header_offset<=2**32: raise ValueError("offset did not cross 4 GiB")
 `,
       path,
       String(files.length),
       digest,
+      mode,
     ],
     { stdio: "inherit" },
   );
   console.log("PASS Python zipfile read every entry and checked CRC and SHA-256.", {
+    mode,
     entries: files.length,
     size,
     writeMs: elapsed,
