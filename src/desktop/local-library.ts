@@ -582,11 +582,17 @@ export async function openLocalLibrary(
     }
     function pendingCopies() {
       if (!hasCopyQueue(db)) return [];
-      return db
-        .prepare(
-          "SELECT id, count(*) AS pages FROM copy_queue GROUP BY id COLLATE BINARY ORDER BY min(rowid)",
-        )
-        .all();
+      // A damaged ID must never be returned as a valid prefix to a worker.
+      const jobs = db.prepare(`
+        SELECT ${checkedText("q.id")} AS id, count(*) AS pages
+        FROM copy_queue AS q GROUP BY q.id COLLATE BINARY ORDER BY min(q.rowid)
+      `);
+      const pending = [];
+      for (const job of jobs.iterate()) {
+        if (typeof job.id !== "string") throw Error("Invalid queued copy.");
+        pending.push(job);
+      }
+      return pending;
     }
     // The scan happens outside SQLite's write lock. Check file identities
     // and the source root just before committing either a job or a batch.
@@ -666,18 +672,40 @@ export async function openLocalLibrary(
       progress?: (done: number) => void,
       pollStop?: () => void,
     ) {
+      signal?.throwIfAborted();
+      if (!id || id.length > maxCatalogText || id.includes("\0") || /[\uD800-\uDFFF]/u.test(id))
+        throw Error("Invalid queued copy.");
       await connectedSource();
       if (!hasCopyQueue(db)) throw Error("Unknown or completed copy.");
-      const rows = db
-        .prepare(
-          "SELECT name,digest,prior FROM copy_queue WHERE id=? COLLATE BINARY ORDER BY rowid LIMIT 4097",
+      // Validate the whole plan before touching any input. A superseded prior
+      // is valid only when it still identifies this exact path. Use zero for
+      // a broken revision so NULL can retain its meaning of no prior image.
+      const rows = db.prepare(`
+        SELECT ${checkedText("q.id")} IS NOT NULL AS validId, ${checkedText("q.name")} AS name,
+          ${checkedText("q.digest", 128)} AS digest,
+          CASE WHEN q.prior IS NULL THEN NULL
+            WHEN q.prior BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+              AND ${checkedText("q.name")} = ${checkedText("h.name")} COLLATE BINARY
+              THEN q.prior ELSE 0 END AS prior
+        FROM copy_queue AS q LEFT JOIN history AS h ON h.revision=q.prior
+        WHERE q.id=? COLLATE BINARY ORDER BY q.rowid LIMIT 4097
+      `);
+      const expected = new Map<string, { digest: string; prior: number | null }>();
+      for (const row of rows.iterate(id)) {
+        const { name, digest, prior } = row;
+        if (
+          !row.validId ||
+          expected.size >= 4096 ||
+          !relativeFilename(name) ||
+          expected.has(name) ||
+          typeof digest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(digest) ||
+          (prior !== null && (typeof prior !== "number" || prior < 1))
         )
-        .all(id);
-      if (!rows.length) throw Error("Unknown or completed copy.");
-      if (rows.length > 4096) throw Error("Invalid queued copy.");
-      const expected = new Map(
-        rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
-      );
+          throw Error("Invalid queued copy.");
+        expected.set(name, { digest, prior });
+      }
+      if (!expected.size) throw Error("Unknown or completed copy.");
       return importBatch([...expected.keys()], "copy", signal, progress, {
         id,
         expected,
