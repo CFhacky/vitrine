@@ -1,5 +1,5 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
-import { Toaster } from "sonner";
+import { CabinetNotifications } from "../components/cabinet/notifications";
 import appCss from "../styles.css?url";
 
 const APP_NAME = "Vitrine";
@@ -25,17 +25,7 @@ export const Route = createRootRoute({
       </head>
       <body>
         <Outlet />
-        <Toaster
-          theme="light"
-          position="bottom-center"
-          toastOptions={{
-            style: {
-              background: "var(--color-surface)",
-              color: "var(--color-fg)",
-              border: "1px solid var(--color-line)",
-            },
-          }}
-        />
+        <CabinetNotifications />
         <Scripts />
       </body>
     </html>

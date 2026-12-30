@@ -179,3 +179,15 @@ The notebook initially shows up to 24 results. **Show more notes and bookmarks**
 Page turns merge changes already saved by another tab, including bookmarks, exports and reading positions in other chapters. A bookmark alone leaves a newer resume point intact. If storage temporarily refuses a save, keep the tab open and try another edit after freeing space. Unsaved changes in memory cannot survive closing the tab. Avoid simultaneous edits to the same page.
 
 If a progress save fails, the reader warns you above the page controls. After freeing space and turning a page, wait for **Reading progress saved** before reloading. The offline desktop catalog and renderer remain test prototypes.
+
+## Testing the offline reader
+
+These are disposable development fixtures. They generate their own images and do not open your cabinet. The offline preview is separate from the normal web reader.
+
+- Run `VITRINE_BROWSER=chromium VITRINE_VISUAL_PAGES=512 npm run test:reader` for the reader checks. Select `firefox` or `webkit` for the other Playwright engines. The quota case fills only an isolated browser profile. It checks the failure message, frees space and verifies the bookmark and reading position after reload.
+- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. The launcher removes the temporary directory when it exits.
+- To exercise the catalog and queue under the same Electron runtime, run `ELECTRON_RUN_AS_NODE=1 /absolute/path/to/electron --experimental-strip-types --test --test-concurrency=1 src/desktop/*.test.ts`.
+
+Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Direct jumps to missing references report that the source is needed. Normal page turns report how many references were skipped. A damaged managed page stops the turn and offers a retry. Escape closes the preview.
+
+The Electron check runs offscreen on Linux. It does not install a desktop app, test a Windows drive, or settle the choice of native shell.

@@ -11,6 +11,7 @@
     "test": "node --experimental-strip-types --test src/lib/*.test.ts src/server/*.test.ts src/desktop/*.test.ts scripts/ocr-metrics.test.mjs scripts/ocr-balloon.test.mjs scripts/start-check.test.mjs",
     "lint": "eslint .",
     "format": "prettier --write .",
+    "test:reader": "node scripts/notebook-browser.mjs --notes --read-later --progress && node scripts/metadata-browser.mjs && node scripts/visual-browser.mjs && node scripts/search-unicode.mjs --stress && node --experimental-strip-types scripts/offline-book-browser.mjs && node --experimental-strip-types scripts/offline-reader-browser.mjs",
     "test:browser": "node scripts/import-regression.mjs && node scripts/queue-browser.mjs && node scripts/library-browser.mjs && node --experimental-strip-types scripts/book-browser.mjs --native && node scripts/notebook-browser.mjs && node scripts/audit-browser.mjs && node scripts/metadata-browser.mjs && node scripts/journal-browser.mjs && node scripts/restore-browser.mjs && node scripts/shelf-removal.mjs && node scripts/stitch-browser.mjs && node scripts/ocr-browser.mjs && node scripts/text-search-browser.mjs && node scripts/accessibility-browser.mjs && node scripts/visual-browser.mjs && node scripts/privacy-browser.mjs",
     "verify": "npm run typecheck && npm test && npm run build && npm run test:browser"
   },
