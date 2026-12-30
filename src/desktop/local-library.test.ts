@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { renameSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -279,3 +279,129 @@ test("a missing or zero-length catalog does not replace an existing collection w
     recovered.close();
   }
 });
+
+test("a catalog stays tied to its source tree across restarts, including swaps at the same path", async (t) => {
+  const { src, out, open } = await fixture(t);
+  const db = await open();
+  try {
+    await db.ingest(["a.png"], "copy");
+  } finally {
+    db.close();
+  }
+  const different = src + "-different";
+  await mkdir(different);
+  await writeFile(join(different, "a.png"), png);
+  await assert.rejects(openLocalLibrary(out, different), /different source/i);
+  await rename(src, src + "-original");
+  await rename(different, src);
+  await assert.rejects(open(), /different source/i);
+  const offline = await openLocalLibrary(out);
+  try {
+    assert.deepEqual(await offline.read(1), png);
+  } finally {
+    offline.close();
+  }
+  await rename(src, different);
+  await rename(src + "-original", src);
+  const connected = await open();
+  try {
+    assert.equal(await connected.ingest(["b.png"], "reference"), 1);
+  } finally {
+    connected.close();
+  }
+  assert.ok(!(await readFile(join(out, "catalog.sqlite"))).includes(Buffer.from(src)));
+});
+
+test("v1 migration verifies the entire current inventory before binding and preserves historical revisions", async (t) => {
+  const { src, out, open } = await fixture(t);
+  const db = await open();
+  const newer = Buffer.concat([png, Buffer.from("updated")]);
+  try {
+    await db.ingest(["a.png"], "copy");
+    await writeFile(join(src, "a.png"), newer);
+    await db.ingest(["a.png"], "copy");
+    await db.ingest(["b.png"], "reference");
+  } finally {
+    db.close();
+  }
+  const path = join(out, "catalog.sqlite");
+  const legacy = new DatabaseSync(path);
+  legacy.exec("DROP TABLE source_binding; PRAGMA user_version=1;");
+  legacy.close();
+  const version = () => {
+    const view = new DatabaseSync(path, { readOnly: true });
+    try {
+      return view.prepare("PRAGMA user_version").get()?.user_version;
+    } finally {
+      view.close();
+    }
+  };
+  const offline = await openLocalLibrary(out);
+  try {
+    assert.deepEqual(await offline.read(1), png);
+  } finally {
+    offline.close();
+  }
+  assert.equal(version(), 1);
+  await writeFile(join(src, "b.png"), newer);
+  await assert.rejects(open(), /v1 source/i);
+  assert.equal(version(), 1);
+  await writeFile(join(src, "b.png"), png);
+  const upgraded = await open();
+  try {
+    assert.equal(version(), 2);
+    assert.deepEqual(await upgraded.read(1), png);
+    assert.deepEqual(await upgraded.read(2), newer);
+    assert.deepEqual(await upgraded.read(3), png);
+    assert.equal(upgraded.list().length, 2);
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("a damaged binding cannot be silently replaced by the next importer", async (t) => {
+  const { out, open } = await fixture(t);
+  const db = await open();
+  try {
+    await db.ingest(["a.png"], "copy");
+    const damaged = new DatabaseSync(join(out, "catalog.sqlite"));
+    damaged.exec("DELETE FROM source_binding");
+    damaged.close();
+    await assert.rejects(db.ingest(["b.png"], "copy"), /source binding/i);
+  } finally {
+    db.close();
+  }
+  await assert.rejects(open(), /source binding/i);
+});
+
+for (const mode of ["copy", "reference"] as const) {
+  test(
+    mode + " aborts the whole batch when the source disappears at SQLite lock acquisition",
+    async (t) => {
+      const { src, open } = await fixture(t);
+      const db = await open();
+      const exec = DatabaseSync.prototype.exec;
+      // Make the exact post-lock boundary deterministic without sleeps.
+      let moved = false;
+      try {
+        DatabaseSync.prototype.exec = function (sql) {
+          const result = exec.call(this, sql);
+          if (sql === "BEGIN IMMEDIATE" && !moved) {
+            renameSync(src, src + "-disconnected");
+            moved = true;
+          }
+          return result;
+        };
+        await assert.rejects(db.ingest(["a.png", "b.png"], mode), /changed|ENOENT/);
+        assert.equal(moved, true);
+        assert.deepEqual(db.list(), []);
+        await rename(src + "-disconnected", src);
+        assert.equal(await db.ingest(["a.png", "b.png"], mode), 2);
+        assert.deepEqual(await db.read(2), png);
+      } finally {
+        DatabaseSync.prototype.exec = exec;
+        db.close();
+      }
+    },
+  );
+}

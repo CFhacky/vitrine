@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { PDFDocument, PDFDict, PDFName } from "pdf-lib";
 import { build } from "vite";
+import { heap, measure } from "./publish-memory.mjs";
 
 const count = Number(process.argv[2] ?? 48);
 const mode = process.argv[3] ?? "lazy";
@@ -16,35 +17,6 @@ assert.ok(["lazy", "array"].includes(mode));
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".pdf-publish-"));
 let browser;
-
-const mib = (bytes) => Math.round(bytes / (1024 * 1024));
-async function heap(renderer) {
-  const { usedSize, backingStorageSize } = await renderer.send("Runtime.getHeapUsage");
-  const result = { heapMiB: mib(usedSize) };
-  if (Number.isFinite(backingStorageSize)) result.backingMiB = mib(backingStorageSize);
-  return result;
-}
-
-async function measure(browserCdp) {
-  const result = {};
-  if (process.platform === "linux") {
-    try {
-      const { processInfo } = await browserCdp.send("SystemInfo.getProcessInfo");
-      const ids = [...new Set(processInfo.map((row) => row.id))];
-      assert.ok(ids.length && ids.every((id) => Number.isSafeInteger(id) && id > 0));
-      const totals = await Promise.all(
-        ids.map(async (id) => {
-          const text = await readFile("/proc/" + id + "/smaps_rollup", "utf8");
-          return Number(/^Pss:\s+(\d+)/m.exec(text)[1]);
-        }),
-      );
-      result.processPssMiB = mib(totals.reduce((sum, n) => sum + n, 0) * 1024);
-    } catch {
-      // A process can exit between snapshots. Never report partial PSS.
-    }
-  }
-  return result;
-}
 
 try {
   const entry = join(dir, "entry.ts");

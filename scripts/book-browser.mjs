@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -51,10 +51,7 @@ try {
       },
     },
   });
-  browser = await chromium.launch({
-    channel: process.env.VITRINE_BROWSER || "chrome",
-    headless: true,
-  });
+  browser = await launchFixtureBrowser();
   {
     const errors = [];
     async function freshPage() {
@@ -188,7 +185,7 @@ try {
     );
     assert.deepEqual(errors, []);
     console.log(
-      "PASS Chrome CBZ import, ComicInfo, natural ordering, reload and byte-for-byte verification.",
+      "PASS CBZ import, ComicInfo, natural ordering, reload and byte-for-byte verification.",
     );
     // Select an actual directory in a local browser profile via the visible control.
     const shelfDir = join(dir, "Stories");

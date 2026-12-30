@@ -1,7 +1,7 @@
 // Desktop evaluation only. The web app must never expose this through a route.
 // The host supplies the storage directory and the approved source root.
 import { DatabaseSync } from "node:sqlite";
-import type { Stats } from "node:fs";
+import { lstatSync, type Stats, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { open, link, unlink, mkdir, lstat, realpath } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
@@ -23,7 +23,7 @@ function inside(root: string, path: string) {
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
 }
 
-function sameIdentity(before: Stats, after: Stats) {
+function sameIdentity(before: Stats | BigIntStats, after: Stats | BigIntStats) {
   return before.dev === after.dev && before.ino === after.ino;
 }
 function sameFile(before: Stats, after: Stats) {
@@ -91,20 +91,90 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
   }
 }
 
+const latestRows =
+  "SELECT * FROM history WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY name) ORDER BY name";
+
+function checkBinding(db: DatabaseSync, key?: string) {
+  const binding = db
+    .prepare("SELECT fingerprint FROM source_binding WHERE slot=1")
+    .get()?.fingerprint;
+  if (typeof binding !== "string" || !/^[a-f0-9]{64}$/.test(binding))
+    throw Error("Invalid desktop source binding. Recover the catalog before importing.");
+  if (key && key !== binding)
+    throw Error(
+      "This catalog belongs to a different source. Reopen without a source to read managed copies.",
+    );
+}
+
+// V1 did not store the root. Only migrate when all current files match their
+// recorded bytes. Earlier revisions may legitimately no longer exist there.
+async function verifyLegacySource(db: DatabaseSync, input: string) {
+  for (const { name, digest } of db.prepare(latestRows).all()) {
+    try {
+      if (typeof name !== "string" || sha((await readRegular(input, name)).bytes) !== digest)
+        throw Error("Image mismatch.");
+    } catch (error) {
+      throw Error(
+        "Could not confirm the v1 source. Reconnect the original files or open without a source to read managed copies.",
+        { cause: error },
+      );
+    }
+  }
+}
+
+function bindCatalog(db: DatabaseSync, key: string, version: number, snapshot: unknown) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (
+      db.prepare("PRAGMA data_version").get()?.data_version !== snapshot ||
+      db.prepare("PRAGMA user_version").get()?.user_version !== version
+    )
+      throw Error("Catalog changed while checking the source. Reopen it.");
+    if (version === 0)
+      db.exec(`
+      CREATE TABLE history (
+        revision INTEGER PRIMARY KEY,
+        name TEXT NOT NULL, digest TEXT NOT NULL, mode TEXT NOT NULL,
+        bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX by_path ON history(name, revision);
+    `);
+    db.exec(`CREATE TABLE source_binding (
+      slot INTEGER PRIMARY KEY CHECK(slot=1),
+      fingerprint TEXT NOT NULL
+    ) STRICT`);
+    db.prepare("INSERT INTO source_binding VALUES(1,?)").run(key);
+    db.exec("PRAGMA user_version=2; COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 // One catalog per source tree. History remains queryable even if a later
 // version appears at the same relative path. No automatic object deletion.
-export async function openLocalLibrary(directory: string, source: string) {
+// Omit source to read managed copies without binding or migrating the catalog.
+export async function openLocalLibrary(directory: string, source?: string) {
   const root = await realpath(directory);
-  const input = await realpath(source).catch((error) => {
-    if (!["ENOENT", "ENODEV", "ENOTDIR"].includes(error.code)) throw error;
-    return undefined;
-  });
-  const sourceRoot = input ? await lstat(input) : undefined;
+  const input =
+    source === undefined
+      ? undefined
+      : await realpath(source).catch((error) => {
+          if (!["ENOENT", "ENODEV", "ENOTDIR"].includes(error.code)) throw error;
+          return undefined;
+        });
+  const sourceRoot = input ? await lstat(input, { bigint: true }) : undefined;
   if (sourceRoot && !sourceRoot.isDirectory()) throw Error("Choose a source directory.");
+  // Keep the absolute path out of the catalog. A replacement drive or a
+  // different directory mounted at the same path must not retarget references.
+  const key =
+    sourceRoot && input
+      ? sha(Buffer.from(JSON.stringify([input, String(sourceRoot.dev), String(sourceRoot.ino)])))
+      : undefined;
   async function connectedSource() {
     if (!input || !sourceRoot)
       throw Error("Source volume unavailable. Reconnect it and reopen the catalog.");
-    if (!sameIdentity(sourceRoot, await lstat(input)))
+    if (!sameIdentity(sourceRoot, await lstat(input, { bigint: true })))
       throw Error("Source volume changed. Reopen the catalog.");
     return input;
   }
@@ -137,10 +207,11 @@ export async function openLocalLibrary(directory: string, source: string) {
   try {
     db.exec("PRAGMA busy_timeout=3000;");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
-    if (version !== 0 && version !== 1) throw Error("Unsupported desktop catalog version.");
+    if (version !== 0 && version !== 1 && version !== 2)
+      throw Error("Unsupported desktop catalog version.");
     if (version === 0 && (existing || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()))
       throw Error("Unrecognized desktop catalog.");
-    if (version === 1) {
+    if (version !== 0) {
       const schema = db
         .prepare(
           "SELECT strict FROM pragma_table_list WHERE schema='main' AND type='table' AND name='history'",
@@ -156,22 +227,20 @@ export async function openLocalLibrary(directory: string, source: string) {
       )
         throw Error("Unrecognized desktop catalog schema.");
     }
+    if (version === 2) checkBinding(db, key);
     const catalogFile = await lstat(catalog);
+    let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
+    if (version === 1 && input) await verifyLegacySource(db, input);
     if (input) await mkdir(objects, { recursive: true, mode: 0o700 });
     if ((await realpath(objects)) !== objects) throw Error("Linked object directory.");
-    if (input) db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-    if (version === 0)
-      db.exec(`
-      BEGIN IMMEDIATE;
-      CREATE TABLE IF NOT EXISTS history (
-        revision INTEGER PRIMARY KEY,
-        name TEXT NOT NULL, digest TEXT NOT NULL, mode TEXT NOT NULL,
-        bytes INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS by_path ON history(name, revision);
-      PRAGMA user_version=1;
-      COMMIT;
-    `);
+    if (input && key) {
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+      if (version === 0) snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
+      if (version !== 2) {
+        await connectedSource();
+        bindCatalog(db, key, version, snapshot);
+      }
+    }
     const latest = db.prepare("SELECT * FROM history WHERE name=? ORDER BY revision DESC LIMIT 1");
     const add = db.prepare(
       "INSERT INTO history(name,digest,mode,bytes,width,height) VALUES (?,?,?,?,?,?)",
@@ -191,13 +260,14 @@ export async function openLocalLibrary(directory: string, source: string) {
       }
       await checkCatalog();
       const source = await connectedSource();
+      checkBinding(db, key);
       const priorRevisions = new Map(names.map((name) => [name, latest.get(name)?.revision]));
       const pending: Entry[] = [];
-      const references = new Map<string, Stats>();
+      const scanned = new Map<string, Stats>();
       for (const name of names) {
         signal?.throwIfAborted();
         const { bytes, info } = await readRegular(source, name, signal);
-        if (mode === "reference") references.set(name, info);
+        scanned.set(name, info);
         const dimensions = imageDimensions(bytes);
         if (
           !sniffImageMime(bytes) ||
@@ -212,17 +282,10 @@ export async function openLocalLibrary(directory: string, source: string) {
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
         progress?.(pending.length);
       }
-      // Never hold a SQLite write lock across filesystem operations.
-      for (const [name, info] of references) {
-        signal?.throwIfAborted();
-        if (!sameFile(info, await lstat(join(source, name))))
-          throw Error("Source changed during import. Retry the batch.");
-      }
-      await connectedSource();
-      await checkCatalog();
       signal?.throwIfAborted();
       db.exec("BEGIN IMMEDIATE");
       try {
+        checkBinding(db, key);
         let saved = 0;
         for (const item of pending) {
           const prior = latest.get(item.name);
@@ -232,6 +295,18 @@ export async function openLocalLibrary(directory: string, source: string) {
           add.run(item.name, item.digest, mode, item.bytes, item.width, item.height);
           saved++;
         }
+        // BEGIN IMMEDIATE can wait for another writer. Revalidate after that
+        // wait for both copies and references. Only bounded metadata checks
+        // run inside this transaction, never asynchronous reads or hashing.
+        for (const [name, info] of scanned) {
+          const current = lstatSync(join(source, name), { throwIfNoEntry: false });
+          if (!current || !sameFile(info, current))
+            throw Error("Source changed during import. Retry the batch.");
+        }
+        if (!sourceRoot || !sameIdentity(sourceRoot, lstatSync(source, { bigint: true })))
+          throw Error("Source volume changed. Reopen the catalog.");
+        if (!sameIdentity(catalogFile, lstatSync(catalog)))
+          throw Error("Catalog file changed. Reopen the catalog.");
         db.exec("COMMIT");
         return saved;
       } catch (error) {
@@ -240,11 +315,7 @@ export async function openLocalLibrary(directory: string, source: string) {
       }
     }
     function list() {
-      return db
-        .prepare(
-          "SELECT * FROM history WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY name) ORDER BY name",
-        )
-        .all();
+      return db.prepare(latestRows).all();
     }
     async function read(revision: number) {
       const row = db.prepare("SELECT * FROM history WHERE revision=?").get(revision);
@@ -252,6 +323,7 @@ export async function openLocalLibrary(directory: string, source: string) {
         throw Error("Unknown image.");
       if ((row.mode !== "copy" && row.mode !== "reference") || typeof row.name !== "string")
         throw Error("Invalid catalog entry.");
+      if (row.mode === "reference" && key) checkBinding(db, key);
       const { bytes } =
         row.mode === "copy"
           ? await readRegular(objects, row.digest)

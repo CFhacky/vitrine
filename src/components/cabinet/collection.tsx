@@ -54,7 +54,7 @@ export function ReadingSpotlight({ chapter, pageId, isResume, onRead, coverId }:
         <p className="vt-kicker">{isResume ? "Continue reading" : "Start reading"}</p>
         <h2>{chapter.seriesName}</h2>
         <p className="text-sm tabular-nums">{chapter.label} · Page {page} of {chapter.pieces.length}</p>
-        <button type="button" className="vt-cta" onClick={onRead}>
+        <button type="button" className="vt-cta" data-library-anchor="spotlight" onClick={onRead}>
           {isResume ? "Resume" : "Start reading"} <ArrowRight size={18}/>
         </button>
       </div>
@@ -64,7 +64,7 @@ export function ReadingSpotlight({ chapter, pageId, isResume, onRead, coverId }:
 
 export type { ShelfOrder } from "@/lib/gallery";
 
-export function CoverGallery({ series, records, history, bookmarks, onRead, onOpen, order, covers }: {
+export function CoverGallery({ series, records, history, bookmarks, onRead, onOpen, order, covers, collection, setCollection, showHistory, setShowHistory }: {
   series: Series[];
   records: Record<string, { edition?: string }>;
   history: string[];
@@ -73,30 +73,32 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
   onOpen: (shelfId: string) => void;
   order: ShelfOrder;
   covers: Record<string, string>;
+  collection: Collection;
+  setCollection: (value:Collection)=>void;
+  showHistory: boolean;
+  setShowHistory: (value:boolean)=>void;
 }) {
-  const [collection, setCollection] = useState<Collection>("all");
-  const [showHistory, setShowHistory] = useState(false);
   const { entries, visits } = galleryIndex(series, history, bookmarks, order, covers);
   const shown = entries.filter((entry) => entry.matches[collection]);
   return (
     <>
       {entries.length > 0 && <div className="vt-collections">
         <label>Collection
-          <select value={collection} aria-label="Smart collection" onChange={(event) => setCollection(event.target.value as Collection)}>
+          <select data-library-anchor="collection" value={collection} aria-label="Smart collection" onChange={(event) => setCollection(event.target.value as Collection)}>
             {(Object.keys(collections) as Collection[]).map((key) =>
               <option key={key} value={key}>{collections[key]} ({entries.filter((entry) => entry.matches[key]).length})</option>
             )}
           </select>
         </label>
         <span role="status" className="sr-only">{shown.length} series shown</span>
-        {visits.length > 0 && <button type="button" aria-expanded={showHistory} aria-controls="vt-history"
+        {visits.length > 0 && <button type="button" aria-expanded={showHistory} data-library-anchor="history" aria-controls="vt-history"
           onClick={() => setShowHistory(!showHistory)}><History size={18} /> Reading history</button>}
       </div>}
       {visits.length > 0 && <section id="vt-history" className="vt-history" aria-label="Reading history" hidden={!showHistory}>
         <p>Up to 60 recent pages from all series, most recent first. Choose a page to reopen it.</p>
         {showHistory && <ol>
           {visits.map((visit) => <li key={visit.pageId}>
-            <button type="button" onClick={() => onRead(visit.chapterKey, visit.pageId)}>
+            <button type="button" data-library-anchor={"visit-" + visit.pageId} onClick={() => onRead(visit.chapterKey, visit.pageId)}>
               <strong>{visit.series}</strong>
               <span>{visit.chapter} · Page {visit.page} of {visit.total}</span>
             </button>
@@ -112,7 +114,7 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
         const src = cover && pieceObjectUrl(cover);
         const count = book.chapters.length;
         return (
-          <button key={book.shelfId} type="button" className="vt-volume" onClick={() => onOpen(book.shelfId)}>
+          <button key={book.shelfId} type="button" className="vt-volume" data-library-anchor={"cover-" + book.shelfId} onClick={() => onOpen(book.shelfId)}>
             <span className="vt-cover">
               {src ? <img loading="lazy" decoding="async" src={src} alt="" /> : (
                 <span className="vt-placeholder"><LibraryBig size={24}/>{book.name}</span>

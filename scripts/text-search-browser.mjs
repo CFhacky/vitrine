@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -50,17 +50,14 @@ try {
       },
     },
   });
-  browser = await chromium.launch({
-    channel: process.env.VITRINE_BROWSER || "chrome",
-    headless: true,
-  });
+  browser = await launchFixtureBrowser();
   const errors = [];
   const assets = new Set();
   const modelGate = Promise.withResolvers();
   let modelRequests = 0;
   async function freshCabinet(options = {}) {
     const context = await browser.newContext({
-      offline: true,
+      offline: process.env.VITRINE_BROWSER !== "firefox",
       serviceWorkers: "block",
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,

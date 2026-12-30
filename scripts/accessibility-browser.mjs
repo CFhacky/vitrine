@@ -1,11 +1,11 @@
 // Run from the repository root after npm ci: node scripts/accessibility-browser.mjs
-// Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+// Chrome by default. Set VITRINE_BROWSER to chromium, firefox or webkit.
 import { createRequire } from "node:module";
 import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -53,16 +53,15 @@ try {
       },
     },
   });
-  browser = await chromium.launch({
-    channel: process.env.VITRINE_BROWSER || "chrome",
-    headless: true,
-  });
+  browser = await launchFixtureBrowser();
   const errors = [];
   async function freshCabinet() {
     const page = await browser.newPage({
       viewport: { width: 1280, height: 844 },
       reducedMotion: "reduce",
-      offline: true,
+      // Firefox returns NS_ERROR_OFFLINE before routing. All engines use the
+      // same strict local asset allowlist below, with service workers disabled.
+      offline: process.env.VITRINE_BROWSER !== "firefox",
       serviceWorkers: "block",
     });
     page.setDefaultTimeout(10000);
@@ -98,6 +97,7 @@ try {
           .filter((animation) => animation.effect.getTiming().iterations !== Infinity)
           .map((animation) => animation.finished),
       );
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const outcome = await window.axe.run(document);
       return {
         overflow: document.documentElement.scrollWidth > window.innerWidth,
@@ -119,6 +119,11 @@ try {
       result.incomplete.join(", ") || "none",
     );
     if (result.overflow || result.failures.length) violations.push(screen);
+    if (screen.startsWith("Gallery"))
+      assert.ok(
+        !result.incomplete.includes("color-contrast"),
+        screen + " has unresolved text contrast",
+      );
   }
   await audit("Empty");
   const address = p.locator("#page-url");
@@ -191,8 +196,39 @@ try {
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
 
+  // axe cannot determine whether Radix's aria-hidden background elements
+  // are tabbable. Check every stop until focus cycles in each direction.
+  async function checkFocusCycle(name) {
+    const dialog = p.getByRole("dialog");
+    await p.waitForFunction(() => document.activeElement?.closest('[role="dialog"]'));
+    for (const key of ["Tab", "Shift+Tab"]) {
+      const stops = await dialog.evaluate(
+        (node) => node.querySelectorAll("button,input,select,textarea,summary,a,[tabindex]").length,
+      );
+      const first = await p.evaluateHandle(() => document.activeElement);
+      let returned = false;
+      for (let i = 0; i <= stops + 2; i++) {
+        await p.keyboard.press(key);
+        assert(
+          await dialog.evaluate(
+            (node) =>
+              node.contains(document.activeElement) &&
+              !document.activeElement.closest('[aria-hidden="true"], [inert]'),
+          ),
+          name + " lost focus on " + key,
+        );
+        if (await p.evaluate((initial) => document.activeElement === initial, first)) {
+          returned = true;
+          break;
+        }
+      }
+      await first.dispose();
+      assert(returned, name + " did not cycle focus with " + key);
+    }
+  }
   async function modal(name) {
-    await button(p, name).click();
+    await button(p, name).focus();
+    await p.keyboard.press("Enter");
     await p.getByRole("dialog").waitFor();
     await audit(name);
     assert(
@@ -206,13 +242,7 @@ try {
       }),
       name + " exceeds viewport",
     );
-    for (const key of ["Shift+Tab", "Tab", "Tab", "Shift+Tab"]) {
-      await p.keyboard.press(key);
-      assert(
-        await p.getByRole("dialog").evaluate((node) => node.contains(document.activeElement)),
-        name + " lost keyboard focus",
-      );
-    }
+    await checkFocusCycle(name);
     await p.evaluate(() => {
       const clipboardData = new DataTransfer();
       clipboardData.setData("text/plain", "https://example.invalid/unrequested");
@@ -237,14 +267,38 @@ try {
   }
   await p.setViewportSize({ width: 320, height: 700 });
   await audit("Gallery mobile");
+  const title = p.locator(".vt-feature h2");
+  const original = await title.textContent();
+  await title.evaluate(
+    (node) => (node.textContent = "Across the Water and Beyond the Fog — LongUnbrokenSeriesName"),
+  );
+  await audit("Gallery long title");
+  await title.evaluate((node, text) => (node.textContent = text), original);
   for (const name of ["Keys", "Cabinet backup", "Read later"]) await modal(name);
   await button(p, "Studio").click();
   await audit("Studio");
+  await checkFocusCycle("Studio");
   await button(p, "Add Chapter 1").click();
   await audit("Populated Studio");
+  await checkFocusCycle("Populated Studio");
+  const focused = async (name) =>
+    assert(
+      await button(p, name).evaluate((node) => node === document.activeElement),
+      name + " should have focus",
+    );
+  await focused("Add Chapter 2");
+  await p.keyboard.press("Enter");
+  await focused("Arrange pages in Chapter 1");
+  await button(p, "Move Chapter 2 up").click();
+  await focused("Arrange pages in Chapter 2");
+  await button(p, "Move Chapter 2 down").click();
+  await focused("Arrange pages in Chapter 2");
+  await button(p, "Remove Chapter 2").click();
+  await focused("Arrange pages in Chapter 1");
   await button(p, "Arrange pages in Chapter 1").click();
   await button(p, "Page 3, original 3").click();
   await audit("Page order");
+  await checkFocusCycle("Page order");
   await button(p, "Apply order").click();
   p.once("dialog", (dialog) => dialog.accept());
   await button(p, "Close Studio").click();
@@ -274,9 +328,59 @@ try {
   await audit("Settings");
   await button(p, "Done").click();
   for (const name of ["Notebook", "Search page text", "Inspect"]) await modal(name);
+  await p.keyboard.press("Escape");
+  await button(p, "Resume").waitFor();
+  await focused("Resume");
+  await button(p, "Reading history").click();
+  const history = p.getByRole("region", { name: "Reading history" });
+  await history.getByRole("button").first().click();
+  await button(p, "Library").click();
+  assert(
+    await history
+      .getByRole("button")
+      .first()
+      .evaluate((node) => node === document.activeElement),
+  );
+  const smart = p.getByLabel("Smart collection");
+  await smart.selectOption("reading");
+  const cover = p.locator(".vt-volume").first();
+  await cover.focus();
+  await p.keyboard.press("Enter");
+  const heading = p.locator(".vt-series h2").first();
+  await heading.waitFor();
+  assert(await heading.evaluate((node) => node === document.activeElement));
+  const read = button(p, "Read").nth(1);
+  await read.focus();
+  await p.keyboard.press("Enter");
+  await button(p, "Library").waitFor();
+  await p.keyboard.press("Escape");
+  await read.waitFor();
+  assert(await read.evaluate((node) => node === document.activeElement));
+  await button(p, "All series").click();
+  await cover.waitFor();
+  assert.equal(await smart.inputValue(), "reading");
+  assert(await cover.evaluate((node) => node === document.activeElement));
+  assert(await history.isVisible());
+  // A previously unopened title leaves its collection as soon as it is read.
+  // Return to the filter instead of jumping to a different title.
+  await smart.selectOption("unopened");
+  await cover.click();
+  await read.click();
+  await button(p, "Library").click();
+  await button(p, "All series").click();
+  assert(await smart.evaluate((node) => node === document.activeElement));
+  await button(p, "Read later").click();
+  await button(p, "Add chapter").click();
+  await p.locator(".vl-open").first().click();
+  await button(p, "Library").click();
+  await focused("Read later");
+  console.log("PASS gallery, series, reader and history keyboard focus with retained collection.");
   assert.deepEqual(errors, []);
   assert.deepEqual(violations, []);
-  console.log("PASS axe accessibility scans and horizontal overflow checks in offline Chromium.");
+  console.log(
+    "PASS isolated axe accessibility scans and horizontal overflow checks in",
+    process.env.VITRINE_BROWSER || "chrome",
+  );
 } finally {
   try {
     await browser?.close();

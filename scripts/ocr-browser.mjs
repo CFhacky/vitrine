@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import { build } from "vite";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -32,8 +32,8 @@ try {
     configFile: false,
     resolve: { alias: { "@": join(root, "src") } },
   });
-  browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
-  const context = await browser.newContext({ serviceWorkers: "block", offline: true });
+  browser = await launchFixtureBrowser();
+  const context = await browser.newContext({ serviceWorkers: "block", offline: process.env.VITRINE_BROWSER !== "firefox" });
   const errors = [],
     paths = new Set();
   // Intercept the worker's own requests too. No server, external model, or warm cache.

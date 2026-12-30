@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowDown, ArrowUp, BookMarked, Check, Plus, Trash2, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet } from "@/lib/cabinet-store";
 import { pageIndex } from "@/lib/page-targets";
 import type { Series } from "@/lib/library";
@@ -58,6 +58,30 @@ export function Studio({series, busy, onPdf, onSave}: {
     setDraft(true);
     setNote("");
   }
+  const sources = useRef<HTMLDivElement>(null);
+  const order = useRef<HTMLOListElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const pendingFocus = useRef<number | "sources" | null>(null);
+
+  // Adding a chapter disables its source button. Moves at either edge
+  // disable the arrow, and removing a chapter detaches the focused button.
+  function editChapters(next: Volume, target: number | "sources") {
+    pendingFocus.current = target;
+    edit(next);
+  }
+  useLayoutEffect(() => {
+    const target = pendingFocus.current;
+    pendingFocus.current = null;
+    if (target === null || !open) return;
+    if (order.current?.contains(document.activeElement) && document.activeElement?.matches("button:enabled")) return;
+    const firstAction = (node?: Element | null) =>
+      node?.querySelector<HTMLElement>("button:enabled,select:enabled");
+    const source = firstAction(sources.current);
+    const row = order.current?.children[Math.min(target === "sources" ? 0 : target, working.items.length - 1)];
+    const action = target === "sources" ? source ?? firstAction(row) : firstAction(row) ?? source;
+    (action ?? search.current)?.focus();
+  }, [working, open]);
+
   function show(next: boolean) {
     setOpen(next);
     setIncludeAddresses(false);
@@ -154,15 +178,15 @@ export function Studio({series, busy, onPdf, onSave}: {
             <div className="vs-line">
               <h3>Chapters</h3>
               <button type="button" disabled={!matching.some(c => !selected.has(c.key) && !inUse.has(c.key))}
-                onClick={() => edit(addChapters(project, matching))}>Add {filter.trim() ? "matches" : "all"}</button>
+                onClick={() => editChapters(addChapters(project, matching), "sources")}>Add {filter.trim() ? "matches" : "all"}</button>
             </div>
-            <input type="search" placeholder="Find a chapter" aria-label="Find a chapter" value={filter}
+            <input ref={search} type="search" placeholder="Find a chapter" aria-label="Find a chapter" value={filter}
               onChange={e=>setFilter(e.target.value)}/>
-            <div className="vs-list">
+            <div ref={sources} className="vs-list">
               {!matching.length && <p>{series.length ? "No matching chapters." : "Import a series to get started."}</p>}
               {matching.map((ch, i) => <div className="vs-source" key={ch.key}>
                 <button aria-label={"Add " + ch.label} aria-describedby={"chapter-info-" + i}
-                  disabled={selected.has(ch.key) || inUse.has(ch.key)} onClick={()=>edit(addChapters(project,[ch]))}>
+                  disabled={selected.has(ch.key) || inUse.has(ch.key)} onClick={()=>editChapters(addChapters(project,[ch]), "sources")}>
                   {selected.has(ch.key) ? <Check size={17}/> : <Plus size={17}/>}
                   <span>{ch.label}</span>
                 </button>
@@ -178,7 +202,7 @@ export function Studio({series, busy, onPdf, onSave}: {
             {changes > 0 && <p>Save volume to update {changes} chapter {changes === 1 ? "reference" : "references"} on this device.</p>}
             {missing > 0 && <p role="alert">Check {missing} missing chapters. Restore, relink or remove them before export.</p>}
             {conflicts > 0 && <p role="alert">Pages changed. Review each flagged chapter in Pages before exporting.</p>}
-            <ol className="vs-list" aria-label="Volume order">
+            <ol ref={order} className="vs-list" aria-label="Volume order">
               {!rows.length && <li>Add chapters to set the reading order.</li>}
               {rows.map(({item,source,chapter,page}, index) => {
                 const cover = chapter && pieceObjectUrl(chapter.pieces[0].id);
@@ -189,7 +213,7 @@ export function Studio({series, busy, onPdf, onSave}: {
                     {!source && active && <select value="" aria-label={"Relink " + item.label}
                       onChange={event => {
                         const to = active.chapters.find(candidate => candidate.key === event.target.value);
-                        if (to) edit(relinkVolumeChapter(project,index,to));
+                        if (to) editChapters(relinkVolumeChapter(project,index,to), index);
                       }}>
                       <option value="">Keep missing</option>
                       {active.chapters.map((candidate,i) =>
@@ -204,11 +228,11 @@ export function Studio({series, busy, onPdf, onSave}: {
                     apply={(ids, rotations, crops, pairs, placements, library) =>
                       edit(setPageOrder(project, source, ids, rotations, crops, pairs, placements, library))} />}
                   <button disabled={!index} aria-label={"Move " + item.label + " up"}
-                    onClick={() => edit(moveChapter(project,index,-1))}><ArrowUp size={17}/></button>
+                    onClick={() => editChapters(moveChapter(project,index,-1), index-1)}><ArrowUp size={17}/></button>
                   <button disabled={index === rows.length-1} aria-label={"Move " + item.label + " down"}
-                    onClick={() => edit(moveChapter(project,index,1))}><ArrowDown size={17}/></button>
+                    onClick={() => editChapters(moveChapter(project,index,1), index+1)}><ArrowDown size={17}/></button>
                   <button aria-label={"Remove " + item.label}
-                    onClick={()=>edit({...project,items:project.items.filter(i=>i.key!==item.key)})}><X size={17}/></button>
+                    onClick={()=>editChapters({...project,items:project.items.filter(i=>i.key!==item.key)},index)}><X size={17}/></button>
                 </li>;
               })}
             </ol>

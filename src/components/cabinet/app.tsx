@@ -12,6 +12,7 @@ import { editedStill } from "@/lib/page-rotation";
 import { SeamReview } from "./seam-review";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
+import { useLibraryNavigation } from "./use-library-navigation";
 import { ReadView } from "./reader";
 import { ReleasePreview } from "./release-preview";
 import { FolderImport } from "./folder-import";
@@ -48,6 +49,7 @@ import { Inspector } from "@/components/cabinet/inspector";
 import { KeysSheet } from "@/components/cabinet/keys-sheet";
 import { PdfExportDialog, type PdfMode, type PdfQuality, type PdfProgress } from "@/components/cabinet/pdf-dialog";
 import { recordExport } from "@/lib/record-export";
+import type { ArchiveFiles } from "@/lib/stream-archive";
 import { SaveDesk } from "@/components/cabinet/save-desk";
 import { appPath } from "@/lib/app-path";
 import {
@@ -397,6 +399,7 @@ function ReadyCabinet() {
   const [openPieceId, setOpenPieceId] = useState<string | null>(null);
   const [reading, setReading] = useState<{key:string; list?:string[]} | null>(null);
   const readingChapterKey = reading?.key;
+  const navigation = useLibraryNavigation(!!reading, activeShelf, gallery);
   function setReadingChapterKey(key: string | null, list?: string[]) {
     setReading(key === null ? null : {key,list});
   }
@@ -416,7 +419,7 @@ function ReadyCabinet() {
   const [pdfDialogOpen, setPdfDialogOpen] = useState(false);
   const [pdfProgress, setPdfProgress] = useState<PdfProgress>();
   const makingPdf = !!pdfProgress;
-  const [handoff, setHandoff] = useState<{ label: string; files: NamedFile[]; ids: string[] } | null>(null);
+  const [handoff, setHandoff] = useState<{ label: string; files: ArchiveFiles; ids: string[] } | null>(null);
   const [framed, setFramed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [undoCount, setUndoCount] = useState(0);
@@ -1341,7 +1344,7 @@ function ReadyCabinet() {
     if (skipped > 0) toast.error(`${skipped} file${skipped === 1 ? "" : "s"} skipped.`);
   }
 
-  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter): Promise<NamedFile[]> {
+  async function* archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter, signal?: AbortSignal, readBlob = pieceBlob): AsyncGenerator<NamedFile> {
     // A stored chapter can span multiple source URLs. Keep Studio's exact
     // boundaries and page order, including custom placements.
     const spreads = spreadLookup(assembly ?? []);
@@ -1355,11 +1358,11 @@ function ReadyCabinet() {
       if (group) group.push(piece);
       else groups.set(key, [piece]);
     }
-    const files: NamedFile[] = [];
     const bySeries = new Map<string, ManifestChapter[]>();
 
     let sequence = 0;
     for (const [key, group] of groups) {
+      signal?.throwIfAborted();
       const chapter = placements.get(group[0].id);
       const ordered = chapter ? group : [...group].sort((a, b) => {
         const left = pageIndex(a.title);
@@ -1374,37 +1377,40 @@ function ReadyCabinet() {
       sequence++;
       const folder = (assembly ? String(sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, release);
       const manifestPages: ManifestPage[] = [];
-      async function addTextPage(side: "front" | "back") {
+      async function* addTextPage(side: "front" | "back") {
         const text = matter?.[side].trim();
         if (!text) return;
         const blob = await createMatterPage(text);
+        signal?.throwIfAborted();
         const index = manifestPages.length;
         const file = archivePath(series, folder, pageFile(index, blob.type));
-        files.push({ name:file, blob });
         manifestPages.push({
           index:index+1, file, title:side === "front" ? "Front matter" : "Back matter",
           width:MATTER_WIDTH, height:MATTER_HEIGHT, mime:blob.type, bytes:blob.size,
           sha256:await pageDigest(blob), sourceUrl:"", generated:side,
         });
+        yield { name:file, blob };
       }
-      if (sequence === 1 && matter?.front) await addTextPage("front");
+      if (sequence === 1 && matter?.front) yield* addTextPage("front");
 
       for (const piece of ordered) {
+        signal?.throwIfAborted();
         const index = manifestPages.length;
         if (!piece || spreads.ends.has(piece.id)) continue;
         const spread = spreads.starts.get(piece.id);
         if (spread && chapter) {
-          const joined = await renderSpread(chapter, spread, pieceBlob);
+          const joined = await renderSpread(chapter, spread, readBlob);
+          signal?.throwIfAborted();
           const { blob, width, height } = joined;
           const file = archivePath(series, folder, pageFile(index, blob.type));
-          files.push({name:file,blob});
           manifestPages.push({
             index:index+1, file, title:"Spread " + (index+1), width, height, mime:blob.type, bytes:blob.size,
             sha256:await pageDigest(blob), sourceUrl:"", spread:joined.spread,
           });
+          yield {name:file,blob};
           continue;
         }
-        const original = pieceBlob(piece.id);
+        const original = readBlob(piece.id);
         if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
         const rotation = chapter?.rotations?.get(piece.id);
         const crop = chapter?.crops?.get(piece.id);
@@ -1412,13 +1418,9 @@ function ReadyCabinet() {
         const blob = derived?.blob ?? original;
         const mime = derived?.blob.type ?? piece.mime;
         const relPath = archivePath(series, folder, pageFile(index, mime));
-        files.push({ name: relPath, blob });
-        let sha256 = "";
-        try {
-          sha256 = await sha256Hex(new Uint8Array(await blob.arrayBuffer()));
-        } catch {
-          sha256 = "";
-        }
+        signal?.throwIfAborted();
+        // Keep classic downloads available in non-secure browser contexts.
+        const sha256 = globalThis.crypto?.subtle ? await pageDigest(blob) : "";
         manifestPages.push({
           index: index + 1,
           file: relPath,
@@ -1431,9 +1433,10 @@ function ReadyCabinet() {
           sha256,
           sourceUrl: publicationAddress(piece.imageUrl, includeAddresses),
         });
+        yield {name:relPath,blob};
       }
 
-      if (sequence === groups.size && matter?.back) await addTextPage("back");
+      if (sequence === groups.size && matter?.back) yield* addTextPage("back");
       if (!manifestPages.length) continue;
       const xml = comicInfo({
         series,
@@ -1444,10 +1447,10 @@ function ReadyCabinet() {
         pageWidth: manifestPages[0].width,
         pageHeight: manifestPages[0].height,
       });
-      files.push({
+      yield {
         name: archivePath(series, folder, "ComicInfo.xml"),
         blob: new Blob([xml], { type: "application/xml" }),
-      });
+      };
 
       const listForSeries = bySeries.get(series) ?? [];
       listForSeries.push({
@@ -1462,13 +1465,11 @@ function ReadyCabinet() {
 
     for (const [series, chapters] of bySeries) {
       const manifest = buildSeriesManifest({ series, chapters, preserveOrder: !!assembly });
-      files.push({
+      yield {
         name: `${safeSegment(series)}/manifest.json`,
         blob: new Blob([JSON.stringify(manifest, null, 2)], { type: "application/json" }),
-      });
+      };
     }
-
-    return files;
   }
 
   function allowPartialExport(pages: {sourcePage: string}[]) {
@@ -1484,9 +1485,27 @@ function ReadyCabinet() {
 
   async function openSave(list: Piece[], label: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter) {
     if (!allowPartialExport(list)) return;
-    let files: NamedFile[];
+    if (assembly?.length && window.parent === window) {
+      // Keep references to immutable originals at handoff, not rendered
+      // copies. A picker cancellation should require no decoding or hashing.
+      const originals = new Map(list.map(piece => [piece.id,pieceBlob(piece.id)]));
+      const artwork = assembly.reduce((count,ch)=>count+ch.pieces.length-(ch.spreads?.length ?? 0),0);
+      const text = Number(!!matter?.front.trim()) + Number(!!matter?.back.trim());
+      setHandoff({
+        label,
+        ids:list.map(piece=>piece.id),
+        files:{
+          length:artwork + text + assembly.length + 1,
+          produce:signal=>archiveFilesForPieces(list,"Vitrine",assembly,includeAddresses,matter,signal,id=>originals.get(id) ?? null),
+        },
+      });
+      return;
+    }
+    // Framed handoffs cross a postMessage boundary and require cloneable
+    // files. Non-Studio exports can also include more than one series.
+    const files: NamedFile[] = [];
     try {
-      files = await archiveFilesForPieces(list, "Vitrine", assembly, includeAddresses, matter);
+      for await(const file of archiveFilesForPieces(list, "Vitrine", assembly, includeAddresses, matter)) files.push(file);
       if (new Set(files.map(f=>f.name.toLowerCase())).size !== files.length)
         throw new Error("Duplicate output paths. Save these chapters individually.");
     } catch(error) {
@@ -1889,6 +1908,7 @@ function ReadyCabinet() {
   function openChapterReader(chapter: Chapter, fromSearch = true, list?: string[]) {
     const firstUnread = (fromSearch && query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === visibleId(progress.page[chapter.key])) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
     if (!firstUnread) return;
+    navigation.remember(list ? "read-later" : "chapter-" + chapter.pieces[0].id);
     setReadingChapterKey(chapter.key, list);
     setCursorPieceId(firstUnread.id);
   }
@@ -2030,7 +2050,6 @@ function ReadyCabinet() {
     setPickedPages(new Set());
     setQuery("");
     setSelectedChapters(new Set());
-    if (shelf) requestAnimationFrame(() => document.getElementById("vt-library")?.scrollIntoView());
   }
 
   function onSubmitImport(event: FormEvent) {
@@ -2375,6 +2394,7 @@ function ReadyCabinet() {
                 coverId={pieceById.get(covers[spotlight.shelfId])?.shelfId === spotlight.shelfId
                   ? covers[spotlight.shelfId] : featuredSeries?.coverId}
                 onRead={() => {
+                  navigation.remember("spotlight");
                   setReadingChapterKey(spotlight.key);
                   setCursorPieceId(continuePiece.id);
                 }}/>
@@ -2495,9 +2515,9 @@ function ReadyCabinet() {
                 onInspect={(id) => setOpenPieceId(id)}
               />
             ) : (
-              showGallery ? <CoverGallery series={seriesList} records={metadata.records} history={visibleHistory} bookmarks={progress.bookmarks.map(visibleId)}
+              showGallery ? <CoverGallery {...navigation.choices} series={seriesList} records={metadata.records} history={visibleHistory} bookmarks={progress.bookmarks.map(visibleId)}
                 order={shelfOrder} covers={covers}
-                onRead={(key,id) => { setReadingChapterKey(key); setCursorPieceId(id); }}
+                onRead={(key,id) => { navigation.remember("visit-" + id); setReadingChapterKey(key); setCursorPieceId(id); }}
                 onOpen={(id) => changeView(true, id)}/> :
               (detail ? [detail] : seriesList).map((series) => {
                 const allSeriesSelected = series.chapters.every((item) => selectedChapters.has(item.key));
@@ -2506,7 +2526,7 @@ function ReadyCabinet() {
                   <div key={series.shelfId} className="vt-series border-y border-line">
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3">
                       <div>
-                        <h2 className="vt-heading">{series.name}</h2>
+                        <h2 className="vt-heading" data-library-anchor="series" tabIndex={-1}>{series.name}</h2>
                         <p className="text-sm text-muted tabular-nums">
                           {series.chapters.length} chapter{series.chapters.length === 1 ? "" : "s"} · {totalSeriesPages}{" "}
                           pages
@@ -2618,7 +2638,7 @@ function ReadyCabinet() {
                               </span>
                             </button>
 
-                            <Button tone="quiet" className="px-3" onClick={() => openChapterReader(item)}>
+                            <Button tone="quiet" className="px-3" data-library-anchor={"chapter-" + item.pieces[0].id} onClick={() => openChapterReader(item)}>
                               Read
                             </Button>
                             <Button

@@ -140,6 +140,10 @@ try {
       }
     });
   }
+  if (process.env.VITRINE_STUDIO_BENCH) {
+    const {studioZip64} = await import("./studio-zip64.mjs");
+    await studioZip64(await freshCabinet(),Number(process.env.VITRINE_STUDIO_BENCH));
+  }
   await checkPrintProfiles(await freshCabinet());
   const p = await freshCabinet();
   await p.evaluate(async () => {
@@ -460,7 +464,36 @@ try {
   await p.getByText("2 chapters · 14 pages (including text)").waitFor();
   await button(p, "Save volume").click();
   await p.getByLabel(/Include web addresses/).check();
+  await p.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const output = await root.getFileHandle("lazy.zip",{create:true});
+    const existing = await output.createWritable();
+    await existing.write("prior version");
+    await existing.close();
+    window.showSaveFilePicker = async () => output;
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    window.encodes = 0;
+    HTMLCanvasElement.prototype.toBlob = function(callback,...args) {
+      window.encodes++;
+      window.finishPage = () => encode.call(this,callback,...args);
+    };
+    window.restoreEncoder = () => { HTMLCanvasElement.prototype.toBlob = encode; };
+  });
   await button(p, "Save files").click();
+  await button(p, "Stream ZIP64").waitFor();
+  assert.equal(await p.evaluate(()=>window.encodes),0);
+  await button(p, "Stream ZIP64").click();
+  await p.waitForFunction(()=>!!window.finishPage);
+  await button(p, "Cancel ZIP64").click();
+  await p.evaluate(()=>window.finishPage());
+  await p.getByText("ZIP64 save cancelled.",{exact:true}).waitFor();
+  assert.deepEqual(await p.evaluate(async()=>{
+    window.restoreEncoder();
+    const root=await navigator.storage.getDirectory();
+    const file=await (await root.getFileHandle("lazy.zip")).getFile();
+    return [window.encodes,await file.text()];
+  }),[1,"prior version"]);
+  console.log("PASS Studio defers rendering until ZIP64 is selected, aborts during first page and preserves prior file.");
   await button(p, "Pack CBZ").click();
   const [rotated] = await Promise.all([
     p.waitForEvent("download"),
@@ -793,6 +826,62 @@ try {
   for (const sheet of duplex.getPages())
     assert.deepEqual(sheet.getSize(),{width:419.53,height:595.28});
   console.log("PASS 320px A5 settings, right binding and extra 15 mm gutter after reload, 14 physical PDF sheets.");
+  await button(restored,"Studio").click();
+  await button(restored,"Save files").click();
+  const beforeFolder = await snapshot(restored);
+  await restored.evaluate(async()=>{
+    const directory=await navigator.storage.getDirectory();
+    window.showDirectoryPicker=async()=>directory;
+    const encode=HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.toBlob=function(callback,...args) {
+      if(this.width===340 && this.height===240) window.allowFolderPage=()=>encode.call(this,callback,...args);
+      else encode.call(this,callback,...args);
+    };
+    window.restoreEncoding=()=>{HTMLCanvasElement.prototype.toBlob=encode;};
+    window.folderInventory=async()=>{
+      async function files(dir) {
+        const list=[];
+        for await (const entry of dir.values()){
+          if(entry.kind==="file") list.push(entry.name);
+          else list.push(...await files(entry));
+        }
+        return list;
+      }
+      const inventory=[];
+      for await(const entry of directory.values()){
+        if(entry.kind==="directory" && entry.name.startsWith("Vitrine-")) inventory.push(await files(entry));
+      }
+      return inventory;
+    };
+  });
+  await button(restored,"Choose a folder").click();
+  await restored.waitForFunction(()=>!!window.allowFolderPage);
+  const stopped = await restored.evaluate(()=>window.folderInventory());
+  assert.equal(stopped.length,1);
+  assert.equal(stopped[0].length,13);
+  await button(restored,"Cancel folder save").click();
+  await restored.evaluate(()=>window.allowFolderPage());
+  await restored.getByText(/Folder save cancelled.*Partial files may remain/).waitFor();
+  assert.deepEqual(await restored.evaluate(()=>window.folderInventory()),stopped);
+  assert.deepEqual(await snapshot(restored),beforeFolder);
+  await restored.evaluate(()=>{delete window.allowFolderPage;});
+  await button(restored,"Pack CBZ").click();
+  await restored.waitForFunction(()=>!!window.allowFolderPage);
+  await button(restored,"Cancel packing").click();
+  await restored.evaluate(()=>{window.restoreEncoding();window.allowFolderPage();});
+  await restored.getByText("Packing cancelled.",{exact:true}).waitFor();
+  assert.deepEqual(await snapshot(restored),beforeFolder);
+  await button(restored,"Choose a folder").click();
+  await restored.getByText(/Wrote 17 files into/).waitFor();
+  const copied=await restored.evaluate(()=>window.folderInventory());
+  assert.deepEqual(copied.map(list=>list.length).sort(),[13,17]);
+  assert.equal(copied.flat().filter(name=>name==="manifest.json").length,1);
+  const savedFolder=await snapshot(restored);
+  assert.deepEqual(savedFolder.pages,state.pages);
+  assert.equal(savedFolder.exports[0].format,"Folder");
+  assert.equal(savedFolder.exports[0].outcome,"written");
+  await button(restored,"Close save dialog").click();
+  console.log("PASS folder and CBZ cancellation with partial-file warning, retry to a separate 17-file folder and unchanged originals.");
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();
   assert.deepEqual(errors, []);

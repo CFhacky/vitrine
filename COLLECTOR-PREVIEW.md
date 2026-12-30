@@ -123,3 +123,9 @@ In Studio choose **Check pages** to review colour, transparency, low contrast an
 In a linked edition comparison, choose **Find similar pages** to search the second chapter for layouts resembling the first image. Review up to five suggestions. A smaller distance indicates a closer layout. Similar borders and panels can produce incorrect matches. Choose a suggestion to move the comparison without changing reading history. No match index is retained.
 
 PDF progress can be cancelled during page preparation. Wait for the current operation to finish. Once the file is handed off to the browser, use the browser download controls.
+
+## Browser compatibility and recovery
+
+Use current desktop Chrome for the preview. Firefox has partial fixture coverage only. **Avoid WebKit for collection work.** Tests encountered unreadable stored images, failed highlights and a missing original-PDF download. Do not use a private browsing window for persistent storage. This preview does not migrate your old cabinet automatically.
+
+During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.

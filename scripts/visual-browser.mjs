@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import { build } from "vite";
 import { fileURLToPath } from "node:url";
 const entry = (name) => fileURLToPath(new URL("../src/lib/" + name + ".ts", import.meta.url));
@@ -19,7 +19,7 @@ const baseline = await build({
     lib: { entry: entry("image-probe"), formats: ["iife"], name: "probe" },
   },
 });
-const browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
+const browser = await launchFixtureBrowser();
 try {
   const page = await browser.newPage({ offline: true });
   for (const built of [bundle, baseline]) {

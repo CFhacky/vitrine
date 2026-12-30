@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { recordExport } from "@/lib/record-export";
-import { streamZip64 } from "@/lib/stream-archive";
+import { streamZip64, type ArchiveFiles } from "@/lib/stream-archive";
 import { Button } from "@/components/cabinet/button";
 import {
   cbzDownloadName,
@@ -9,7 +9,6 @@ import {
   writeDirectory,
   zipDownloadName,
   zipStored,
-  type NamedFile,
 } from "@/lib/export-set";
 
 export function SaveDesk({
@@ -19,16 +18,16 @@ export function SaveDesk({
   onWritten,
 }: {
   label: string;
-  files: NamedFile[];
+  files: ArchiveFiles;
   framed?: boolean;
   onWritten?: () => void;
 }) {
   const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [job, setJob] = useState<"folder" | "zip64" | "packing" | null>(null);
+  const busy = job !== null;
   const [archiveHref, setArchiveHref] = useState<string | null>(null);
   const [archiveName, setArchiveName] = useState("");
   const active = useRef<AbortController | null>(null);
-  const [streaming, setStreaming] = useState(false);
   const [canStream, setCanStream] = useState(false);
   useEffect(() => {
     setCanStream(!framed && "showSaveFilePicker" in window);
@@ -54,28 +53,29 @@ export function SaveDesk({
 
   async function chooseFolder() {
     if (files.length === 0 || busy) return;
-    setNote("");
-    let directory: Awaited<ReturnType<typeof pickDirectory>>;
+    const controller = new AbortController();
+    active.current = controller;
+    setJob("folder");
+    setNote("Choose a destination…");
+    let created = "";
     try {
-      directory = await pickDirectory();
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
-      setNote(error instanceof Error ? error.message : "Could not open a folder.");
-      return;
-    }
-    setBusy(true);
-    try {
+      const directory = await pickDirectory();
+      controller.signal.throwIfAborted();
       if (!directory.getDirectoryHandle) throw Error("Choose a folder that supports subfolders.");
       const name = "Vitrine-" + new Date().toISOString().replace(/[:.]/g,"-") + "-" + crypto.randomUUID().slice(0,8);
       const destination = await directory.getDirectoryHandle(name, {create:true});
-      await writeDirectory(destination, files, (done, total) => setNote(`Writing ${done} of ${total}`));
-      recordExport({title:label, format:"Folder", count:files.length, outcome:"written"});
+      created = name;
+      await writeDirectory(destination,files,(done,total)=>setNote(`Writing ${done} of ${total}`),controller.signal);
+      recordExport({ title:label,format:"Folder",count:files.length,outcome:"written" });
       onWritten?.();
       setNote(`Wrote ${files.length} files into ${name}, in scan order (with ComicInfo.xml + manifest.json).`);
     } catch (error) {
-      setNote(error instanceof Error ? error.message : "Could not write that folder.");
+      const stopped = controller.signal.aborted || (error instanceof DOMException && error.name==="AbortError");
+      const issue = stopped ? "Folder save cancelled." : error instanceof Error ? error.message : "Could not write that folder.";
+      setNote(issue + (created ? " Partial files may remain in " + created + "." : ""));
     } finally {
-      setBusy(false);
+      active.current = null;
+      setJob(null);
     }
   }
 
@@ -83,14 +83,14 @@ export function SaveDesk({
     if (!files.length || busy) return;
     const controller = new AbortController();
     active.current = controller;
-    setBusy(true);
-    setStreaming(true);
+    setJob("zip64");
     setNote("Choose a ZIP destination…");
     try {
       const picker = window as unknown as {
         showSaveFilePicker(options: {suggestedName:string}): Promise<FileSystemFileHandle>;
       };
       const handle = await picker.showSaveFilePicker({suggestedName:zipName});
+      setNote("Preparing ZIP64 · 0 of " + files.length);
       await streamZip64(files, () => handle.createWritable(), controller.signal,
         (done,total) => setNote("Writing ZIP64 · " + done + " of " + total));
       recordExport({title:label, format:"ZIP64", count:files.length, outcome:"written"});
@@ -102,17 +102,20 @@ export function SaveDesk({
       else setNote(error instanceof Error ? error.message : "Could not write ZIP64.");
     } finally {
       active.current = null;
-      setBusy(false);
-      setStreaming(false);
+      setJob(null);
     }
   }
 
   async function packArchive(kind: "zip" | "cbz") {
     if (files.length === 0 || busy) return;
-    setBusy(true);
+    setJob("packing");
     setNote(kind === "cbz" ? "Packing CBZ…" : "Packing the zip…");
     try {
-      const blob = kind === "cbz" ? await cbzStored(files) : await zipStored(files);
+      const controller = new AbortController();
+      active.current = controller;
+      const pack = kind === "cbz" ? cbzStored : zipStored;
+      const blob = await pack(files,controller.signal,(done,total)=>setNote(`Packing ${done} of ${total}`));
+      controller.signal.throwIfAborted();
       const href = URL.createObjectURL(blob);
       setArchiveHref((current) => {
         if (current) URL.revokeObjectURL(current);
@@ -125,9 +128,10 @@ export function SaveDesk({
           : "The zip is packed. Press Save zip. Then unzip it into a folder.",
       );
     } catch (error) {
-      setNote(error instanceof Error ? error.message : `Could not pack that ${kind}.`);
+      setNote(active.current?.signal.aborted ? "Packing cancelled." : error instanceof Error ? error.message : `Could not pack that ${kind}.`);
     } finally {
-      setBusy(false);
+      active.current = null;
+      setJob(null);
     }
   }
 
@@ -156,10 +160,12 @@ export function SaveDesk({
             Choose a folder
           </Button>
         )}
-        {canStream && (streaming ?
-          <Button tone="quiet" onClick={() => active.current?.abort()}>Cancel ZIP64</Button> :
+        {canStream && job !== "zip64" &&
           <Button tone="quiet" disabled={busy || !files.length} onClick={() => void saveLargeArchive()}>Stream ZIP64</Button>
-        )}
+        }
+        {job && <Button tone="quiet" onClick={() => active.current?.abort()}>
+          {job === "folder" ? "Cancel folder save" : job === "zip64" ? "Cancel ZIP64" : "Cancel packing"}
+        </Button>}
         {archiveHref ? (
           <a
             onClick={() => {

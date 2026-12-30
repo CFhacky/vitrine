@@ -89,3 +89,86 @@ test("propagate disk errors without reporting a closed file", async () => {
   );
   assert.equal(closed, false);
 });
+
+test("lazy archive preparation waits for the file, respects backpressure and restarts after cancellation", async () => {
+  const log: string[] = [];
+  const source = {
+    length: files.length,
+    async *produce() {
+      try {
+        for (const file of files) {
+          log.push(file.name);
+          yield file;
+        }
+      } finally {
+        log.push("returned");
+      }
+    },
+  };
+  const controller = new AbortController();
+  await assert.rejects(
+    streamZip64(
+      source,
+      async () => {
+        log.push("open");
+        return new WritableStream({
+          abort() {
+            log.push("abort");
+          },
+        });
+      },
+      controller.signal,
+      () => controller.abort(),
+    ),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(log, ["open", files[0].name, "returned", "abort"]);
+  log.length = 0;
+  await streamZip64(
+    source,
+    async () => new WritableStream(),
+    new AbortController().signal,
+    (done, total) => log.push(done + "/" + total),
+  );
+  assert.deepEqual(log, [
+    files[0].name,
+    "1/3",
+    files[1].name,
+    "2/3",
+    files[2].name,
+    "3/3",
+    "returned",
+  ]);
+});
+
+test("late duplicate paths, inventory changes and rendering failures abort a lazy destination", async () => {
+  for (const phase of ["too few", "too many", "duplicate", "render"]) {
+    let aborted = false;
+    const source = {
+      length: 2,
+      async *produce() {
+        yield files[0];
+        if (phase === "too few") return;
+        if (phase === "render") throw Error("Cannot render");
+        yield phase === "duplicate" ? files[0] : files[1];
+        if (phase === "too many") yield files[2];
+      },
+    };
+    await assert.rejects(
+      streamZip64(
+        source,
+        async () =>
+          new WritableStream({
+            close() {
+              assert.fail();
+            },
+            abort() {
+              aborted = true;
+            },
+          }),
+        new AbortController().signal,
+      ),
+    );
+    assert.equal(aborted, true);
+  }
+});

@@ -25,7 +25,7 @@ export function ReadLater(props: Props) {
   const [open, setOpen] = useState(false);
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
-      <Dialog.Trigger className="vs-trigger" aria-label="Read later" title="Read later">
+      <Dialog.Trigger data-library-anchor="read-later" className="vs-trigger" aria-label="Read later" title="Read later">
         <ListOrdered size={19} />
         <span>Read later</span>
       </Dialog.Trigger>

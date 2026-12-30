@@ -1,3 +1,4 @@
+import { checkedArchive, type ArchiveFiles } from "./stream-archive.ts";
 export type NamedFile = { name: string; blob: Blob };
 
 const EXT: Record<string, string> = {
@@ -59,17 +60,33 @@ function join(parts: Uint8Array[]): Uint8Array {
 }
 
 /** A stored (uncompressed) zip. Pictures are already compressed, so deflate would not help. */
-export async function zipStored(files: NamedFile[]): Promise<Blob> {
+export async function zipStored(
+  files: ArchiveFiles,
+  signal: AbortSignal = new AbortController().signal,
+  progress?: (done: number,total: number) => void,
+): Promise<Blob> {
   const encoder = new TextEncoder();
-  // Classic ZIP sentinel values require ZIP64. Reject before reading any image.
-  const length = files.reduce((n,f) => n + 76 + 2 * encoder.encode(f.name).length + f.blob.size,22);
-  if (files.length >= 65535 || length >= 0xffffffff || files.some(f => encoder.encode(f.name).length > 65535))
-    throw new Error("Archive exceeds classic ZIP limits. Save a folder or export smaller batches.");
+  const tooLarge = () => Error("Archive exceeds classic ZIP limits. Save a folder or export smaller batches.");
+  if (files.length >= 65535) throw tooLarge();
+  let length = 22;
+  function account(file: NamedFile) {
+    const pathLength = encoder.encode(file.name).length;
+    length += 76 + 2 * pathLength + file.blob.size;
+    if (length >= 0xffffffff || pathLength > 65535) throw tooLarge();
+  }
+  signal.throwIfAborted();
+  // Eager callers can reject oversized output before reading any image.
+  // Rendered images have no encoded size until their turn in the plan.
+  if (Array.isArray(files)) files.forEach(account);
+  const entries = Array.isArray(files) ? files : checkedArchive(files,signal);
   const locals: BlobPart[] = [];
   const centrals: Uint8Array[] = [];
   let offset = 0;
-  for (const file of files) {
+  for await (const file of entries) {
+    signal.throwIfAborted();
+    if (!Array.isArray(files)) account(file);
     const data = new Uint8Array(await file.blob.arrayBuffer());
+    signal.throwIfAborted();
     const name = encoder.encode(file.name);
     const crc = crc32(data);
     const local = join([
@@ -109,7 +126,9 @@ export async function zipStored(files: NamedFile[]): Promise<Blob> {
     offset += local.length + data.length;
     locals.push(new Uint8Array(local), file.blob);
     centrals.push(central);
+    progress?.(centrals.length, files.length);
   }
+  signal.throwIfAborted();
   const centralBytes = join(centrals);
   const end = join([
     u32(0x06054b50),
@@ -124,7 +143,7 @@ export async function zipStored(files: NamedFile[]): Promise<Blob> {
   return new Blob([...locals, new Uint8Array(centralBytes), new Uint8Array(end)], { type: "application/zip" });
 }
 
-type Writable = { write(data: Blob): Promise<void>; close(): Promise<void> };
+type Writable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?(reason: unknown): Promise<void> };
 type Directory = {
   getFileHandle(name: string, options: { create: boolean }): Promise<{ createWritable(): Promise<Writable> }>;
   getDirectoryHandle?(name: string, options: { create: boolean }): Promise<Directory>;
@@ -157,8 +176,12 @@ export function cbzDownloadName(label: string): string {
   return `${cleaned}.cbz`;
 }
 
-export async function cbzStored(files: NamedFile[]): Promise<Blob> {
-  const zip = await zipStored(files);
+export async function cbzStored(
+  files: ArchiveFiles,
+  signal?: AbortSignal,
+  progress?: (done: number,total: number) => void,
+): Promise<Blob> {
+  const zip = await zipStored(files,signal,progress);
   return zip.slice(0, zip.size, "application/vnd.comicbook+zip");
 }
 
@@ -185,26 +208,42 @@ async function placeFile(directory: Directory, name: string): Promise<{ createWr
 
 export async function writeDirectory(
   directory: Directory,
-  files: NamedFile[],
+  files: ArchiveFiles,
   onProgress?: (done: number, total: number) => void,
+  signal: AbortSignal = new AbortController().signal,
 ): Promise<void> {
-  let cursor = 0;
   let done = 0;
-  const lanes = Math.min(4, files.length);
-  const worker = async () => {
-    while (cursor < files.length) {
-      const file = files[cursor];
-      cursor += 1;
-      if (!file) continue;
-      const handle = await placeFile(directory, file.name);
-      const writable = await handle.createWritable();
+  const write = async (file: NamedFile) => {
+    signal.throwIfAborted();
+    const handle = await placeFile(directory,file.name);
+    const writable = await handle.createWritable();
+    try {
+      signal.throwIfAborted();
       await writable.write(file.blob);
+      signal.throwIfAborted();
       await writable.close();
-      done += 1;
-      onProgress?.(done, files.length);
+    } catch(error) {
+      await writable.abort?.(error).catch(()=>{});
+      throw error;
+    }
+    onProgress?.(++done,files.length);
+  };
+  if (!Array.isArray(files)) {
+    for await(const file of checkedArchive(files,signal)) await write(file);
+    return;
+  }
+  let cursor = 0;
+  let failed = false;
+  const worker = async () => {
+    try {
+      while (!failed && cursor < files.length) await write(files[cursor++]);
+    } catch (error) {
+      failed = true;
+      throw error;
     }
   };
-  await Promise.all(Array.from({ length: lanes }, () => worker()));
+  const results = await Promise.allSettled(Array.from({ length: Math.min(4,files.length) }, () => worker()));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 export async function deliverSet(

@@ -2,6 +2,19 @@
 
 Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and all live cabinets. Each implementation pass should start from the current remote head, identify overlapping work, make isolated changes, test them, and update this record with the evidence. Use npm run verify (Node 22.16 and Chrome). Never commit generated outputs, installed packages, test profiles or collection data. Keep failures actionable and distinguish an untested feature from a working one.
 
+## Release readiness on 2026-12-30
+
+**Development preview. No 1.0 candidate yet.** Keep every test on disposable profiles. Start the next pass by reproducing the WebKit readback failures below before enabling another platform. Recheck the GitHub branch head, any running job and local edits first.
+
+| Area | Demonstrated in isolation | Still required |
+| --- | --- | --- |
+| 0.2 | Partial chapter recovery, drift rejection, journal and process-crash tests | Authorized multi-host source validation, physical disk loss and power failure |
+| 0.3–0.4 | Edition links, smart collections, responsive reader, keyboard controls | Physical touch devices, screen readers and wider migration samples |
+| 0.5 | Reversible layouts, original-preserving publishing, ZIP64 and delta backups | Large illustrated workloads, removable media and independent reader compatibility |
+| 0.6 | Native catalog, watched-folder and browser transfer prototypes | Same-machine shell comparison, full native integration, drives, durable background work, notifications, installer, upgrades and rollback on Windows |
+| 0.7 | English page OCR, PDF text, tag navigation, suggested visual matches | Licensed multilingual material, automatic region accuracy and sustained indexing |
+| 1.0 | Automated accessibility and privacy checks, synthetic restart and migration fixtures | WebKit failures, manual accessibility, real-device performance, clean installation and rollback, independent release review |
+
 ## Working preview
 
 - Collection recovery records source inventories, retries specific gaps after restart and retains suspected credits for review. Original files are kept. Transactional stitches can be reversed. Backups include hashes, notes, volumes, settings, held pages and reading state.
@@ -150,3 +163,13 @@ From a5f8247, npm run verify passed 189 tests, TypeScript, production build and 
 
 - The isolated desktop prototype reconciles one nonrecursive input folder on startup and after file events. Tested an actual rename, concurrent rescan requests and changes while stopped. A bad image is reported separately. A missing source never deletes a managed copy. Reopening without the source permits offline reads of copied objects. Invalid catalogs and stale concurrent revisions are refused.
 - `node --experimental-strip-types scripts/book-browser.mjs --native` staged three synthetic source files on disk, removed the disposable input, reopened the catalog and transferred the latest pages through a verified Vitrine backup into a clean Chromium profile. Verified natural order, all three byte sequences and SHA-256 digests and first-page reader decode. Transfers are bounded to one series and 256 MiB. They assign new identifiers and exclude desktop version history. No desktop user interface, installer, notification service or physical drive testing yet.
+
+### Cross-browser checks, native binding and publishing, 2026-12-30
+
+From c2be466. Isolated fixtures only. No installer, release or deployment.
+
+- Run the book, metadata, ocr, text-search and visual scripts under scripts/ with the -browser.mjs suffix and VITRINE_BROWSER set to firefox or webkit. Firefox 157 passed all five. Firefox refuses intercepted navigation in offline mode, so the fixtures reject nonlocal requests at the route instead. Chromium-only touch and crash cases remain separate.
+- WebKit 27.2 passed visual ranking. Disposable persistent profiles enabled initial Blob writes that failed in ephemeral contexts. Reproduce OCR image readback failure after recognition and reload (NotFoundError), failed image decoding in search and linked edition comparison (EncodingError), and original PDF download timeout after deletion and Undo. Initial PDF rendering and a fresh backup transfer passed first. Investigate stored Blob lifetime. A simple standalone rewrite and reload succeeded, so the cause remains open.
+- Desktop catalog v2 binds the source tree and verifies current hashes before upgrading v1. Tested 500 files and 1,000 revisions. Missing legacy sources block migration. A changed drive identity needs explicit relinking. A waiting SQLite writer could publish stale files after source loss. Post-lock checks now reject changes. Seven forced-loss copy/reference scenarios committed no unintended rows. Complete unused objects can remain after interruption.
+- ZIP64 and folders prepare Studio pages on demand. Tested cancellation during rendering, preserving a prior ZIP64, partial folder warning after 13 files, CBZ cancellation and a fresh 17-file retry. In one 96-rotated-PNG Chromium comparison, the save dialog appeared in 56 ms versus 4919 ms before. Sampled peak process PSS fell from 634 to 526 MiB while total time increased from 6285 to 6976 ms. Both archives measured 80,888,421 bytes with CRCs and image hashes checked. Repeat with VITRINE_STUDIO_BENCH=96 and the library browser suite.
+- npm run verify passed 196 tests, TypeScript, production build and fourteen Chromium suites before the final native lock and reduced-motion changes. Rechecked TypeScript and 198 tests with the lock correction, plus the native transfer browser suite. One repeat timed out waiting for PDF cancellation, then passed on retry. Monitor that timing. Scoped ESLint and whitespace passed. The new accessibility fixture passed 23 states each on Chromium, Firefox and WebKit. Incomplete checks remain behind overlays. Manual screen-reader and physical-device coverage is outstanding. Repeat full verification at the next head.
