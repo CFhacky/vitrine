@@ -195,6 +195,27 @@ test("folder metadata, chapter labels and selection override automatic grouping"
   assert.equal((await planFolder(files, "library")).series.length, 2);
 });
 
+test("folder regrouping keeps excluded paths only for this picker", async () => {
+  const files = [
+    fileAt("Volumes/Volume 2/Chapter 1/1.png"),
+    fileAt("Volumes/Volume 1/Chapter 1/1.png"),
+  ];
+  const library = await planFolder(files, "library");
+  library.series[1].chapters[0].selected = false;
+  const series = await planFolder(files, "series", undefined, library);
+  assert.deepEqual(
+    series.series[0].chapters.map((chapter) => [chapter.path, chapter.selected]),
+    [
+      ["Volumes/Volume 1/Chapter 1", true],
+      ["Volumes/Volume 2/Chapter 1", false],
+    ],
+  );
+  assert.equal(folderSelection(series).count, 1);
+  const regrouped = await planFolder(files, "library", undefined, series);
+  assert.equal(folderSelection(regrouped).count, 1);
+  assert.equal(folderSelection(await planFolder(files, "library")).count, 2);
+});
+
 test("same file in same folder is skipped, changed copies are flagged", async () => {
   const [book] = await prepareFolder(
     await planFolder([fileAt("Title/page 1.png")]),

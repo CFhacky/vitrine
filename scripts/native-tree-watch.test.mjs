@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { watchFolder } from "../src/desktop/watch-folder.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -196,4 +198,79 @@ test("tree CLI counts the root and refuses an over-limit scan before publishing 
   }
   await rm(excess, { recursive: true });
   await observe(input, catalog, "copy", (scan) => scan(1, 0));
+});
+
+test("a nested watch cannot replace a newly queued copy with a reference", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-tree-queue-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const input = join(root, "private-input");
+  const catalog = join(root, "private-catalog");
+  const chapter = join(input, "Chapter");
+  await mkdir(chapter, { recursive: true });
+  await mkdir(catalog);
+  const pages = ["Chapter/1.png", "Chapter/2.png"];
+  for (const [i, name] of pages.entries()) await writeFile(join(input, name), fixturePng(i));
+  const db = await openLocalLibrary(catalog, input);
+  let watcher, id;
+  // Admit the chapter on another connection after the watch enumerated
+  // the folders but before the first reference is ready to publish.
+  const original = fs.open;
+  const hook = t.mock.method(fs, "open", async (...args) => {
+    if (!id && String(args[0]).endsWith("1.png")) {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+      id = await db.queueCopy(pages);
+    }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const errors = [],
+      reports = [];
+    watcher = await watchFolder(
+      catalog,
+      input,
+      "reference",
+      (row) => reports.push(row),
+      (error) => errors.push(error),
+      { existingOnly: true, tree: true },
+    );
+    await watcher.rescan();
+    assert.ok(id);
+    assert.deepEqual(db.list(), []);
+    assert.deepEqual(reports, []);
+    assert.match(errors[0].message, /pending copies/i);
+    await watcher.close();
+    for (const action of ["watch-tree-reference", "watch-tree-copy"]) {
+      const result = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", command, action, input, catalog],
+        {
+          env: { ...process.env, NODE_NO_WARNINGS: "1" },
+          encoding: "utf8",
+          timeout: 30000,
+          killSignal: "SIGKILL",
+        },
+      );
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.doesNotMatch(result.stdout + result.stderr, /private-|\.png|\.sqlite/i);
+      assert.deepEqual(JSON.parse(result.stdout), {
+        state: "blocked",
+        pendingJobs: 1,
+        pendingPages: 2,
+      });
+    }
+    assert.equal(await db.resumeCopy(id), 2);
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.deepEqual(
+      db.list().map((row) => row.mode),
+      ["copy", "copy"],
+    );
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    await watcher?.close();
+    db.close();
+  }
 });

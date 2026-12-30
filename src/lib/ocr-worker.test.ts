@@ -168,17 +168,20 @@ test("chapter workers reject overlapping calls and ignore the previous page's la
     return worker as unknown as Worker;
   });
   const signal = new AbortController().signal;
-  const run = () => session.recognize(input, signal, assert.fail);
+  const loading = "Loading local English model";
+  const messages: string[] = [];
+  const run = () => session.recognize(input, signal, message => messages.push(message), loading);
   const first = run();
   await assert.rejects(run(), /already running/);
   assert.equal((await first).text, "recognize-0");
-  await assert.rejects(session.recognize({ ...input, code: "fra" }, signal, assert.fail), /language changed/);
+  await assert.rejects(session.recognize({ ...input, code: "fra" }, signal, assert.fail, loading), /language changed/);
   for (let i = 1; i < 8; i++) assert.equal((await run()).text, "recognize-" + i);
   assert.equal(starts, 1);
   assert.equal(stopped, 1);
   assert.deepEqual(sent, [...actions, ...Array(7).fill("recognize")]);
   assert.equal((await run()).text, "recognize-0");
   assert.equal(starts, 2);
+  assert.deepEqual(messages, [loading, ...Array(7).fill("Recognizing text"), loading]);
   session.close();
   session.close();
   await assert.rejects(run(), { name: "AbortError" });
@@ -191,8 +194,27 @@ test("closing a chapter retires a stalled worker and settles its active page", a
     postMessage() {},
     terminate() { retired++; },
   }) as unknown as Worker);
-  const result = session.recognize(input, new AbortController().signal, assert.fail);
+  const result = session.recognize(input, new AbortController().signal, () => {}, "Loading local English model");
   session.close();
   await assert.rejects(result, { name: "AbortError" });
   assert.equal(retired, 1);
+});
+
+test("cancelling the chapter model notice prevents startup and leaves the session retryable", async () => {
+  let starts = 0;
+  const session = createChapterWorker(() => {
+    starts++;
+    throw Error("Unexpected worker startup.");
+  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const loading = "Loading local Spanish model";
+    const result = session.recognize({ ...input, code: "spa" }, controller.signal, message => {
+      assert.equal(message, loading);
+      controller.abort();
+    }, loading);
+    await assert.rejects(result, { name: "AbortError" });
+  }
+  assert.equal(starts, 0);
+  session.close();
 });

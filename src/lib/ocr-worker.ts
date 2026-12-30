@@ -44,13 +44,17 @@ export function createChapterWorker(start: () => Worker) {
       lifetime.abort();
       release();
     },
-    async recognize(input: Input, signal: AbortSignal, progress: (message: string) => void) {
+    async recognize(input: Input, signal: AbortSignal, progress: (message: string) => void, loading: string) {
       if (busy) throw Error("Recognition is already running.");
       if (language && language !== input.code) throw Error("OCR language changed.");
       const stop = AbortSignal.any([signal, lifetime.signal]);
       stop.throwIfAborted();
       busy = true;
       try {
+        // The worker owns the loaded model until cancellation or rotation.
+        // A progress subscriber may stop the chapter before startup.
+        progress(worker ? "Recognizing text" : loading);
+        stop.throwIfAborted();
         language = input.code;
         worker ??= start();
         const result = await processImage(worker, input, stop, progress, count);

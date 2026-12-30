@@ -12,6 +12,7 @@ import {
   pinCatalog,
   selectionPaths,
   verifyRecoverySnapshot,
+  WatchQueueBusy,
 } from "../src/desktop/local-library.ts";
 import { runQueuedCopies } from "../src/desktop/copy-worker.ts";
 import { storageFailure } from "../src/desktop/storage-failure.ts";
@@ -381,6 +382,11 @@ async function watch(input, directory) {
     );
     const failure = await complete.promise;
     if (failure) throw failure;
+  } catch (error) {
+    if (!(error instanceof WatchQueueBusy)) throw error;
+    const { pendingJobs, pendingPages } = error;
+    output({ state: "blocked", pendingJobs, pendingPages });
+    throw new Guidance(error.message);
   } finally {
     await watcher?.close();
     signal.removeEventListener("abort", stop);

@@ -33,16 +33,19 @@ export async function exerciseSeries(page, load, count) {
         shelfId: "unsorted", order: i + 1,
       });
       const start = performance.now();
-      await recognizePage(piece, new AbortController().signal, () => {}, undefined, window.chapter);
+      const progress = [];
+      await recognizePage(piece, new AbortController().signal, message => progress.push(message), undefined, window.chapter);
       const saved = getCabinetSnapshot().pieces.find((row) => row.id === piece.id);
       return {
         id: piece.id, digest: piece.sourceDigest, phrase,
-        actual: saved.pageText.boxes.map((box) => box.text).join(" "),
+        actual: saved.pageText.boxes.map((box) => box.text).join(" "), progress,
         ms: Math.round(performance.now() - start), workers: window.workerCounts,
       };
     }, i);
     assert.equal(result.workers.live, batch && (i + 1) % 8 ? 1 : 0);
     assert.equal(result.actual, result.phrase);
+    assert.equal(result.progress.includes("Loading local English model"), !batch || i % 8 === 0,
+      "Chapter loading notice must match worker startup on page " + (i + 1));
     times.push(result.ms);
     expected.set(result.id, result);
   }

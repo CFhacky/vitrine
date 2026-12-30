@@ -123,7 +123,7 @@ export function FolderImport({
       const files = Array.isArray(source)
         ? source
         : await (await import("@/lib/archive-selection")).archiveFiles(source, abort.signal);
-      const next = await planFolder(files, mode, abort.signal);
+      const next = await planFolder(files, mode, abort.signal, mode ? plan : null);
       if (!abort.signal.aborted) {
         selection.current = files;
         setPlan(next);

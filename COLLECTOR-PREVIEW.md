@@ -331,6 +331,8 @@ node --experimental-strip-types scripts/native-import.mjs watch-copy Scans Trial
 node --experimental-strip-types scripts/native-import.mjs watch-reference Scans Links
 ```
 
+If a copy request is waiting at startup or arrives during a scan, the watcher stops with a `blocked` report showing `pendingJobs` and `pendingPages`. Resume the copies before restarting the watch.
+
 The ordinary watcher checks the top level on startup and after local file events settle. Subfolders are included only during the initial import. Watch up to 4,096 supported images. The report counts saved revisions, missing names and failed images. Removing an input file leaves the earlier record intact. A reference watch keeps existing managed copies of unchanged images. A changed input becomes a new revision in the selected mode. If a drive disconnects, reconnect it and restart the command. Stop the watch before making a separate snapshot or transfer.
 
 For nested chapter folders, opt in with `watch-tree-copy Scans Trial` or `watch-tree-reference Scans Links` in the same command. Start with a staged, fully resumed catalog or an initialized reference catalog. Use a dedicated input folder. All visible subfolders are in scope, including chapters added later. File events trigger a new scan after a quiet period. Restart after an outage to reconcile changes that the operating system missed.

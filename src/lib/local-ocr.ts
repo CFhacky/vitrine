@@ -129,7 +129,8 @@ export async function recognizePage(
     stop.throwIfAborted();
     const bytes = new Uint8Array(await png.arrayBuffer());
     stop.throwIfAborted();
-    progress("Loading local " + label + " model");
+    const loading = "Loading local " + label + " model";
+    if (!chapter) progress(loading);
     stop.throwIfAborted();
     selected = data ? URL.createObjectURL(data) : undefined;
     // Vite hashes the single English asset. Put the filename appended by
@@ -143,7 +144,7 @@ export async function recognizePage(
       image: bytes,
     };
     const result = chapter
-      ? await chapter.recognize(input, stop, progress)
+      ? await chapter.recognize(input, stop, progress, loading)
       : await recognizeInWorker(startWorker(), input, stop, progress);
     const boxes: TextBox[] = [];
     for (const block of result.blocks ?? [])

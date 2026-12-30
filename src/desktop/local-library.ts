@@ -29,6 +29,17 @@ import { ignoreObserverRejection } from "./observer.ts";
 import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
 
+export class WatchQueueBusy extends Error {
+  readonly pendingJobs: number;
+  readonly pendingPages: number;
+
+  constructor(pendingJobs: number, pendingPages: number) {
+    super("Finish pending copies before watching.");
+    this.pendingJobs = pendingJobs;
+    this.pendingPages = pendingPages;
+  }
+}
+
 type Mode = "copy" | "reference";
 type Entry = {
   name: string;
@@ -703,6 +714,12 @@ export async function openLocalLibrary(
       }
       return pending;
     }
+    function checkWatchQueue() {
+      const jobs = pendingCopies();
+      if (!jobs.length) return;
+      checkInventoryRoots();
+      throw new WatchQueueBusy(jobs.length, jobs.reduce((n, row) => n + Number(row.pages), 0));
+    }
     // The scan happens outside SQLite's write lock. Check file identities
     // and the source root just before committing either a job or a batch.
     function checkSourceSnapshot(source: string, scanned: Map<string, Stats>) {
@@ -933,6 +950,9 @@ export async function openLocalLibrary(
         queued?.pollStop?.();
         signal?.throwIfAborted();
         checkBinding(db, key);
+        // Another host can enqueue pages after a watch scan starts. Check
+        // under the write lock before a new revision can invalidate the job.
+        if (request === "watch") checkWatchQueue();
         // A cancelled or competing worker cannot publish stale results.
         queued?.checkPlan();
         if (queued && cancelCopy(queued.id) !== names.length)
@@ -1203,6 +1223,7 @@ export async function openLocalLibrary(
       read,
       queueCopy,
       pendingCopies,
+      checkWatchQueue,
       hasPendingCopy,
       cancelCopy,
       resumeCopy,

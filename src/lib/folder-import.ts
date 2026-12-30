@@ -61,6 +61,7 @@ export async function planFolder(
   files: FolderFile[],
   mode?: FolderPlan["layout"],
   signal?: AbortSignal,
+  previous: FolderPlan | null = null,
 ): Promise<FolderPlan> {
   signal?.throwIfAborted();
   if (files.length > MAX_ENTRIES) throw Error("Select a smaller folder with at most 4,096 files.");
@@ -104,6 +105,13 @@ export async function planFolder(
     throw Error(
       "No supported images. Choose a folder with JPEG, PNG, WebP, GIF, BMP or AVIF pages.",
     );
+  // Regrouping can change series names and duplicate chapter labels.
+  // The normalized directory path stays unique within the same picker.
+  const excluded = new Set(
+    previous?.series.flatMap(({ chapters }) =>
+      chapters.filter((chapter) => !chapter.selected).map((chapter) => chapter.path),
+    ),
+  );
   const dirs = [...byFolder.keys()].sort(compare);
   const looksLibrary = dirs.every((dir) => {
     const parts = dir.split("/");
@@ -141,7 +149,7 @@ export async function planFolder(
       files: ordered,
       label,
       artist: meta?.artist ?? "",
-      selected: true,
+      selected: !excluded.has(dir),
     });
     groups.set(seriesKey, group);
   }

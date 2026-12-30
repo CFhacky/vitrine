@@ -3,7 +3,7 @@ import { ignoreObserverRejection } from "./observer.ts";
 import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { openLocalLibrary } from "./local-library.ts";
+import { openLocalLibrary, WatchQueueBusy } from "./local-library.ts";
 
 export type ScanResult = { saved: number; missing: string[]; failed: string[] };
 
@@ -77,6 +77,7 @@ export async function watchFolder(
         .map((file) => file.name)
         .sort();
       if (files.length > 4096) throw Error("Watch a folder containing at most 4,096 images.");
+      db.checkWatchQueue();
       const names = new Set(files);
       const missing = db
         .list()
@@ -92,7 +93,7 @@ export async function watchFolder(
           signal.throwIfAborted();
           // A catalog or volume failure affects the scan. Repeating it for
           // every file can block on the same SQLite lock thousands of times.
-          if (storageFailure(error)) throw error;
+          if (error instanceof WatchQueueBusy || storageFailure(error)) throw error;
           failed.push(name);
         }
       }
@@ -117,8 +118,7 @@ export async function watchFolder(
     return running;
   }
   try {
-    if (options.existingOnly && db.pendingCopies().length)
-      throw Error("Finish pending copies before watching.");
+    if (options.existingOnly) db.checkWatchQueue();
     const watcher = watch(approved, changed);
     watcher.on("error", unavailable);
     let closing: Promise<void> | undefined;
@@ -134,8 +134,9 @@ export async function watchFolder(
         return closing;
       },
     };
-  } catch {
+  } catch (error) {
     db.close();
+    if (error instanceof WatchQueueBusy) throw error;
     throwSourceUnavailable();
   }
 }
