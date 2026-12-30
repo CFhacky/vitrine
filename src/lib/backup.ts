@@ -1,4 +1,4 @@
-import { readPart } from "./read-part.ts";
+import { readBlob, readPart } from "./read-part.ts";
 import { detachStoredBlobs } from "./page-digest.ts";
 import { uniqueJsonNames } from "./backup-json.ts";
 import { validateBackupPreferences } from "./backup-preferences.ts";
@@ -47,7 +47,7 @@ function track(options: BackupOptions, phase: BackupProgress["phase"], total: nu
 
 async function sum(blob: Blob | ArrayBuffer, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const input = blob instanceof Blob ? await blob.arrayBuffer() : blob;
+  const input = blob instanceof Blob ? await readBlob(blob, signal) : blob;
   signal?.throwIfAborted();
   const bytes = await crypto.subtle.digest("SHA-256", input);
   signal?.throwIfAborted();
@@ -201,7 +201,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     if (value && typeof value === "object" && Object.hasOwn(value, "imagePart")) invalid();
     return value;
   });
-  const base = full ? await verifyBase(full, new Set(), options) : undefined;
+  const base = full ? await verifyBase(full, options) : undefined;
   const images: Part[] = [];
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
@@ -214,7 +214,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     // Detachment reads the source before sum() can check a deferred stop.
     options.signal?.throwIfAborted();
     if (!part.size) throw Error("Cannot back up an empty image.");
-    const bytes = owned && !hashes.has(part) ? await part.arrayBuffer() : undefined;
+    const bytes = owned && !hashes.has(part) ? await readBlob(part, options.signal) : undefined;
     const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
     hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };
@@ -258,11 +258,7 @@ const verifiedParts = new WeakMap<Blob, Map<string, WeakRef<Blob>>>();
 
 export async function inspectBackup(file: Blob, full?: Blob, options: BackupOptions = {}) {
   const index = await readIndex(file, !!full, options.signal);
-  const needed = new Set<string>();
-  if (full) {
-    for (const part of index.images) if (part?.fromBase === true) needed.add(part.hash);
-  }
-  const base = full ? await verifyBase(full, needed, options) : undefined;
+  const base = full ? await verifyBase(full, options, index) : undefined;
   const { data, integrity, byHash } = await unpack(file, index, options, base);
   if (!base && typeof WeakRef !== "undefined") {
     const parts = new Map<string, WeakRef<Blob>>();
@@ -359,15 +355,31 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
 
 type Index = Awaited<ReturnType<typeof readIndex>>;
 
-// A base is always verified in full, including records and deleted pages.
+// A compatible base is always verified in full, including records and deleted pages.
 // Only the selected delta's references need detached bytes. Encoding needs
 // just the digest and part sizes; discard the base metadata after validation.
-async function verifyBase(
-  file: Blob,
-  retain: Set<string>,
-  options: BackupOptions,
-): Promise<FullBackup> {
+async function verifyBase(file: Blob, options: BackupOptions, delta?: Index): Promise<FullBackup> {
   const index = await readIndex(file, false, options.signal);
+  const retain = new Set<string>();
+  // Decline an incompatible pair from its checked indexes before reading
+  // gigabytes of images. A matching pair still needs every payload verified.
+  if (delta) {
+    if (delta.required !== index.digest) {
+      // Preserve the specific settings diagnostic when a damaged notebook
+      // or other preference is the reason this full file no longer matches.
+      validateBackupPreferences(parseBackup(index.json)?.preferences);
+      throw Error(
+        "This incremental backup needs a different full backup. Verify the matching full file first.",
+      );
+    }
+    const sizes = new Map<string, number>();
+    for (const part of index.images) sizes.set(part.hash, part.size);
+    for (const part of delta.images) {
+      if (!part.fromBase) continue;
+      if (sizes.get(part.hash) !== part.size) invalid();
+      retain.add(part.hash);
+    }
+  }
   const { byHash } = await unpack(file, index, options, undefined, retain);
   return { digest: index.digest, byHash };
 }
@@ -380,11 +392,7 @@ async function unpack(
   retain?: Set<string>,
 ) {
   let { offset } = index;
-  const { required, images, json } = index;
-  if (base && required !== base.digest)
-    throw Error(
-      "This incremental backup needs a different full backup. Verify the matching full file first.",
-    );
+  const { images, json } = index;
   const blobs: Blob[] = [];
   const byHash = new Map<string, Blob>();
   const hashes = new Map<Blob, string>();

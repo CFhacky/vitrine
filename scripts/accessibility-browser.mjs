@@ -530,7 +530,22 @@ async function run() {
   await p.waitForFunction(() => document.activeElement?.classList.contains("vr-stage"));
   await p.setViewportSize({ width: 1280, height: 844 });
   await audit("Reader desktop");
+  // Narrowing the viewport hides the toolbar zoom buttons. Continue
+  // through settings without the keyboard user having to find them again.
+  await button(p, "Zoom in").press("Enter");
   await p.setViewportSize({ width: 320, height: 700 });
+  await p.locator(".vr header .vr-zoom").waitFor({ state: "detached" });
+  await focused("Reading settings");
+  await p.keyboard.press("Enter");
+  const compactSettings = p.getByRole("dialog", { name: "Reading settings" });
+  await button(compactSettings, "Reset zoom · 125%").press("Enter");
+  await p.setViewportSize({ width: 1280, height: 844 });
+  await p.locator(".vr header .vr-zoom").waitFor();
+  await focused("Reset zoom · 100%");
+  await p.keyboard.press("Escape");
+  await compactSettings.waitFor({ state: "hidden" });
+  await p.setViewportSize({ width: 320, height: 700 });
+  console.log("PASS reader keyboard zoom across compact and wide toolbars.");
   await modal("Reading settings", "Reading settings");
   await button(p, "Reading settings").press("Enter");
   const options = p.getByRole("dialog", { name: "Reading settings" });

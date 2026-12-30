@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
+import { pageFile, parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
 
 test("a chapter title becomes the series, and the number stays a number", () => {
   assert.equal(seriesTitle("Record of Ragnarok Chapter 10"), "Record of Ragnarok");
@@ -152,5 +152,13 @@ test("reusing parsed sources preserves each page's host and title correction", (
   for (const page of pages) {
     const chapter = series?.chapters.find(item => item.pieces.some(p => p.id === page.id));
     assert.equal(chapter?.track, storedChapterId(page));
+  }
+});
+
+test("archive sorting keeps long chapters in reading order without renaming short ones", () => {
+  assert.equal(pageFile(0, "image/jpeg", 999), "001.jpg");
+  for (const count of [1000, 10001]) {
+    const paths = Array.from({ length: count }, (_, index) => pageFile(index, "image/png", count));
+    assert.deepEqual(paths, [...paths].sort());
   }
 });

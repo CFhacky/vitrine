@@ -143,6 +143,10 @@ try {
       }
     });
   }
+  if (process.argv.includes("--long-chapter")) {
+    const { longChapter } = await import("./long-chapter.mjs");
+    await longChapter(await freshCabinet());
+  }
   if (process.env.VITRINE_SPLIT_BENCH) {
     const { splitStudy } = await import("./split-study.mjs");
     const count = Number(process.env.VITRINE_SPLIT_BENCH);

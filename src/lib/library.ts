@@ -283,8 +283,8 @@ export function safeSegment(value: string): string {
   return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
 }
 
-export function pageFile(index: number, mime: string): string {
-  return `${String(index + 1).padStart(3, "0")}.${extensionFor(mime)}`;
+export function pageFile(index: number, mime: string, pageCount = 0): string {
+  return `${String(index + 1).padStart(Math.max(3, String(pageCount).length), "0")}.${extensionFor(mime)}`;
 }
 
 export function archivePath(series: string, chapter: string, file: string): string {

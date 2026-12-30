@@ -1067,3 +1067,34 @@ test("a missing or malformed delta base ID never reads the selected base", async
     assert.equal(reads, 0);
   }
 });
+
+test("incompatible full and delta indexes fail before touching either payload", async () => {
+  const full = await encodeBackup(source);
+  const next = structuredClone(source);
+  next.pages[0].blob = new Blob(["changed"]);
+  const delta = await encodeBackup(next, full);
+  const other = await encodeBackup({ ...source, preferences: {} });
+  const size = new DataView(await delta.slice(0, 4).arrayBuffer()).getUint32(0);
+  const raw = await delta.slice(68, 68 + size).text();
+  let payloadBytes = 0;
+  class Observed extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      const part = super.slice(start, end, type);
+      if (start && start > 68) payloadBytes += part.size;
+      return part;
+    }
+  }
+  const selected = new Observed([delta]);
+  await assert.rejects(inspectBackup(selected, new Observed([other])), /different full/);
+  assert.equal(payloadBytes, 0);
+  for (const change of [{ hash: "0".repeat(64) }, { size: 99 }]) {
+    const index = JSON.parse(raw);
+    Object.assign(index.images.at(-1), change);
+    const invalid = archive(Buffer.from(JSON.stringify(index)), delta.slice(68 + size));
+    await assert.rejects(inspectBackup(new Observed([invalid]), new Observed([full])), /Invalid/);
+    assert.equal(payloadBytes, 0);
+  }
+  const result = await inspectBackup(selected, new Observed([full]));
+  assert.equal(await result.data.pages[0].blob.text(), "changed");
+  assert.equal(payloadBytes, 6 + 8 + 6 + 7);
+});

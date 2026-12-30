@@ -3,13 +3,15 @@
 // in-memory blobs and server-side verification on their existing path.
 export function readPart(file: Blob, part: Blob, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  if (
-    !signal ||
-    typeof FileReader === "undefined" ||
-    typeof File === "undefined" ||
-    !(file instanceof File)
-  )
-    return part.arrayBuffer();
+  if (typeof File === "undefined" || !(file instanceof File)) return part.arrayBuffer();
+  return readBlob(part, signal);
+}
+
+// The browser can also back an IndexedDB Blob with disk storage. Use this
+// explicitly for cabinet export so Stop works during an original image read.
+export function readBlob(part: Blob, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  if (!signal || typeof FileReader === "undefined") return part.arrayBuffer();
   return new Promise<ArrayBuffer>((resolve, reject) => {
     const reader = new FileReader();
     const stop = () => {

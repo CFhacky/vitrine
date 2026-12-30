@@ -79,9 +79,12 @@ const errors = [];
 // --queue-only omits the separate CDP renderer crash / restart suite.
 const focusOnly = process.argv.includes("--queue-focus");
 const queueOnly = process.argv.includes("--queue-only");
-const browser = await launchFixtureBrowser();
+// --restart-only --repair-inventory isolates persistent-profile recovery
+// from the separate queue tests, including in Firefox and WebKit.
+const restartOnly = process.argv.includes("--restart-only");
+if (restartOnly && (focusOnly || queueOnly)) throw Error("Conflicting queue test selections");
 const gate = Promise.withResolvers();
-async function run() {
+async function run(browser) {
   if (!focusOnly) await queuePressure(browser, bundle, job(1), submit);
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
@@ -339,11 +342,14 @@ async function run() {
     "PASS Stop cancels a stalled parallel chapter request even when the provider stays pending.",
   );
 }
-try {
-  await run();
-} finally {
-  gate.resolve();
-  await browser.close();
+if (!restartOnly) {
+  const browser = await launchFixtureBrowser();
+  try {
+    await run(browser);
+  } finally {
+    gate.resolve();
+    await browser.close();
+  }
 }
 
 if (!queueOnly && !focusOnly)

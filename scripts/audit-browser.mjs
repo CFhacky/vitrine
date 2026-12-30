@@ -495,26 +495,15 @@ async function run() {
   async function stallRead(page, kind, start) {
     await page.evaluate(kind => {
       delete window.releaseRead;
-      window.selectedFile = kind === "header";
-      if (window.selectedFile) {
-        const start = FileReader.prototype.readAsArrayBuffer;
-        FileReader.prototype.readAsArrayBuffer = function (blob) {
-          if (blob.size !== 4) return start.call(this, blob);
-          FileReader.prototype.readAsArrayBuffer = start;
-          window.releaseRead = () => new Promise(resolve => {
-            this.addEventListener("loadend", () => resolve(), { once: true });
-            start.call(this, blob);
-          });
-        };
-        return;
-      }
-      const read = Blob.prototype.arrayBuffer;
-      Blob.prototype.arrayBuffer = async function () {
-        if (this.type === "image/png") {
-          Blob.prototype.arrayBuffer = read;
-          await new Promise(resolve => { window.releaseRead = resolve; });
-        }
-        return read.call(this);
+      const start = FileReader.prototype.readAsArrayBuffer;
+      FileReader.prototype.readAsArrayBuffer = function (blob) {
+        if (kind === "header" ? blob.size !== 4 : blob.type !== "image/png")
+          return start.call(this, blob);
+        FileReader.prototype.readAsArrayBuffer = start;
+        window.releaseRead = () => new Promise(resolve => {
+          this.addEventListener("loadend", () => resolve(), { once: true });
+          start.call(this, blob);
+        });
       };
     }, kind);
     await start();
@@ -524,7 +513,7 @@ async function run() {
     await button(page, "Stop backup").press("Enter");
     // A delayed file must not keep the dialog busy or restore stale state
     // when the underlying read eventually completes.
-    if (await page.evaluate(() => window.selectedFile)) await waitMessage(page, "Backup cancelled.");
+    await waitMessage(page, "Backup cancelled.");
     await page.evaluate(() => window.releaseRead());
     await waitMessage(page, "Backup cancelled.");
     await button(page, "Stop backup").waitFor({ state: "hidden" });
@@ -542,7 +531,7 @@ async function run() {
   await download.saveAs(path);
   p.off("download", received);
   assert.equal(downloads.length, 1);
-  console.log("PASS cancelled backup creation without download or cabinet changes, then retried.");
+  console.log("PASS stopped a stalled original read before release without download or cabinet changes, then retried.");
   const restored=await freshCabinet();
   await button(restored,"Cabinet backup").click();
   await restored.locator("input[accept='.vitrine']").setInputFiles(path);

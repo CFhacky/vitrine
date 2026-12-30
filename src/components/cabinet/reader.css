@@ -9,7 +9,9 @@ body:has(.vr) { overflow:hidden; }
 .vr svg { width:20px; height:20px; stroke-width:1.65; }
 .vr input { accent-color:#e88956; min-width:0; }
 .vr input[type=range] { flex:1; height:40px; margin:0 .6rem; }
-.vr output { font-size:.9rem; font-variant-numeric:tabular-nums; }
+/* Give the slider a usable track even when a long spread counter wraps. */
+.vr footer input[type=range] { min-width:72px; margin-inline:clamp(4px, 1.2vw, .6rem); }
+.vr output { font-size:.9rem; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; line-height:1.2; }
 .vr footer[data-rtl=true], .vr-pages[data-rtl=true] { flex-direction:row-reverse; }
 .vr-options { position:absolute; z-index:11; top:calc(48px + env(safe-area-inset-top)); right:1rem; background:#242628; border:1px solid #414346; box-shadow:0 12px 36px #0006; padding:1rem; width:min(20rem, 100% - 2rem); max-height:calc(100% - 65px); overflow:auto; }
 .vr-options strong { font:1.5rem var(--font-display); }
@@ -58,9 +60,6 @@ body:has(.vr) { overflow:hidden; }
 .vr .vr-zoom button:not([aria-disabled=true]):hover { color:#ffb87f; }
 .vr-options-zoom { display:flex; flex-wrap:wrap; margin-top:.65rem; align-items:center; justify-content:space-between; }
 .vr-stage { overflow-anchor:none; }
-@media(max-width:700px) {
-  .vr header .vr-zoom { display:none; }
-}
 
 .vn-unlinked { overflow-wrap:anywhere; border-block:1px solid var(--color-line); }
 .vn-unlinked summary { cursor:pointer; padding-block:12px; }

@@ -1516,7 +1516,11 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       const number = chapter ? chapter.number : chapterNumber(source, ordered[0]?.title ?? "");
       const release = chapterLabel("", chapter?.label) ?? chapterLabel(source, ordered[0]?.title) ?? "Section " + (sequence + 1);
       sequence++;
-      const folder = (assembly ? String(sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, release);
+      const folder = (assembly ? String(sequence).padStart(Math.max(4, String(groups.size).length), "0") + "-" : "") + chapterFolder(number, release);
+      // Use a consistent width for readers that sort filenames as strings.
+      const sheetCount = ordered.length - (chapter?.spreads?.length ?? 0)
+        + Number(sequence === 1 && !!matter?.front.trim())
+        + Number(sequence === groups.size && !!matter?.back.trim());
       const manifestPages: ManifestPage[] = [];
       async function* addTextPage(side: "front" | "back") {
         const text = matter?.[side].trim();
@@ -1524,7 +1528,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
         const blob = await createMatterPage(text);
         signal?.throwIfAborted();
         const index = manifestPages.length;
-        const file = archivePath(series, folder, pageFile(index, blob.type));
+        const file = archivePath(series, folder, pageFile(index, blob.type, sheetCount));
         manifestPages.push({
           index:index+1, file, title:side === "front" ? "Front matter" : "Back matter",
           width:MATTER_WIDTH, height:MATTER_HEIGHT, mime:blob.type, bytes:blob.size,
@@ -1543,7 +1547,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
           const joined = await renderSpread(chapter, spread, readBlob);
           signal?.throwIfAborted();
           const { blob, width, height } = joined;
-          const file = archivePath(series, folder, pageFile(index, blob.type));
+          const file = archivePath(series, folder, pageFile(index, blob.type, sheetCount));
           manifestPages.push({
             index:index+1, file, title:"Spread " + (index+1), width, height, mime:blob.type, bytes:blob.size,
             sha256:await pageDigest(blob), sourceUrl:"", spread:joined.spread,
@@ -1558,7 +1562,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
         const derived = rotation || crop ? await editedStill(original, rotation, crop) : undefined;
         const blob = derived?.blob ?? original;
         const mime = derived?.blob.type ?? piece.mime;
-        const relPath = archivePath(series, folder, pageFile(index, mime));
+        const relPath = archivePath(series, folder, pageFile(index, mime, sheetCount));
         signal?.throwIfAborted();
         // Keep classic downloads available in non-secure browser contexts.
         const sha256 = globalThis.crypto?.subtle ? await pageDigest(blob) : "";

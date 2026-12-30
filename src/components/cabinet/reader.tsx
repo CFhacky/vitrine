@@ -69,6 +69,23 @@ export function ReadView({
   const [settings, setSettings] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   const layout = useRef<HTMLSelectElement>(null);
+  const settingsTrigger = useRef<HTMLButtonElement>(null);
+  const [headerZoom, setHeaderZoom] = useState(false);
+
+  // Move focus before removing the wide toolbar. CSS display:none alone
+  // leaves keyboard users on the body after rotating the device.
+  useLayoutEffect(() => {
+    const compact = window.matchMedia("(max-width: 700px)");
+    const update = () => {
+      if (compact.matches && document.activeElement?.closest(".vr header .vr-zoom")) {
+        settingsTrigger.current?.focus({ preventScroll: true });
+      }
+      setHeaderZoom(!compact.matches);
+    };
+    update();
+    compact.addEventListener("change", update);
+    return () => compact.removeEventListener("change", update);
+  }, []);
   const trimSlider = useRef<HTMLInputElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
   const scrollCursor = useRef<string | null>(null);
@@ -237,7 +254,7 @@ export function ReadView({
         <h2>{seriesName && <small>{listPosition && "Read later · " + listPosition + " · "}{seriesName}</small>}{chapterLabel}
           {trim > 0 && <small>Trimmed {trim}% per edge</small>}
         </h2>
-        {zoomButtons}
+        {headerZoom && zoomButtons}
         <button onClick={toggleBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
         </button>
@@ -246,7 +263,7 @@ export function ReadView({
           onJump={jumpToPage}/>
         <TextSearch current={current} onJump={jumpToPage}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
-        <Dialog.Trigger title="Reading settings" aria-label="Reading settings"><Settings2 /></Dialog.Trigger>
+        <Dialog.Trigger ref={settingsTrigger} title="Reading settings" aria-label="Reading settings"><Settings2 /></Dialog.Trigger>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
       </header>}
       <Dialog.Overlay className="absolute inset-0 z-10" />

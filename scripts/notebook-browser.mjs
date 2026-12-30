@@ -18,7 +18,8 @@ const runList = process.argv.includes("--read-later");
 const runNotes = process.argv.includes("--notes");
 const largeHistory = process.argv.includes("--progress");
 const forced = process.argv.includes("--forced-colors");
-const full = !runList && !runNotes && !largeHistory && !forced;
+const longSpread = process.argv.includes("--long-spread");
+const full = !runList && !runNotes && !largeHistory && !forced && !longSpread;
 let browser;
 try {
   await writeFile(
@@ -101,7 +102,7 @@ try {
   }
   const button = (page, name) =>
     page.getByRole("button", { name, exact: true });
-  const seed = (page, pairs = false) => page.evaluate(async (pairs) => {
+  const seed = (page, pairs = false, count = 0) => page.evaluate(async ({pairs, count}) => {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
@@ -112,11 +113,11 @@ try {
       canvas.width = 240;
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
-      const names = pairs ? ['Twin panels'] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const names = count ? ["Collected edition"] : pairs ? ['Twin panels'] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
-        for (let n = 1; n <= (pairs ? 1 : 8); n++)
-          for (let j = 1; j <= (pairs ? 4 : 6); j++) {
+        for (let n = 1; n <= (pairs || count ? 1 : 8); n++)
+          for (let j = 1; j <= (count || (pairs ? 4 : 6)); j++) {
             if (pairs) { canvas.width = 480; canvas.height = j % 2 ? 480 : 240; }
             const id = [s, n, j].join("-");
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
@@ -165,8 +166,9 @@ try {
     } finally {
       db.close();
     }
-  }, pairs);
+  }, {pairs, count});
   const fixture = { freshCabinet, button, seed, errors };
+  if (full || longSpread) await checkLongSpread(fixture);
   if (full || forced) await checkForcedColors(fixture);
   if (largeHistory) await checkProgress(fixture);
   if (full || runNotes) await checkNotes(fixture);
@@ -178,6 +180,42 @@ try {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// A three-digit spread can collapse the page slider even when the footer
+// itself fits the viewport. Check the actual keyboard target in both directions.
+async function checkLongSpread({ freshCabinet, button, seed, errors }) {
+  const p = await freshCabinet({ viewport: { width: 320, height: 480 } });
+  await seed(p, false, 124);
+  await p.reload();
+  await button(p, "Start reading").press("Enter");
+  const slider = p.getByRole("slider", { name: "Page", exact: true });
+  await p.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  for (const direction of ["ltr", "rtl"]) {
+    await button(p, "Reading settings").press("Enter");
+    await p.getByLabel("Layout").selectOption("spread");
+    await p.getByLabel("Cover alone").uncheck();
+    await p.getByLabel("Direction").selectOption(direction);
+    await button(p, "Done").press("Enter");
+    await slider.press("End");
+    assert.equal(await p.locator(".vr output").textContent(), "123–124 of 124");
+    for (const width of [320, 568]) {
+      await p.setViewportSize({ width, height: 240 });
+      const size = await slider.evaluate(el => ({
+        width: el.clientWidth,
+        overflow: el.parentElement.scrollWidth - el.parentElement.clientWidth,
+        focused: el === document.activeElement,
+      }));
+      assert(size.width >= 64, direction + " page slider width " + size.width);
+      assert.equal(size.overflow, 0);
+      assert(size.focused);
+    }
+    await slider.press("Home");
+    assert.equal(await p.locator(".vr output").textContent(), "1–2 of 124");
+  }
+  assert.deepEqual(errors, []);
+  await p.context().close();
+  console.log("PASS keyboard slider in 124-page spreads at 200% text, both directions.");
 }
 
 // Chromium emulates the light and dark forced palettes. Use real joined pages

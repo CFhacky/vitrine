@@ -7,7 +7,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 import { fallbackProbe } from "./queue-fallback.mjs";
 
 export async function partialChapterRestart(bundle, queue, submit) {
@@ -25,6 +25,10 @@ export async function partialChapterRestart(bundle, queue, submit) {
 }
 
 async function restart(bundle, queue, submit, drift, mode = "crash") {
+  const channel = process.env.VITRINE_BROWSER || "chrome";
+  const engine = channel === "firefox" ? firefox : channel === "webkit" ? webkit : chromium;
+  if (mode === "crash" && drift !== "repair" && engine !== chromium)
+    throw Error("Renderer crash checks require Chromium. Use --repair-inventory or --versionchange.");
   const versionchange = mode === "versionchange";
   const repair = drift === "repair";
   let interrupted;
@@ -98,8 +102,8 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
     await once(server, "listening");
     const origin = "http://127.0.0.1:" + server.address().port;
     async function launch() {
-      context = await chromium.launchPersistentContext(profile, {
-        channel: process.env.VITRINE_BROWSER || "chrome",
+      context = await engine.launchPersistentContext(profile, {
+        channel: engine === chromium ? channel : undefined,
         serviceWorkers: "block",
       });
       context.setDefaultTimeout(15000);
@@ -320,14 +324,20 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
       await after.tab.getByRole("button", { name: "Resume queue" }).click();
       await after.tab.waitForFunction(() => !!window.resumeDiscovery);
       const refused = async (message) => {
+        // Each conflict must emit its own refusal. A matching notice
+        // from an earlier click must not satisfy a later assertion.
+        const count = await reviewer.evaluate(() => window.vitrine.notices().length);
         await restore.click();
-        await reviewer.waitForFunction(
-          (text) =>
+        const next = await reviewer.waitForFunction(
+          (start) =>
             window.vitrine
               .notices()
-              .some((value) => typeof value === "string" && value.includes(text)),
-          message,
+              .slice(start)
+              .find((value) => typeof value === "string"),
+          count,
         );
+        const notice = await next.jsonValue();
+        assert.ok(notice.includes(message), `Expected "${message}", got "${notice}"`);
       };
       await refused("Another tab is importing");
       await after.tab.evaluate(() => window.resumeDiscovery());
@@ -343,23 +353,29 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
         (await stored(reviewer)).quarantine.map((row) => row.id),
         ["hold"],
       );
-      // A newer notebook link can occupy an alias of this held join.
-      // Keep both records until the conflicting link is removed.
-      const edit = (unlink) =>
-        after.tab.evaluate(async (unlink) => {
-          const api = window.vitrine;
-          const joined = (await api.readRawCabinet()).pages.find((p) => p.id === "joined");
-          await api.changePageLink(joined, "retired-page", unlink);
-        }, unlink);
-      await edit(false);
-      await refused("page ID is already in use");
-      const conflict = await stored(reviewer);
-      assert.deepEqual(
-        conflict.quarantine.map((row) => row.id),
-        ["hold"],
-      );
-      assert.deepEqual(conflict.saved, actual.saved);
-      await edit(true);
+      // A newer notebook link can claim the nested original, a previous
+      // join or a manually relinked alias. Keep both owners unchanged.
+      const edit = (id, unlink) =>
+        after.tab.evaluate(
+          async ({ id, unlink }) => {
+            const api = window.vitrine;
+            const joined = (await api.readRawCabinet()).pages.find((p) => p.id === "joined");
+            await api.changePageLink(joined, id, unlink);
+          },
+          { id, unlink },
+        );
+      for (const id of ["first", "retired-join", "retired-page"]) {
+        await edit(id, false);
+        await refused("page ID is already in use");
+        const conflict = await stored(reviewer);
+        assert.deepEqual(
+          conflict.quarantine.map((row) => row.id),
+          ["hold"],
+        );
+        assert.deepEqual(conflict.saved, actual.saved);
+        // Unlink fails if the rejected transaction lost the peer's edit.
+        await edit(id, true);
+      }
       await restore.click();
       await held.waitFor({ state: "hidden" });
       const final = await audit();
@@ -374,7 +390,7 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
       assert.deepEqual((await stored(final.tab)).quarantine, []);
       assert.deepEqual(errors, []);
       console.log(
-        "PASS reimport and peer link conflicts kept the held page. Retry preserved its original and both aliases once after restart.",
+        "PASS reimport and three peer link conflicts kept the held page. Retry preserved its original and both aliases once after restart.",
       );
       return;
     }
