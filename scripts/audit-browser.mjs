@@ -1,6 +1,7 @@
 // Run from the repository root after npm ci: node scripts/audit-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
 import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -278,6 +279,32 @@ try {
   await download.saveAs(path);
   const restored=await freshCabinet();
   await button(restored,"Cabinet backup").click();
+  await restored.locator("input[accept='.vitrine']").setInputFiles(path);
+  await waitMessage(restored,"Verified 2 pages");
+  // Valid transport checksums alone cannot establish that a journal is safe to
+  // render. A malformed selection must also revoke the previous Restore action.
+  const json = JSON.stringify({
+    shelves: [{ id: "unsorted", name: "Unsorted", createdAt: 0 }],
+    pages: [], preferences: {},
+    journal: {
+      jobs: [{
+        url: "https://example.org/chapter-1/", shelfId: "unsorted", label: { invalid: true },
+        expected: [], missing: [], state: "pending", reason: "Interrupted",
+      }],
+      quarantine: [],
+    },
+  });
+  const index = Buffer.from(JSON.stringify({ format: "vitrine-1", images: [], json }));
+  const size = Buffer.alloc(4);
+  size.writeUInt32BE(index.length);
+  await restored.locator("input[accept='.vitrine']").setInputFiles({
+    name: "malformed.vitrine", mimeType: "application/octet-stream",
+    buffer: Buffer.concat([size, Buffer.from(createHash("sha256").update(index).digest("hex")), index]),
+  });
+  await waitMessage(restored, /verified 0 pages|invalid|malformed/i);
+  assert.equal(await button(restored, "Restore into empty cabinet").count(), 0);
+  assert.deepEqual(await snapshot(restored), []);
+  console.log("PASS checksummed malformed journal rejected and previous Restore action removed.");
   await restored.locator("input[accept='.vitrine']").setInputFiles(path);
   await waitMessage(restored,"Verified 2 pages");
   await button(restored,"Restore into empty cabinet").click();

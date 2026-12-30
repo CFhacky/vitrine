@@ -21,6 +21,10 @@
 .vs-source, .vs-entry { width:100%; border-bottom:1px solid var(--color-line); text-align:left; padding:.35rem 0; }
 .vs-list :is(span,div) { flex:1; overflow-wrap:anywhere; }
 .vs-list button:hover:enabled { background:var(--color-raised); color:var(--color-brass); }
+.vs-source { position:relative; padding-block:0; }
+.vs-source button { display:flex; flex:1; align-items:center; gap:.5rem; text-align:left; }
+.vs-source button::after { content:""; position:absolute; inset:0; }
+.vs-source:has(button:focus-visible) { outline:2px solid var(--color-brass); outline-offset:-2px; }
 .vs-entry img { width:36px; height:50px; object-fit:cover; }
 .vs-entry small { display:block; }
 .vs-entry button, .vs-delete, .vs-window header button { display:grid; place-items:center; }
@@ -52,7 +56,7 @@
 .vs-grid button:hover, .vs-grid button[aria-pressed=true] { border-color:var(--color-brass); }
 .vs-grid button[aria-pressed=true] strong { background:var(--color-brass); color:var(--color-on-accent); }
 .vs-grid strong { min-width:1.6rem; padding-inline:.15rem; }
-.vs-grid small { font-size:.78rem; }
+.vs-grid small { grid-column:1/-1; font-size:.78rem; overflow-wrap:anywhere; }
 .vs-grid :is(img,span,.vs-cropped) { grid-column:1/-1; width:100%; aspect-ratio:3/4; object-fit:contain; }
 .vs-tools, .vs-tools label { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
 .vs-tools label { margin-left:auto; }

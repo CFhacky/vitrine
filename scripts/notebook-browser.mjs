@@ -166,7 +166,7 @@ try {
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
   const zoomCheck = async (percent) => {
-    assert.equal(await button(p, "Reset zoom").textContent(), percent + "%");
+    assert.equal(await button(p, /^Reset zoom · [0-9]+%$/).textContent(), percent + "%");
     assert.equal(await p.locator(".vr-tools").first().evaluate(el=>el.scrollWidth <= el.clientWidth), true);
     const metrics = await p.locator(".vr-stage").evaluate(el => ({
       overflow: el.scrollWidth > el.clientWidth,
@@ -183,7 +183,7 @@ try {
   await button(p, "Zoom out").click();
   await zoomCheck(100);
   await button(p, "Zoom in").click();
-  await button(p, "Reset zoom").click();
+  await button(p, /^Reset zoom · [0-9]+%$/).click();
   await zoomCheck(100);
   await button(p, "Done").click();
   await p.setViewportSize({ width:1280, height:844 });
@@ -203,7 +203,7 @@ try {
   await button(p,"Zoom in").click();
   await zoomCheck(125);
   assert.equal(await p.locator(".vr-pages img").count(),2);
-  await button(p,"Reset zoom").click();
+  await button(p,/^Reset zoom · [0-9]+%$/).click();
   await button(p,"Previous page").click();
   await button(p,"Reading settings").click();
   await p.getByLabel("Layout").selectOption("scroll");
@@ -212,7 +212,7 @@ try {
   await button(p,"Zoom in").click();
   await zoomCheck(150);
   assert.equal(await p.locator(".vr-pages img").count(),6);
-  await button(p,"Reset zoom").click();
+  await button(p,/^Reset zoom · [0-9]+%$/).click();
   await button(p,"Reading settings").click();
   await p.getByLabel("Layout").selectOption("single");
   await button(p, "Done").click();
@@ -566,7 +566,7 @@ try {
   await phone.touchscreen.tap(345,400);
   assert.equal(await counter(),"4–5 of 6");
   await press("Reading settings");
-  await press("Reset zoom");
+  await press(/^Reset zoom · [0-9]+%$/);
   await phone.getByLabel("Layout").selectOption("single");
   await phone.getByLabel("Fit").selectOption("height");
   await press("Done");

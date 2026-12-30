@@ -1,6 +1,6 @@
 import type { StudioChapter as Chapter } from "@/lib/studio";
 import { outputPages } from "@/lib/volume-spreads";
-import { MARGINS_MM, printPlacement, type PrintPreset } from "@/lib/print-layout";
+import { MARGINS_MM, PAPERS, GUTTERS, printPlacement, type PrintPreset } from "@/lib/print-layout";
 
 function printEstimate(chapters: Chapter[], print: PrintPreset) {
   let min = Infinity;
@@ -32,17 +32,20 @@ export function PrintSettings({
           <select
             value={print?.paper ?? "image"}
             onChange={(e) => {
-              const paper = e.target.value;
+              const paper = e.target.value as PrintPreset["paper"];
               onChange(
-                paper === "A4" || paper === "Letter"
+                Object.hasOwn(PAPERS, paper)
                   ? { orientation: "portrait", marginMm: 10, ...print, paper }
                   : undefined,
               );
             }}
           >
             <option value="image">Image size · 1 pt per pixel</option>
-            <option value="A4">A4 · 210 × 297 mm</option>
-            <option value="Letter">US Letter · 8½ × 11 in</option>
+            {Object.entries(PAPERS).map(([key, name]) => (
+              <option key={key} value={key}>
+                {name}
+              </option>
+            ))}
           </select>
         </label>
         {print && (
@@ -78,9 +81,59 @@ export function PrintSettings({
                 <option value="auto">Match each image</option>
               </select>
             </label>
+            <label>
+              Duplex binding
+              <select
+                value={print.binding?.side ?? "none"}
+                onChange={(e) => {
+                  const side = e.target.value;
+                  onChange({
+                    ...print,
+                    binding:
+                      side === "left" || side === "right"
+                        ? { side, extraMm: print.binding?.extraMm ?? 10 }
+                        : undefined,
+                  });
+                }}
+              >
+                <option value="none">No gutter</option>
+                <option value="left">Left on first page</option>
+                <option value="right">Right on first page</option>
+              </select>
+            </label>
+            {print.binding && (
+              <label>
+                Extra inner margin
+                <select
+                  value={print.binding.extraMm}
+                  onChange={(e) => {
+                    if (print.binding)
+                      onChange({
+                        ...print,
+                        binding: {
+                          ...print.binding,
+                          extraMm: Number(e.target.value) as (typeof GUTTERS)[number],
+                        },
+                      });
+                  }}
+                >
+                  {GUTTERS.map((mm) => (
+                    <option key={mm} value={mm}>
+                      {mm} mm
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </>
         )}
       </div>
+      {print?.binding && (
+        <p>
+          Inner margins alternate from the first PDF page, including any front text. Use a fixed
+          orientation for duplex printing.
+        </p>
+      )}
       {print && <p>Each page fits without cropping. {printEstimate(chapters, print)}</p>}
     </section>
   );

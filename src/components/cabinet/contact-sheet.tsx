@@ -201,15 +201,6 @@ function PageEditor({ source, chapter, available, project, apply }: Props) {
               key={id}
               ref={id === selected ? selectedButton : undefined}
               aria-pressed={id === selected}
-              aria-label={
-                "Page " +
-                (start + i + 1) +
-                ", " +
-                origin(id).toLowerCase() +
-                (angle ? ", rotated " + angle + " degrees" : "") +
-                (crop ? ", cropped" : "") +
-                (side ? ", " + side + " side" : "")
-              }
               onClick={() => select(id)}
             >
               {url && crop ? (
@@ -240,10 +231,11 @@ function PageEditor({ source, chapter, available, project, apply }: Props) {
               ) : (
                 <span>Unavailable</span>
               )}
-              <strong>{start + i + 1}</strong>
               <small>
-                {side ? side + " · " : ""}
-                {origin(id)}
+                <strong>Page {start + i + 1}</strong>, {origin(id).toLowerCase()}
+                {angle ? ", rotated " + angle + " degrees" : ""}
+                {crop ? ", cropped" : ""}
+                {side ? ", " + side + " side" : ""}
               </small>
             </button>
           );

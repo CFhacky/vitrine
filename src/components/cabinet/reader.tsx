@@ -232,7 +232,7 @@ export function ReadView({
     <div className="vr-zoom" role="group" aria-label="Page zoom">
       <button type="button" aria-label="Zoom out" aria-keyshortcuts="-" title="Zoom out (-)"
         disabled={zoom === 100} onClick={() => magnify(zoom - 25)}><Minus /></button>
-      <button type="button" aria-label="Reset zoom" aria-keyshortcuts="0" title="Reset zoom (0)"
+      <button type="button" aria-label={"Reset zoom · " + zoom + "%"} aria-keyshortcuts="0" title="Reset zoom (0)"
         onClick={() => magnify(100)}><span aria-live="polite">{zoom}%</span></button>
       <button type="button" aria-label="Zoom in" aria-keyshortcuts="= Plus" title="Zoom in (+)"
         disabled={zoom === 400} onClick={() => magnify(zoom + 25)}><Plus /></button>

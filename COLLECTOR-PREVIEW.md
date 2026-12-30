@@ -115,3 +115,7 @@ If a source changes its page count or ordering during recovery, Vitrine keeps th
 ## Large archives
 
 Choose **Large ZIP** for a single-volume unencrypted ZIP or CBZ up to 8 GiB including ZIP64. The directory must fit in 8 MiB with at most 4,096 entries. Choose chapters totalling up to 256 MiB per import. Deselect all, tick the chapters you want, check their order and preview a page. Reopen the same file to import another batch using the same title. A single chapter over the batch limit must be split first. Only selected images are checked. A successful partial import does not verify the rest of the archive.
+
+## Print checks
+
+In Studio choose **Check pages** to review colour, transparency, low contrast and possible blank sheets. Inspect the original before changing the assembly. For duplex printing, choose the binding side and extra inner margin. Check the first two sheets in the exported PDF to confirm the alternating gutter. The browser preview has no desktop installer or automatic folder monitoring.

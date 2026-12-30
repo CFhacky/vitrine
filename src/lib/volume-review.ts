@@ -1,3 +1,4 @@
+import { sampleOriginal, type PageProfile } from "./page-profile.ts";
 import type { StudioChapter } from "./studio.ts";
 import { spreadLookup, spreadSize } from "./volume-spreads.ts";
 import { outputSize } from "./page-rotation.ts";
@@ -9,6 +10,7 @@ type Finding = {
   page: number;
   section: number;
   position: number;
+  originalProfile?: PageProfile;
   width?: number;
   height?: number;
   ppi?: number;
@@ -23,7 +25,13 @@ async function decode(blob: Blob) {
   if (header && header.width * header.height > 48_000_000) return null;
   const image = await createImageBitmap(blob);
   try {
-    return { width: image.width, height: image.height };
+    let profile: PageProfile | undefined;
+    try {
+      profile = sampleOriginal(image);
+    } catch {
+      // A failed canvas sample must not imply that the original is corrupt.
+    }
+    return { width: image.width, height: image.height, profile };
   } finally {
     image.close();
   }
@@ -48,7 +56,9 @@ export async function reviewVolume({
   original: (id: string) => { blob: Blob | null; digest?: string };
   signal: AbortSignal;
   progress: (count: number) => void;
-  dimensions?: (blob: Blob) => Promise<{ width: number; height: number } | null>;
+  dimensions?: (
+    blob: Blob,
+  ) => Promise<{ width: number; height: number; profile?: PageProfile } | null>;
 }) {
   const rows: Finding[] = [];
   const seen = new Map<string, number>();
@@ -95,6 +105,15 @@ export async function reviewVolume({
           const size = await dimensions(blob);
           if (!size) row.issues.push("Over 48 megapixels. Decode skipped.");
           else {
+            if (size.profile) {
+              row.originalProfile = size.profile;
+              if (size.profile.tone !== "varied")
+                row.issues.push(
+                  "Original looks " + size.profile.tone + ". Check details before printing.",
+                );
+              if (size.profile.transparent)
+                row.issues.push("Original includes transparency. Review against white paper.");
+            }
             const crop = chapter.crops?.get(piece.id);
             const output = outputSize(size, chapter.rotations?.get(piece.id), crop);
             if (!output) row.issues.push("The crop no longer fits the original.");
@@ -129,8 +148,15 @@ export async function reviewVolume({
       paper: print.paper,
       orientation: print.orientation,
       marginMm: print.marginMm,
+      binding: print.binding && { side: print.binding.side, extraMm: print.binding.extraMm },
       minimumPpi,
     }),
+    originals: {
+      colour: rows.filter((row) => row.originalProfile?.palette === "colour").length,
+      limitedColour: rows.filter((row) => row.originalProfile?.palette === "limited colour").length,
+      monochrome: rows.filter((row) => row.originalProfile?.palette === "monochrome").length,
+      unsampled: rows.filter((row) => !row.originalProfile).length,
+    },
     total: rows.length,
     flagged: rows.filter((row) => row.issues.length).length,
     unverified: rows.filter((row) => row.checksum === "no baseline" || row.checksum === "unchecked")

@@ -1,0 +1,238 @@
+// Run from the repository root after npm ci: node scripts/accessibility-browser.mjs
+// Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+import { createRequire } from "node:module";
+import { strict as assert } from "node:assert";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import tailwind from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { build } from "vite";
+
+const axePath =
+  process.env.VITRINE_AXE_PATH || createRequire(import.meta.url).resolve("axe-core/axe.min.js");
+const root = fileURLToPath(new URL("../", import.meta.url));
+const dir = await mkdtemp(join(root, ".accessibility-test-"));
+const origin = "https://vitrine.test";
+let browser;
+try {
+  await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
+  await writeFile(
+    join(dir, "index.html"),
+    '<!doctype html><html lang="en"><title>Vitrine</title><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div><script type="module" src="./entry.tsx"></script>',
+  );
+  await writeFile(
+    join(dir, "entry.tsx"),
+    `
+    import "../src/styles.css";
+    import {createRoot} from "react-dom/client";
+    import {CabinetApp} from "../src/components/cabinet/app";
+    createRoot(document.getElementById("root")!).render(<CabinetApp/>);
+  `,
+  );
+  await writeFile(
+    join(dir, "source.ts"),
+    `
+    export const gatherPage = async () => { throw new Error("Offline library test"); };
+  `,
+  );
+  await build({
+    root,
+    build: {
+      outDir: join(dir, "dist"),
+      rollupOptions: { input: join(dir, "index.html") },
+    },
+    logLevel: "error",
+    configFile: false,
+    plugins: [tailwind(), react()],
+    resolve: {
+      alias: {
+        "@/lib/gather.functions": join(dir, "source.ts"),
+        "@": join(root, "src"),
+      },
+    },
+  });
+  browser = await chromium.launch({
+    channel: process.env.VITRINE_BROWSER || "chrome",
+    headless: true,
+  });
+  const errors = [];
+  async function freshCabinet() {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 844 },
+      reducedMotion: "reduce",
+      offline: true,
+      serviceWorkers: "block",
+    });
+    page.setDefaultTimeout(10000);
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (
+        url.origin !== origin ||
+        !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
+      )
+        return route.abort();
+      return route.fulfill({
+        path: join(
+          dir,
+          "dist",
+          url.pathname === "/" ? join(basename(dir), "index.html") : url.pathname,
+        ),
+      });
+    });
+    await page.goto(origin);
+    await page.waitForSelector('button[aria-label="Cabinet backup"]:enabled');
+    return page;
+  }
+  const button = (page, name) => page.getByRole("button", { name, exact: true });
+  let p = await freshCabinet();
+  const violations = [];
+  async function audit(screen) {
+    if (!(await p.evaluate(() => Boolean(window.axe)))) await p.addScriptTag({ path: axePath });
+    const result = await p.evaluate(async () => {
+      await Promise.allSettled(
+        document
+          .getAnimations()
+          .filter((animation) => animation.effect.getTiming().iterations !== Infinity)
+          .map((animation) => animation.finished),
+      );
+      const outcome = await window.axe.run(document);
+      return {
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        passes: outcome.passes.length,
+        incomplete: outcome.incomplete.map((row) => row.id),
+        failures: outcome.violations.map((rule) => ({
+          rule: rule.id,
+          count: rule.nodes.length,
+          html: rule.nodes[0].html.slice(0, 144),
+          reason: rule.nodes[0].failureSummary?.slice(0, 260),
+        })),
+      };
+    });
+    if (result.failures.length) console.error(screen, JSON.stringify(result.failures));
+    console.log(
+      screen,
+      result.passes,
+      "passed. Needs review",
+      result.incomplete.join(", ") || "none",
+    );
+    if (result.overflow || result.failures.length) violations.push(screen);
+  }
+  await audit("Empty");
+  const [chooser] = await Promise.all([p.waitForEvent("filechooser"), button(p, "Files").click()]);
+  assert(chooser.isMultiple());
+  await chooser.setFiles([]);
+  await p.context().close();
+  p = await freshCabinet();
+  await p.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("vitrine");
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 240;
+      canvas.height = 360;
+      const ctx = canvas.getContext("2d");
+      const names = ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const rows = [];
+      for (let s = 1; s <= names.length; s++) {
+        for (let n = 1; n <= 2; n++)
+          for (let j = 1; j <= 6; j++) {
+            const id = [s, n, j].join("-");
+            ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
+            ctx.fillRect(0, 0, 240, 360);
+            ctx.fillStyle = "white";
+            ctx.font = "16px serif";
+            ctx.fillText(id, 20, 55);
+            const blob = await new Promise((r) => canvas.toBlob(r));
+            rows.push({
+              id,
+              shelfId: "s" + s,
+              title: "Chapter " + n + " image " + j,
+              artist: "",
+              notes: "",
+              tags: [],
+              sourcePage: "https://example.org/comic/book" + s + "-chapter-" + n + "/",
+              imageUrl: "https://example.org/" + s + "/" + n + "/" + j + ".png",
+              host: "example.org",
+              width: 240,
+              height: 360,
+              mime: "image/png",
+              bytes: blob.size,
+              blob,
+              order: 100000 * n + j,
+              savedAt: n * 100 + j,
+            });
+          }
+      }
+      const t = db.transaction(["shelves", "pieces"], "readwrite");
+      names.forEach((name, index) =>
+        t.objectStore("shelves").put({ id: "s" + (index + 1), name, createdAt: index + 1 }),
+      );
+      rows.forEach((row) => t.objectStore("pieces").put(row));
+      await new Promise((resolve, reject) => {
+        t.oncomplete = resolve;
+        t.onabort = () => reject(t.error);
+      });
+    } finally {
+      db.close();
+    }
+  });
+  await p.reload();
+  await p.locator(".vt-volume").first().waitFor();
+  assert.equal(await p.locator(".vt-volume").count(), 3);
+
+  async function modal(name) {
+    await button(p, name).click();
+    await p.getByRole("dialog").waitFor();
+    await audit(name);
+    await p.keyboard.press("Escape");
+    await p.getByRole("dialog").waitFor({ state: "hidden" });
+  }
+  for (const theme of ["midnight", "mono", "archive"]) {
+    await p.getByLabel("Appearance").selectOption(theme);
+    await audit("Gallery " + theme);
+  }
+  await p.setViewportSize({ width: 320, height: 700 });
+  await audit("Gallery mobile");
+  for (const name of ["Keys", "Cabinet backup", "Read later"]) await modal(name);
+  await button(p, "Studio").click();
+  await audit("Studio");
+  await button(p, "Add Chapter 1").click();
+  await audit("Populated Studio");
+  await button(p, "Arrange pages in Chapter 1").click();
+  await button(p, "Page 3, original 3").click();
+  await audit("Page order");
+  await button(p, "Apply order").click();
+  p.once("dialog", (dialog) => dialog.accept());
+  await button(p, "Close Studio").click();
+  await p.getByRole("dialog").waitFor({ state: "hidden" });
+  await p.locator(".vt-volume").first().click();
+  await audit("Series");
+  await modal("Series details");
+  await p.getByRole("button", { name: /Chapter 1 6 pages/ }).click();
+  await audit("Chapter pages");
+  await button(p, "All series").click();
+  await button(p, "Start reading").click();
+  await audit("Reader");
+  await p.setViewportSize({ width: 1280, height: 844 });
+  await audit("Reader desktop");
+  await p.setViewportSize({ width: 320, height: 700 });
+  await button(p, "Reading settings").click();
+  await audit("Settings");
+  await button(p, "Done").click();
+  for (const name of ["Notebook", "Search page text", "Inspect"]) await modal(name);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(violations, []);
+  console.log("PASS axe accessibility scans and horizontal overflow checks in offline Chromium.");
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}

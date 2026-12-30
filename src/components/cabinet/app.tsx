@@ -1522,7 +1522,8 @@ function ReadyCabinet() {
         if (a.seriesName !== b.seriesName) return a.seriesName.localeCompare(b.seriesName);
         return 0;
       });
-    if (chosen.length === 0 || makingPdf || !allowPartialExport(chosen)) return;
+    const sources = volume ? [...chosen, ...volume.chapters.flatMap(ch => ch.pieces)] : chosen;
+    if (chosen.length === 0 || makingPdf || !allowPartialExport(sources)) return;
     setMakingPdf(true);
     const options: PdfOptions | undefined =
       quality === "balanced"
@@ -1537,8 +1538,13 @@ function ReadyCabinet() {
     const spreads = spreadLookup(volume?.chapters ?? []);
     const rotations = new Map(volume?.chapters.flatMap(ch => [...(ch.rotations ?? [])]));
     const crops = new Map(volume?.chapters.flatMap(ch => [...(ch.crops ?? [])]));
-    const loadPages = async (chapters: typeof chosen) => {
-      const pages: { bytes: Uint8Array; mime: string; chapter?: string }[] = [];
+    async function* textPage(text?: string) {
+      if (!text?.trim()) return;
+      const blob = await createMatterPage(text.trim());
+      yield { mime:blob.type, bytes:new Uint8Array(await blob.arrayBuffer()) };
+    }
+    async function* loadPages(chapters: typeof chosen, matter?: Matter) {
+      yield* textPage(matter?.front);
       for (const item of chapters) {
         for (const piece of item.pieces) {
           if (spreads.ends.has(piece.id)) continue;
@@ -1549,31 +1555,25 @@ function ReadyCabinet() {
           const spread = spreads.starts.get(piece.id);
           const blob = spread ? (await renderSpread(item, spread, pieceBlob)).blob :
             angle || crop ? (await editedStill(original, angle, crop)).blob : original;
-          pages.push({
+          yield {
             chapter: piece === item.pieces[0] ? item.label : undefined,
             bytes: new Uint8Array(await blob.arrayBuffer()),
             mime: blob.type || piece.mime || "image/jpeg",
-          });
+          };
         }
       }
-      return pages;
-    };
+      yield* textPage(matter?.back);
+    }
 
     try {
       if (mode === "combined") {
-        const pages = await loadPages(chosen);
-        if (pages.length === 0) {
+        const count = chosen.reduce((n,ch) => n + ch.pieces.length, 0) - spreads.ends.size;
+        if (!count) {
           toast.message("Selected chapters have no stored pages.");
           return;
         }
-        for (const side of ["front","back"] as const) {
-          const text = volume?.matter?.[side].trim();
-          if (!text) continue;
-          const blob = await createMatterPage(text);
-          const page = { mime:blob.type, bytes:new Uint8Array(await blob.arrayBuffer()) };
-          if (side === "front") pages.unshift(page);
-          else pages.push(page);
-        }
+        const pages = loadPages(chosen,volume?.matter);
+        const total = count + Number(!!volume?.matter?.front.trim()) + Number(!!volume?.matter?.back.trim());
         const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title: volume?.title ?? chosen[0]?.seriesName});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
@@ -1582,15 +1582,15 @@ function ReadyCabinet() {
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
         const outcome = await savePdfBlob(pdf, fileName);
-        recordExport({title:volume?.title ?? fileName, format:"PDF", count:pages.length, outcome});
-        toast.success(`Requested save of ${pages.length} pages to ${fileName}.`);
+        recordExport({title:volume?.title ?? fileName, format:"PDF", count:total, outcome});
+        toast.success(`Requested save of ${total} pages to ${fileName}.`);
       } else {
         const chunkSize = mode === "per-chapter" ? 1 : 10;
         const files: NamedFile[] = [];
         for (let i = 0; i < chosen.length; i += chunkSize) {
           const slice = chosen.slice(i, i + chunkSize);
-          const pages = await loadPages(slice);
-          if (pages.length === 0) continue;
+          if (!slice.some(ch => ch.pieces.length)) continue;
+          const pages = loadPages(slice);
           const pdf = await chapterPdf(pages, undefined, {...options, title: volume?.title ?? chosen[0]?.seriesName});
           const first = slice[0]?.number;
           const last = slice.at(-1)?.number;
@@ -2182,10 +2182,11 @@ function ReadyCabinet() {
               </div>
               <input
                 ref={fileRef}
+                hidden
+                aria-label="Import local files"
                 type="file"
                 accept=".cbz,.zip,.pdf,image/jpeg,image/png,image/gif,image/webp,image/avif,image/bmp"
                 multiple
-                className="sr-only"
                 onChange={(event) => {
                   const files = [...(event.target.files ?? [])];
                   event.target.value = "";

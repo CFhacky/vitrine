@@ -1,7 +1,6 @@
 import { PdfOriginals } from "./pdf-originals";
 import { restoreCabinetCopy } from "@/lib/restore-recovery";
 import { validateBackupPreferences } from "@/lib/backup-preferences";
-import { inspectRawRecords } from "@/lib/audit-storage";
 import { pageDigest } from "@/lib/page-digest";
 import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
 import { readProgress } from "@/lib/progress";
@@ -117,8 +116,6 @@ export function BackupPanel({disabled=false, onRepair}: {
    await run(async () => {
      const data = await decodeBackup(file, base);
      validateBackupPreferences(data.preferences);
-     const records = inspectRawRecords(data.shelves, data.pages);
-     if (records.issues.some(i => i.severity === "error")) throw Error("Malformed cabinet records. This backup cannot be restored.");
      if (!base) setFull(file);
      setCopy(data);
      setMessage((base ? "Verified incremental backup. " : "Verified ") + data.pages.length + " pages and " +

@@ -4,6 +4,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkPrintProfiles } from "./print-profiles.mjs";
 import { chromium } from "playwright";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -139,6 +140,7 @@ try {
       }
     });
   }
+  await checkPrintProfiles(await freshCabinet());
   const p = await freshCabinet();
   await p.evaluate(async () => {
     const db = await new Promise((resolve, reject) => {
@@ -585,6 +587,9 @@ try {
   assert.doesNotMatch(reportText, /example.org|Volume Zero|Ash & Iron|[a-f0-9]{64}/i);
   const report = JSON.parse(reportText);
   assert.equal(report.minimumPpi, 200);
+  assert.deepEqual(report.originals,{colour:12,limitedColour:0,monochrome:0,unsampled:0});
+  await restored.getByText(/Original samples · 12 colour/).waitFor();
+  assert.ok(report.rows.every(row=>row.originalProfile.tone==="varied" && !row.originalProfile.transparent));
   assert.equal(report.rows[0].page, 2);
   assert.equal(report.rows[0].width, 243);
   assert.equal(report.rows[11].rotation, 90);
@@ -718,6 +723,10 @@ try {
   await button(restored, "Apply order").click();
   await restored.getByText("2 chapters · 15 pages (including text)").waitFor();
   assert.ok(await button(restored,"Add Chapter 3").isDisabled());
+  await restored.getByLabel("PDF paper").selectOption("A5");
+  await restored.getByLabel("Duplex binding").selectOption("right");
+  await restored.getByLabel("Extra inner margin").selectOption("15");
+  assert.ok(await restored.locator(".vs-window").evaluate(el=>el.scrollWidth<=el.clientWidth));
   await button(restored, "Save volume").click();
   await restored.setViewportSize({width:1280,height:844});
   await restored.reload();
@@ -747,7 +756,17 @@ try {
   await button(restored, "Save volume").click();
   assert.deepEqual((await snapshot(restored)).pages, state.pages);
   console.log("PASS 320px insert, replace, duplicate guard, undo, reload, 7 CBZ hashes, restore original and remove insert.");
-  await button(restored, "Close Studio").click();
+  assert.equal(await restored.getByLabel("PDF paper").inputValue(),"A5");
+  assert.equal(await restored.getByLabel("Duplex binding").inputValue(),"right");
+  assert.equal(await restored.getByLabel("Extra inner margin").inputValue(),"15");
+  await restored.evaluate(() => {
+    window.showSaveFilePicker = async () => { throw new Error("Use download"); };
+  });
+  const duplex = await readStudioPdf();
+  assert.equal(duplex.getPageCount(),14);
+  for (const sheet of duplex.getPages())
+    assert.deepEqual(sheet.getSize(),{width:419.53,height:595.28});
+  console.log("PASS 320px A5 settings, right binding and extra 15 mm gutter after reload, 14 physical PDF sheets.");
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();
   assert.deepEqual(errors, []);

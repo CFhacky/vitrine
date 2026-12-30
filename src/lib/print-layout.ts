@@ -1,8 +1,18 @@
 import { PageSizes } from "pdf-lib";
 
+export const PAPERS = {
+  A4: "A4 · 210 × 297 mm",
+  A5: "A5 · 148 × 210 mm",
+  A6: "A6 · 105 × 148 mm",
+  B5: "ISO B5 · 176 × 250 mm",
+  Letter: "US Letter · 8½ × 11 in",
+};
+
+export const GUTTERS = [5, 10, 15] as const;
 export const MARGINS_MM = [0, 5, 10, 15, 20, 25] as const;
 export type PrintPreset = {
-  paper: "A4" | "Letter";
+  paper: keyof typeof PAPERS;
+  binding?: { side: "left" | "right"; extraMm: (typeof GUTTERS)[number] };
   orientation: "portrait" | "landscape" | "auto";
   marginMm: (typeof MARGINS_MM)[number];
 };
@@ -11,7 +21,12 @@ export function isPrintPreset(value: unknown): value is PrintPreset {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const print = value as PrintPreset;
   return (
-    (print.paper === "A4" || print.paper === "Letter") &&
+    typeof print.paper === "string" &&
+    Object.hasOwn(PAPERS, print.paper) &&
+    (print.binding === undefined ||
+      (!!print.binding &&
+        ["left", "right"].includes(print.binding.side) &&
+        GUTTERS.includes(print.binding.extraMm))) &&
     ["portrait", "landscape", "auto"].includes(print.orientation) &&
     MARGINS_MM.includes(print.marginMm)
   );
@@ -19,7 +34,7 @@ export function isPrintPreset(value: unknown): value is PrintPreset {
 
 // PDF user units are points (72 per inch). Only the sheet orientation changes.
 // The embedded artwork keeps its aspect ratio and all four edges.
-export function printPlacement(width: number, height: number, print?: PrintPreset) {
+export function printPlacement(width: number, height: number, print?: PrintPreset, pageIndex = 0) {
   if (![width, height].every((n) => Number.isFinite(n) && n > 0))
     throw Error("A page has invalid dimensions. Check its image before exporting.");
   if (print === undefined) {
@@ -31,9 +46,16 @@ export function printPlacement(width: number, height: number, print?: PrintPrese
   const [short, long] = PageSizes[print.paper];
   const [sheetWidth, sheetHeight] = landscape ? [long, short] : [short, long];
   const margin = (print.marginMm * 72) / 25.4;
-  const scale = Math.min((sheetWidth - 2 * margin) / width, (sheetHeight - 2 * margin) / height);
+  // Duplex spreads reserve the binding edge on alternating sides. Index
+  // across the entire volume, including any generated front and back pages.
+  const gutter = ((print.binding?.extraMm ?? 0) * 72) / 25.4;
+  const left = (print.binding?.side === "left") === (pageIndex % 2 === 0);
+  const scale = Math.min(
+    (sheetWidth - 2 * margin - gutter) / width,
+    (sheetHeight - 2 * margin) / height,
+  );
   const draw = {
-    x: (sheetWidth - width * scale) / 2,
+    x: (sheetWidth - width * scale + (left ? gutter : -gutter)) / 2,
     y: (sheetHeight - height * scale) / 2,
     width: width * scale,
     height: height * scale,

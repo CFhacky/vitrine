@@ -1,3 +1,4 @@
+import { inspectRawRecords } from "./audit-storage.ts";
 import type { Piece, Shelf } from "./cabinet-store.ts";
 import type { ImportArchive } from "./import-journal.ts";
 export type CabinetCopy = {
@@ -16,6 +17,94 @@ async function sum(blob: Blob | ArrayBuffer) {
 type Part = { size: number; type: string; hash: string; fromBase?: true };
 type FullBackup = { digest: string; byHash: Map<string, Blob> };
 
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function validInventory(items: unknown): items is string[] {
+  return Array.isArray(items) && items.every(nonempty) && new Set(items).size === items.length;
+}
+
+// Check records before offering Restore. A valid file checksum can still cover
+// an invalid journal, for example from an interrupted or older migration.
+function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
+  const invalid = (detail = "records"): never => {
+    throw Error("Invalid Vitrine backup " + detail + ".");
+  };
+  if (
+    !data ||
+    !Array.isArray(data.shelves) ||
+    !Array.isArray(data.pages) ||
+    !Array.isArray(data.journal?.jobs) ||
+    !Array.isArray(data.journal?.quarantine) ||
+    !data.preferences ||
+    typeof data.preferences !== "object" ||
+    Array.isArray(data.preferences)
+  )
+    invalid();
+  const { jobs, quarantine } = data.journal;
+  const urls = new Set<string>();
+  for (const job of jobs) {
+    if (
+      !nonempty(job?.url) ||
+      urls.has(job.url) ||
+      !nonempty(job.shelfId) ||
+      typeof job.label !== "string" ||
+      typeof job.reason !== "string" ||
+      !["pending", "incomplete", "complete", "unverified"].includes(job.state) ||
+      !validInventory(job.expected) ||
+      !validInventory(job.missing)
+    )
+      invalid("import job");
+    const expected = new Set(job.expected);
+    if (
+      job.missing.some((url) => !expected.has(url)) ||
+      (job.state === "complete" && (!expected.size || job.missing.length))
+    )
+      invalid("source inventory");
+    urls.add(job.url);
+  }
+  // Held pages have PieceInput metadata, without the fields assigned on save.
+  // Project them into the same read-only validation path as stored pages.
+  const heldIds = new Set<string>();
+  const held = quarantine.map((page) => {
+    if (
+      !nonempty(page?.id) ||
+      heldIds.has(page.id) ||
+      !nonempty(page.rowKey) ||
+      typeof page.reason !== "string" ||
+      !(page.input?.blob instanceof Blob)
+    )
+      invalid("held page");
+    heldIds.add(page.id);
+    return { ...page.input, id: page.id, savedAt: 0, bytes: page.input.blob.size };
+  });
+  const records = inspectRawRecords(data.shelves, [...data.pages, ...held]);
+  if (records.issues.some((issue) => issue.severity === "error")) invalid("shelf or page metadata");
+  const shelves = new Set(data.shelves.map((s) => s.id));
+  if (
+    !shelves.has("unsorted") ||
+    shelves.size !== data.shelves.length ||
+    new Set(data.pages.map((p) => p.id)).size !== data.pages.length ||
+    data.pages.some((page) => !shelves.has(page.shelfId))
+  )
+    invalid();
+
+  // Reuse the verified file parts, including parts resolved from a full base.
+  // A repair can legitimately retain dormant text for the previous image.
+  for (const page of records.pages) {
+    if (page.pdfSource && hashes.get(page.pdfSource.blob) !== page.pdfSource.digest)
+      invalid("original PDF checksum");
+    if (
+      page.pageText &&
+      page.pageText.digest === page.sourceDigest &&
+      hashes.get(page.blob) !== page.pageText.digest
+    )
+      invalid("indexed image checksum");
+    for (const original of page.originals ?? []) records.pages.push(original);
+  }
+}
+
 // Deltas are relative to one independently verified full backup. Preserve a
 // complete current manifest (including deletions) and omit unchanged bytes.
 // The base index binds metadata and every ordered image digest.
@@ -28,14 +117,17 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob) {
   );
   const images: Part[] = [];
   const payload: Blob[] = [];
+  const hashes = new Map<Blob, string>();
   for (const part of parts) {
     if (!part.size) throw Error("Cannot back up an empty image.");
     const hash = await sum(part);
+    hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };
     if (base?.byHash.get(hash)?.size === part.size) item.fromBase = true;
     else payload.push(part);
     images.push(item);
   }
+  validateRecords(data, hashes);
   const manifest = new Blob([
     JSON.stringify({
       format: base ? "vitrine-delta-1" : "vitrine-1",
@@ -80,6 +172,7 @@ async function unpack(file: Blob, base?: FullBackup) {
     );
   const blobs: Blob[] = [];
   const byHash = new Map<string, Blob>();
+  const hashes = new Map<Blob, string>();
   for (const { size, type, hash, fromBase } of images) {
     if (
       !Number.isSafeInteger(size) ||
@@ -104,6 +197,7 @@ async function unpack(file: Blob, base?: FullBackup) {
     }
     blobs.push(part);
     byHash.set(hash, part);
+    hashes.set(part, hash);
   }
   if (offset !== file.size) invalid();
   const data: CabinetCopy = JSON.parse(json, (_, v) => {
@@ -111,24 +205,6 @@ async function unpack(file: Blob, base?: FullBackup) {
     if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
     return blobs[v.imagePart] ?? invalid();
   });
-  const shelves = new Set(data.shelves.map((s) => s.id));
-  if (
-    data.shelves.some((s) => typeof s.id !== "string" || typeof s.name !== "string") ||
-    shelves.size !== data.shelves.length ||
-    !shelves.has("unsorted") ||
-    new Set(data.pages.map((p) => p.id)).size !== data.pages.length ||
-    data.pages.some(
-      (p) =>
-        !(p.blob instanceof Blob) ||
-        !shelves.has(p.shelfId) ||
-        typeof p.id !== "string" ||
-        typeof p.title !== "string" ||
-        !Array.isArray(p.tags),
-    ) ||
-    !Array.isArray(data.journal.jobs) ||
-    data.journal.quarantine.some((p) => !(p.input.blob instanceof Blob)) ||
-    !data.preferences
-  )
-    invalid();
+  validateRecords(data, hashes);
   return { data, digest, byHash };
 }

@@ -1,22 +1,59 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import { encodeBackup, decodeBackup, type CabinetCopy } from "./backup.ts";
 
-const source = {
+const metadata = {
+  title: "Joined",
+  tags: [],
+  shelfId: "unsorted",
+  artist: "",
+  notes: "",
+  sourcePage: "",
+  imageUrl: "",
+  host: "",
+  width: 1,
+  height: 1,
+  mime: "image/png",
+};
+const source: CabinetCopy = {
   shelves: [{ id: "unsorted", name: "Unsorted", createdAt: 0 }],
   pages: [
     {
+      ...metadata,
       id: "j",
-      title: "Joined",
-      tags: [],
-      shelfId: "unsorted",
+      savedAt: 0,
+      order: 0,
+      bytes: 6,
       blob: new Blob(["joined"]),
-      originals: [{ id: "old", blob: new Blob(["original"]) }],
+      originals: [
+        { ...metadata, id: "old", savedAt: 0, order: 0, bytes: 8, blob: new Blob(["original"]) },
+      ],
     },
   ],
-  journal: { jobs: [], quarantine: [{ id: "held", input: { blob: new Blob(["review"]) } }] },
+  journal: {
+    jobs: [
+      {
+        url: "https://example.org/chapter/",
+        shelfId: "unsorted",
+        label: "Chapter 1",
+        state: "incomplete",
+        reason: "1 missing",
+        expected: ["one", "two"],
+        missing: ["two"],
+      },
+    ],
+    quarantine: [
+      {
+        id: "held",
+        reason: "credit",
+        rowKey: "unsorted\n1",
+        input: { ...metadata, blob: new Blob(["review"]) },
+      },
+    ],
+  },
   preferences: { "vitrine-theme": "midnight" },
-} as unknown as CabinetCopy;
+};
 
 test("roundtrip includes originals, quarantine, and preferences", async () => {
   const copy = await decodeBackup(await encodeBackup(source));
@@ -86,4 +123,111 @@ test("each incremental file restores independently, including an empty snapshot"
   assert.deepEqual(await decodeBackup(delta, full), empty);
   const current = await encodeBackup(source, full);
   assert.equal((await decodeBackup(current, full)).pages.length, 1);
+});
+
+// Simulate a different writer producing a validly checksummed file. No payload
+// damage is involved in these tests, only changes to the manifest records.
+async function rewrite(copy: Blob, change: (data: CabinetCopy) => void) {
+  const size = new DataView(await copy.slice(0, 4).arrayBuffer()).getUint32(0);
+  const manifest = JSON.parse(await copy.slice(68, 68 + size).text());
+  const data = JSON.parse(manifest.json);
+  change(data);
+  manifest.json = JSON.stringify(data);
+  const index = Buffer.from(JSON.stringify(manifest));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(index.length);
+  return new Blob([
+    length,
+    createHash("sha256").update(index).digest("hex"),
+    index,
+    copy.slice(68 + size),
+  ]);
+}
+
+test("reject malformed jobs and held page metadata even with intact checksums", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  const cases: ((copy: CabinetCopy) => void)[] = [
+    ({ journal }) => Object.assign(journal.jobs[0], { label: {} }),
+    ({ journal }) => Object.assign(journal.jobs[0], { reason: [] }),
+    ({ journal }) => journal.jobs.push(journal.jobs[0]),
+    ({ journal }) => journal.jobs[0].expected.push("one"),
+    ({ journal }) => journal.jobs[0].missing.push("unlisted"),
+    ({ journal }) => (journal.jobs[0].state = "complete"),
+    ({ journal }) => journal.quarantine.push(journal.quarantine[0]),
+    ({ journal }) => Object.assign(journal.quarantine[0], { reason: {} }),
+    ({ journal }) => Object.assign(journal.quarantine[0].input, { title: 42 }),
+    ({ journal }) => Object.assign(journal.quarantine[0].input, { pageText: {} }),
+  ];
+  for (const change of cases) {
+    const next = structuredClone(source);
+    change(next);
+    await assert.rejects(encodeBackup(next), /Invalid/);
+    await assert.rejects(decodeBackup(await rewrite(full, change)), /Invalid/);
+    await assert.rejects(decodeBackup(await rewrite(delta, change), full), /Invalid/);
+  }
+});
+
+test("bind indexed text and PDF originals to verified file parts, including nested and incremental pages", async () => {
+  const indexed = structuredClone(source);
+  const original = indexed.pages[0].originals![0];
+  const digest = createHash("sha256").update("original").digest("hex");
+  original.sourceDigest = digest;
+  original.pageText = {
+    source: "pdf",
+    digest,
+    boxes: [{ text: "River", x: 0.1, y: 0.2, w: 0.3, h: 0.4 }],
+  };
+  original.pdfSource = {
+    blob: new Blob(["%PDF-1.7"]),
+    name: "original.pdf",
+    digest: createHash("sha256").update("%PDF-1.7").digest("hex"),
+  };
+  const full = await encodeBackup(indexed);
+  const delta = await encodeBackup(indexed, full);
+  const restored = (await decodeBackup(delta, full)).pages[0].originals![0];
+  assert.deepEqual(restored.pageText, original.pageText);
+  assert.equal(await restored.pdfSource!.blob.text(), "%PDF-1.7");
+  for (const patch of [
+    { pageText: { ...original.pageText, boxes: [{ text: "River", x: 0.9, y: 0, w: 0.4, h: 1 }] } },
+    { sourceDigest: "0".repeat(64), pageText: { ...original.pageText, digest: "0".repeat(64) } },
+    { pdfSource: { name: "no-file.pdf", digest } },
+  ]) {
+    const change = (data: CabinetCopy) => Object.assign(data.pages[0].originals![0], patch);
+    await assert.rejects(decodeBackup(await rewrite(full, change)), /Invalid/);
+    await assert.rejects(decodeBackup(await rewrite(delta, change), full), /Invalid/);
+  }
+  await assert.rejects(
+    decodeBackup(
+      await rewrite(delta, (copy) => {
+        copy.pages[0].originals![0].pdfSource!.digest = "0".repeat(64);
+      }),
+      full,
+    ),
+    /Invalid/,
+  );
+});
+
+test("repair can preserve dormant text belonging to the previous image", async () => {
+  const copy = structuredClone(source);
+  const page = copy.pages[0];
+  const digest = createHash("sha256").update("before").digest("hex");
+  page.sourceDigest = createHash("sha256").update("joined").digest("hex");
+  page.imageRevision = "repair";
+  page.imageHistory = [
+    {
+      revision: "repair",
+      blob: new Blob(["before"]),
+      bytes: 6,
+      mime: "image/png",
+      width: 1,
+      height: 1,
+      sourceDigest: digest,
+    },
+  ];
+  page.pageText = { source: "ocr", digest, boxes: [{ text: "Older", x: 0, y: 0, w: 1, h: 1 }] };
+  const restored = (await decodeBackup(await encodeBackup(copy))).pages[0];
+  assert.deepEqual(restored.pageText, page.pageText);
+  assert.notEqual(restored.pageText?.digest, restored.sourceDigest);
+  assert.equal(restored.pageText?.digest, restored.imageHistory?.[0].sourceDigest);
 });

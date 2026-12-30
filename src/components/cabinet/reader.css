@@ -80,3 +80,5 @@ body:has(.vr) { overflow:hidden; }
 .vr-trim > div { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .vr .vr-trim button { margin:0; height:auto; min-height:44px; }
 .vr .vr-trim button[aria-pressed=true] { text-decoration:underline; text-underline-offset:4px; }
+/* Reader chrome stays dark in every library theme. */
+.vr :focus-visible { outline:2px solid #ffb87f; outline-offset:-2px; }

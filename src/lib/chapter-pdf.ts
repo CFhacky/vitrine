@@ -13,12 +13,12 @@ async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptio
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const bitmap = await createImageBitmap(new Blob([copy], { type: mime || "image/webp" }));
+  const canvas = document.createElement("canvas");
   try {
     const maxWidth = options?.maxWidth && options.maxWidth > 0 ? options.maxWidth : 0;
     const scale = maxWidth > 0 && bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
     const width = Math.max(1, Math.round(bitmap.width * scale));
     const height = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
@@ -34,6 +34,7 @@ async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptio
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
     bitmap.close();
+    canvas.width = canvas.height = 0;
   }
 }
 
@@ -71,19 +72,24 @@ async function embedPageImage(
 
 /** One image per page, page sized to the image unless a print preset is given. Public: Hopding/pdf-lib. */
 export async function chapterPdf(
-  pages: PdfPage[],
+  pages: Iterable<PdfPage> | AsyncIterable<PdfPage>,
   convertToJpeg: JpegConverter = browserToJpeg,
   options?: PdfOptions,
 ): Promise<Blob> {
   const doc = await PDFDocument.create();
-  for (const page of pages) {
+  const entries: { index: number; label: string }[] = [];
+  for await (const page of pages) {
+    const index = doc.getPageCount();
+    if (page.chapter) entries.push({ index, label: page.chapter });
     const image = await embedPageImage(doc, page, convertToJpeg, options);
-    const { sheetWidth, sheetHeight, draw } = printPlacement(image.width, image.height, options?.print);
+    // pdf-lib clears its decoded PNG data after embedding. Do this before
+    // loading another original instead of deferring every page until save.
+    await image.embed();
+    const { sheetWidth, sheetHeight, draw } = printPlacement(image.width, image.height, options?.print, index);
     const sheet = doc.addPage([sheetWidth, sheetHeight]);
     sheet.drawImage(image, draw);
   }
   if (options?.title) doc.setTitle(options.title);
-  const entries = pages.flatMap((page,index) => page.chapter ? [{index,label:page.chapter}] : []);
   if (entries.length) {
     const root = doc.context.nextRef();
     const refs = entries.map(() => doc.context.nextRef());

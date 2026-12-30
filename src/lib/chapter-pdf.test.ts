@@ -54,3 +54,41 @@ test("assembled PDF keeps the selected order and each chapter's destination", as
   assert.equal(last.lookup(PDFName.of("Title"),PDFHexString).decodeText(),"Chapter 0");
   assert.equal(last.lookup(PDFName.of("Dest"),PDFArray).get(0),doc.getPage(2).ref);
 });
+
+test("lazy PDF assembly consumes each input before requesting the next and preserves outlines",async()=>{
+  const log:string[]=[];
+  async function* pages() {
+    for(let i=0;i<4;i++) {
+      log.push("load " + i);
+      yield { bytes: new Uint8Array([i]), mime:"image/webp", chapter:i===2?"Second":undefined };
+    }
+  }
+  const pdf = await chapterPdf(pages(),async bytes=>{
+    log.push("convert " + bytes[0]);
+    return new Uint8Array(TINY_JPG);
+  });
+  assert.deepEqual(log,[0,1,2,3].flatMap(i=>["load "+i,"convert "+i]));
+  const doc = await PDFDocument.load(await pdf.arrayBuffer());
+  assert.equal(doc.getPageCount(),4);
+  const root = doc.catalog.lookup(PDFName.of("Outlines"),PDFDict);
+  const first = root.lookup(PDFName.of("First"),PDFDict);
+  assert.equal(first.lookup(PDFName.of("Dest"),PDFArray).get(0),doc.getPage(2).ref);
+});
+
+test("an encoding failure closes the PDF source iterator before reading further pages",async()=>{
+  let closed=false;
+  let loaded=0;
+  async function* inputs() {
+    try {
+      for(let i=0;i<3;i++) {
+        loaded++;
+        yield {bytes:new Uint8Array([i]), mime:"image/webp"};
+      }
+    } finally {
+      closed=true;
+    }
+  }
+  await assert.rejects(chapterPdf(inputs(),async()=>{throw Error("Conversion failed");}),/Conversion failed/);
+  assert.equal(closed,true);
+  assert.equal(loaded,1);
+});

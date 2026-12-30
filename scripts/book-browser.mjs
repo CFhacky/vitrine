@@ -56,23 +56,26 @@ try {
     headless: true,
   });
   {
-    const page = await browser.newPage();
     const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.setDefaultTimeout(10000);
-    // Serve only this build and the synthetic chapter stream. No live network.
-    await page.route("**/*", (route) => {
-      const url = new URL(route.request().url());
-      if (
-        url.origin !== origin ||
-        !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
-      )
-        return route.abort();
-      return route.fulfill({
-        path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
+    async function freshPage() {
+      const page = await browser.newPage();
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.setDefaultTimeout(10000);
+      // Serve only this build. The test never needs the live network.
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (
+          url.origin !== origin ||
+          !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
+        ) return route.abort();
+        return route.fulfill({
+          path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
+        });
       });
-    });
-    await page.goto(origin);
+      await page.goto(origin);
+      return page;
+    }
+    const page = await freshPage();
     const { default: JSZip } = await import("jszip");
     const zip = new JSZip();
     const bytes = Buffer.from(
@@ -269,8 +272,8 @@ try {
       mimeType: "application/pdf",
       buffer: Buffer.from(await pdf.save()),
     };
-    const imported = async () =>
-      page.evaluate(async () => {
+    const imported = async (target = page) =>
+      target.evaluate(async () => {
         const request = indexedDB.open("vitrine");
         const db = await new Promise((resolve) => {
           request.onsuccess = () => resolve(request.result);
@@ -356,6 +359,30 @@ try {
       [320, 480, 255, 0, 0, 255, createHash("sha256").update(book.buffer).digest("hex")],
       [600, 240, 0, 0, 255, 255, null],
     ]);
+    await button("Cabinet backup").click();
+    const [copy] = await Promise.all([
+      page.waitForEvent("download"),
+      button("Download backup").click(),
+    ]);
+    await button("Close").click();
+    const restored = await freshPage();
+    const control = (name) => restored.getByRole("button", { name, exact: true });
+    await control("Cabinet backup").click();
+    await restored.locator("input[accept='.vitrine']").setInputFiles(await copy.path());
+    await control("Restore into empty cabinet").click();
+    await restored.locator(".vt-volume").first().waitFor();
+    assert.deepEqual(await imported(restored), await imported());
+    await control("Cabinet backup").click();
+    await restored.getByText("Original PDFs (1)").click();
+    const [restoredPDF] = await Promise.all([
+      restored.waitForEvent("download"),
+      control("Save original PDF").click(),
+    ]);
+    assert.deepEqual(await readFile(await restoredPDF.path()), book.buffer);
+    await restored.close();
+    console.log(
+      "PASS fresh-profile restore retained PDF pixels, text coordinates and exact original PDF bytes.",
+    );
     assert.deepEqual(errors, []);
     console.log(
       "PASS offline PDF import, rendered pixels, dimensions, duplicate rejection, bad header and original PDF byte readback after reload.",

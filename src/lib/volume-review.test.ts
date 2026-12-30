@@ -95,3 +95,13 @@ test("review reports both members of a spread at one physical page and print res
   assert.deepEqual(report.rows.map(row => row.side), [undefined, "right", "left", undefined]);
   assert.deepEqual(report.rows.map(row => row.ppi), [27, 47, 47, 27]);
 });
+
+test("review exports only binding settings and omits unrecognized private metadata", async () => {
+  const binding = { side: "right", extraMm: 15, note: "private note" } as const;
+  const report = await reviewVolume({
+    ...base,
+    print: { paper: "A5", orientation: "portrait", marginMm: 5, binding },
+  });
+  assert.deepEqual(report.binding, { side: "right", extraMm: 15 });
+  assert.doesNotMatch(JSON.stringify(report), /private/);
+});

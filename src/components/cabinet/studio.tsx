@@ -160,11 +160,14 @@ export function Studio({series, busy, onPdf, onSave}: {
               onChange={e=>setFilter(e.target.value)}/>
             <div className="vs-list">
               {!matching.length && <p>{series.length ? "No matching chapters." : "Import a series to get started."}</p>}
-              {matching.map(ch => <button className="vs-source" key={ch.key} aria-label={"Add " + ch.label}
-                disabled={selected.has(ch.key) || inUse.has(ch.key)} onClick={()=>edit(addChapters(project,[ch]))}>
-                {selected.has(ch.key) ? <Check size={17}/> : <Plus size={17}/>}
-                <span>{ch.label}</span><small>{inUse.has(ch.key) ? "Pages in use" : ch.pieces.length + " pp."}</small>
-              </button>)}
+              {matching.map((ch, i) => <div className="vs-source" key={ch.key}>
+                <button aria-label={"Add " + ch.label} aria-describedby={"chapter-info-" + i}
+                  disabled={selected.has(ch.key) || inUse.has(ch.key)} onClick={()=>edit(addChapters(project,[ch]))}>
+                  {selected.has(ch.key) ? <Check size={17}/> : <Plus size={17}/>}
+                  <span>{ch.label}</span>
+                </button>
+                <small id={"chapter-info-" + i}>{inUse.has(ch.key) ? "Pages in use" : ch.pieces.length + " pp."}</small>
+              </div>)}
             </div>
           </section>
           <section>

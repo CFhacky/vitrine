@@ -74,3 +74,76 @@ test("impossible dimensions and malformed print presets cannot reach publishing"
     assert.throws(() => printPlacement(1, 1, invalid as PrintPreset), /settings/);
   }
 });
+
+test("book sizes keep both minimum margins plus the alternating binding allowance", () => {
+  const expected = {
+    A5: [419.53, 595.28],
+    A6: [297.64, 419.53],
+    B5: [498.9, 708.66],
+  } as const;
+  for (const paper of ["A5", "A6", "B5"] as const) {
+    for (const side of ["left", "right"] as const) {
+      const print = {
+        ...a4,
+        paper,
+        orientation: "portrait",
+        binding: { side, extraMm: 15 },
+      } as const;
+      for (let pageIndex = 0; pageIndex < 4; pageIndex++) {
+        const sheet = printPlacement(1800, 1200, print, pageIndex);
+        assert.deepEqual([sheet.sheetWidth, sheet.sheetHeight], expected[paper]);
+        const left = (side === "left") === (pageIndex % 2 === 0);
+        assert.ok(Math.abs(sheet.draw.x - ((left ? 25 : 10) * 72) / 25.4) < 1e-6);
+        assert.ok(
+          Math.abs(
+            sheet.sheetWidth - sheet.draw.x - sheet.draw.width - ((left ? 10 : 25) * 72) / 25.4,
+          ) < 1e-6,
+        );
+        assert.ok(sheet.draw.y >= (10 * 72) / 25.4);
+      }
+    }
+  }
+});
+
+test("PDF page matrices alternate binding offsets across chapters, including generated pages", async () => {
+  const bytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const print = { ...a4, paper: "A5", binding: { side: "right", extraMm: 15 } } as const;
+  const pages = [undefined, "Part 1", "Part 2", undefined].map((chapter) => ({
+    chapter,
+    bytes,
+    mime: "image/png",
+  }));
+  const pdf = await chapterPdf(pages, undefined, { print });
+  const doc = await PDFDocument.load(await pdf.arrayBuffer());
+  const xOffsets = doc.getPages().map((page) => {
+    const stream = page.node.lookup(PDFName.of("Contents"), PDFArray).lookup(0, PDFRawStream);
+    const command = new TextDecoder()
+      .decode(decodePDFRawStream(stream).decode())
+      .split("\n")
+      .find((line) => line.endsWith(" cm"));
+    return Math.round((Number(command?.split(" ")[4]) * 25.4) / 72);
+  });
+  assert.deepEqual(xOffsets, [10, 25, 10, 25]);
+});
+
+test("backup validation rejects malformed and out-of-range binding allowances", () => {
+  const check = (binding: unknown) =>
+    validateBackupPreferences({
+      "vitrine-studio-v1": JSON.stringify([
+        { id: "v", title: "Book", shelfId: "s", items: [], print: { ...a4, binding } },
+      ]),
+    });
+  check({ side: "right", extraMm: 5 });
+  for (const invalid of [
+    null,
+    {},
+    { side: "left" },
+    { side: "right", extraMm: "10" },
+    { side: "top", extraMm: 10 },
+    { side: "left", extraMm: 200 },
+  ])
+    assert.throws(() => check(invalid));
+});

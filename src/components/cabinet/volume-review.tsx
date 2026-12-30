@@ -113,17 +113,25 @@ function CheckPages({ chapters, print, pageOffset }: Props) {
               " without checksum verification"
             : error}
       </p>
+      {report && (
+        <p>
+          Original samples · {report.originals.colour} colour · {report.originals.limitedColour}{" "}
+          limited colour · {report.originals.monochrome} monochrome · {report.originals.unsampled}{" "}
+          unavailable. Small details and subtle tints can escape sampling.
+        </p>
+      )}
       <ol className="vs-list grow" aria-label="Page findings">
         {report?.rows
           .filter((row) => row.issues.length)
           .slice(0, 100)
           .map((row) => (
-            <li key={row.section + '-' + row.position} className="border-b border-line py-2">
+            <li key={row.section + "-" + row.position} className="border-b border-line py-2">
               <strong>
                 Page {row.page}
                 {row.side ? ", " + row.side : ""}
               </strong>{" "}
               · Chapter {row.section} in volume, page {row.position}
+              {row.originalProfile && <small> · {row.originalProfile.palette}</small>}
               <p>{row.issues.join(" ")}</p>
             </li>
           ))}
