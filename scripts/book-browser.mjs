@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkDialogWrap } from "./dialog-wrap.mjs";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -20,6 +21,9 @@ const dir = await mkdtemp(join(root, ".book-test-"));
 const origin = "https://vitrine.test";
 let browser;
 try {
+  // The fixture's Vite root is temporary. Include the actual components
+  // so Tailwind emits the same dialog layout utilities as the app.
+  await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
     join(dir, "index.html"),
     '<!doctype html><meta charset="utf-8"><div id="root"></div><script type="module" src="/entry.tsx"></script>',
@@ -27,7 +31,7 @@ try {
   await writeFile(
     join(dir, "entry.tsx"),
     `
-    import "../src/styles.css";
+    import "./library.css";
     import * as cabinet from "../src/lib/cabinet-store";
     window.cabinet=cabinet;
     import { holdPage, readImportArchive } from "../src/lib/import-journal";
@@ -128,6 +132,8 @@ try {
       assert.deepEqual(run("resume", source, nativeRoot), {
         state: "finished",
         saved: 6,
+        pendingJobs: 0,
+        pendingPages: 0,
         pending: 0,
       });
       // Recreate the v1 schema on this throwaway catalog. Confirm the
@@ -477,15 +483,50 @@ try {
     await selectFolder();
     // The first page passed decoding. Losing access to the next file must
     // not save a prefix, and choosing the same directory again must work.
+    await page.setViewportSize({ width: 320, height: 240 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = "200%";
+      document.body.style.fontSize = "1rem";
+    });
+    // Confirm the temporary fixture rendered the same bounded sheet as the app.
+    assert(
+      await preview.evaluate(
+        (el) => el.clientHeight <= innerHeight && el.scrollHeight > el.clientHeight,
+      ),
+    );
+    await checkDialogWrap(page, button("Close folder import"), button("Import selected"));
     await pauseRead("2.png");
-    await button("Import selected").click();
+    await button("Import selected").press("Enter");
     await page.waitForFunction(() => window.pendingRead);
     await page.evaluate(() => window.pendingRead.deny());
     const alert = preview.getByRole("alert");
     await alert.waitFor();
     assert.match(await alert.innerText(), /Check access and select it again/);
     assert.doesNotMatch(await alert.innerText(), /private-fixture/);
-    await button("Cancel").click();
+    assert(
+      await alert.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return (
+          document.activeElement === el &&
+          r.top >= 0 &&
+          document.elementFromPoint(r.x + r.width / 2, r.top + 8) === el
+        );
+      }),
+      "The denied read left its recovery message offscreen",
+    );
+    await page.keyboard.press("Tab");
+    assert(await button("Cancel").evaluate((el) => el === document.activeElement));
+    await page.keyboard.press("Enter");
+    await preview.waitFor({ state: "hidden" });
+    await page.waitForFunction(
+      (el) => document.activeElement === el,
+      await button("Folder").elementHandle(),
+    );
+    await page.evaluate(() => {
+      document.body.style.removeProperty("font-size");
+      document.documentElement.style.removeProperty("font-size");
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
     assert.deepEqual(await bookRows(), []);
     await selectFolder();
     await pauseRead("1.png");

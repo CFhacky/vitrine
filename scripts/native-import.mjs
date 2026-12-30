@@ -6,7 +6,9 @@ import { lstatSync, realpathSync, unlinkSync } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep, isAbsolute } from "node:path";
 import {
+  checkCatalogPin,
   openLocalLibrary,
+  pinCatalog,
   selectionPaths,
   verifyRecoverySnapshot,
 } from "../src/desktop/local-library.ts";
@@ -106,15 +108,37 @@ async function stage(input, destination) {
   }
 }
 
+function pendingCounts(db) {
+  const jobs = db.pendingCopies();
+  return {
+    pendingJobs: jobs.length,
+    pendingPages: jobs.reduce((n, row) => n + Number(row.pages), 0),
+  };
+}
+
 async function resume(input, directory) {
+  const pin = pinCatalog(directory);
   const source = await realpath(input);
-  const results = await runQueuedCopies({ directory, source }, signal, (event) => {
+  const results = await runQueuedCopies({ directory, source, pin }, signal, (event) => {
     if (event.state !== "preparing" || event.pages === event.total || event.pages % 32 === 0)
       output(event);
   });
-  const pending = results.filter((r) => r.state === "pending").length;
-  output({ state: "finished", saved: results.reduce((n, r) => n + r.pages, 0), pending });
-  if (pending) process.exitCode = 1;
+  // A storage failure stops the worker before it visits the remaining
+  // jobs. Report the actual queue, including requests added during the run.
+  const db = await openLocalLibrary(directory, undefined, "resume", undefined, pin);
+  try {
+    const counts = pendingCounts(db);
+    checkCatalogPin(directory, pin);
+    output({
+      state: "finished",
+      saved: results.reduce((n, r) => n + r.pages, 0),
+      pending: counts.pendingJobs,
+      ...counts,
+    });
+    if (counts.pendingJobs) process.exitCode = 1;
+  } finally {
+    db.close();
+  }
 }
 
 async function transfer(db, directory, name, title) {
@@ -136,6 +160,13 @@ async function transfer(db, directory, name, title) {
       throw new Guidance("Transfer location changed. Keep the catalog and check the destination.");
     return info;
   }
+  async function digest() {
+    const readback = createHash("sha256");
+    const stream = handle.createReadStream({ start: 0, end: data.size - 1, autoClose: false, signal });
+    for await (const part of stream) readback.update(part);
+    signal.throwIfAborted();
+    return readback.digest("hex");
+  }
   try {
     stat = await handle.stat({ bigint: true });
     owned(pending);
@@ -148,12 +179,11 @@ async function transfer(db, directory, name, title) {
     await handle.sync();
     signal.throwIfAborted();
     const written = owned(pending);
-    const readback = createHash("sha256");
-    for await (const part of handle.createReadStream({ start: 0, autoClose: false, signal }))
-      readback.update(part);
+    const expected = hash.digest("hex");
+    const readback = await digest();
     const verified = owned(pending);
     if (
-      hash.digest("hex") !== readback.digest("hex") ||
+      expected !== readback ||
       verified.size !== BigInt(data.size) ||
       verified.mtimeNs !== written.mtimeNs ||
       verified.ctimeNs !== written.ctimeNs
@@ -161,11 +191,24 @@ async function transfer(db, directory, name, title) {
       throw new Guidance("Transfer readback failed. Keep the catalog.");
     signal.throwIfAborted();
     await link(pending, file);
-    // Linking changes ctime. Size and mtime must still match the verified bytes.
-    const published = owned(file);
-    if (published.size !== verified.size || published.mtimeNs !== verified.mtimeNs) {
+    try {
+      // Linking changes ctime. A same-length write on a coarse clock can
+      // preserve mtime, so verify the linked bytes on the original handle.
+      const published = owned(file);
+      const finalDigest = await digest();
+      const final = owned(file);
+      if (
+        finalDigest !== expected ||
+        final.size !== verified.size ||
+        final.mtimeNs !== verified.mtimeNs ||
+        final.ctimeNs !== published.ctimeNs
+      )
+        throw new Guidance("Transfer changed during publication. Keep the catalog.");
+    } catch (error) {
+      // Remove only our own failed link, never a replacement at that path.
+      owned(file);
       unlinkSync(file);
-      throw new Guidance("Transfer changed during publication. Keep the catalog.");
+      throw error;
     }
   } finally {
     try {
@@ -185,7 +228,7 @@ async function inspect(directory, destination, title) {
   try {
     if (action === "check") {
       const { verified, missing, mismatched, unreadable } = await db.verifyCopies(signal);
-      const pending = db.pendingCopies().reduce((n, row) => n + Number(row.pages), 0);
+      const counts = pendingCounts(db);
       const references = db.list().filter((row) => row.mode === "reference").length;
       const ok = !missing && !mismatched && !unreadable;
       output({
@@ -195,7 +238,8 @@ async function inspect(directory, destination, title) {
         missing,
         mismatched,
         unreadable,
-        pending,
+        pending: counts.pendingPages,
+        ...counts,
         references,
       });
       if (!ok) process.exitCode = 1;

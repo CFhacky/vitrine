@@ -1,6 +1,6 @@
 // One snapshot per host invocation. Only the desktop host supplies roots.
 import { Worker, parentPort, workerData, isMainThread } from "node:worker_threads";
-import { openLocalLibrary } from "./local-library.ts";
+import { checkCatalogPin, openLocalLibrary, pinCatalog, type CatalogPin } from "./local-library.ts";
 import { storageFailure } from "./storage-failure.ts";
 
 type Result = {
@@ -9,7 +9,7 @@ type Result = {
   pages: number;
   blockedBy?: ReturnType<typeof storageFailure>;
 };
-type Task = { directory: string; source: string };
+type Task = { directory: string; source: string; pin?: CatalogPin };
 
 // Host-facing notifications contain counts and bounded status codes only.
 // Report a save only after the object and catalog transactions finish.
@@ -23,8 +23,8 @@ export type CopyStatus = {
 };
 type Message = { status: CopyStatus; result?: Result };
 
-async function drain({ directory, source }: Task, signal: AbortSignal, reporting: boolean, pollStop: () => void) {
-  const catalog = await openLocalLibrary(directory, source, "resume");
+async function drain({ directory, source, pin }: Required<Task>, signal: AbortSignal, reporting: boolean, pollStop: () => void) {
+  const catalog = await openLocalLibrary(directory, source, "resume", undefined, pin);
   try {
     const snapshot = catalog.pendingCopies();
     for (const [index, row] of snapshot.entries()) {
@@ -80,9 +80,10 @@ export function runQueuedCopies(
 ): Promise<Result[]> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
+    const pin = task.pin ?? pinCatalog(task.directory);
     const stopFlag = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
     const worker = new Worker(new URL("./copy-worker.ts", import.meta.url), {
-      workerData: { ...task, stopFlag, reporting: !!notify, role: "vitrine-copy-worker" },
+      workerData: { ...task, pin, stopFlag, reporting: !!notify, role: "vitrine-copy-worker" },
     });
     const results: Result[] = [];
     const stop = () => {
@@ -101,7 +102,14 @@ export function runQueuedCopies(
       signal?.removeEventListener("abort", stop);
       if (code !== 0) reject(Error("Copy worker stopped. Check pending jobs before retrying."));
       else if (signal?.aborted) reject(signal.reason);
-      else resolve(results);
+      else {
+        try {
+          checkCatalogPin(task.directory, pin);
+          resolve(results);
+        } catch (error) {
+          reject(error);
+        }
+      }
     });
   });
 }

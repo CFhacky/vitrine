@@ -139,12 +139,17 @@ async function run() {
       const boundaries = [];
       const controls = (foreground ?? document).querySelectorAll(
         "#search, #page-url, #from-chapter, #to-chapter, .vr-options select, " +
-        ".vn-sheet textarea, .vn-sheet input:is([type=search], [type=text], :not([type]))",
+        ".vn-sheet textarea, .vn-sheet input:is([type=search], [type=text], :not([type])), " +
+        ":is(.vs-window, .vm-window, .vl-picker) :is(input:not([type=checkbox]), select, textarea), " +
+        "[role=dialog].bg-surface :is(input, select, textarea).bg-bg",
       );
       for (const field of controls) {
         if (!field.getClientRects().length || field.disabled) continue;
         const style = getComputedStyle(field);
-        const panel = field.closest("#vt-import, .vn-sheet, .vr-options, body");
+        const panel = field.closest(
+          "#vt-import, .vn-sheet, .vr-options, .vs-window, .vm-window, .vl-dialog, " +
+          "[role=dialog].bg-surface, body",
+        );
         const outside = solid(getComputedStyle(panel).backgroundColor);
         const inside = solid(style.backgroundColor);
         const edge = solid(style.borderTopColor);
@@ -204,6 +209,8 @@ async function run() {
       for (const role of ["button", "slider", "status"])
         assert.equal(await tools.getByRole(role).count(), 0, screen + " exposes reader " + role);
     }
+    if (["Studio", "Front and back", "Series details", "Read later", "Inspect"].includes(screen))
+      assert(result.boundaries.length, screen + " should have visible editable fields");
     for (const { name, contrast } of result.boundaries)
       assert(contrast >= 3, screen + " field boundary “" + name + "” contrast " + contrast);
     for (const { hint, ratio } of result.placeholders)
@@ -409,6 +416,25 @@ async function run() {
       requestAnimationFrame(() => requestAnimationFrame(resolve)),
     ));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), name + " overflows");
+    if (name === "Series details") {
+      await p.evaluate(() => (document.body.style.fontSize = "1rem"));
+      await dialog.getByLabel("Tags", { exact: true }).press("Tab");
+      const notes = dialog.getByLabel("Series notes");
+      for (const height of [240, 700]) {
+        await p.setViewportSize({ width: 320, height });
+        assert(await notes.evaluate(async field => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const r = field.getBoundingClientRect();
+          const panel = field.closest('[role="dialog"]').getBoundingClientRect();
+          const content = field.closest(".vm-content").getBoundingClientRect();
+          return document.activeElement === field && r.top >= Math.max(panel.top, content.top) - 1 &&
+            r.bottom <= Math.min(panel.bottom, content.bottom) + 1 &&
+            document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === field;
+        }), "Series notes hidden behind the footer at 320 × " + height);
+      }
+      await p.evaluate(() => document.body.style.removeProperty("font-size"));
+      await p.setViewportSize({ width: 320, height: 240 });
+    }
     const endItem = name === "Keys" ? last.locator("kbd").last() : undefined;
     await checkDialogWrap(p, first, last, endItem);
     await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));

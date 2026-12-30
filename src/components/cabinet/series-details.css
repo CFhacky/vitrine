@@ -118,7 +118,7 @@
   width: 100%;
   min-width: 0;
   padding: 0.6rem;
-  border: 1px solid var(--color-line);
+  border: 1px solid var(--color-muted);
   color: var(--color-fg);
   background: var(--color-raised);
   margin-top: 0.25rem;
@@ -216,6 +216,13 @@
   .vm-summary {
     padding-inline: 0;
   }
+}
+/* A narrow header can wrap to several lines with enlarged text. Let the
+   whole dialog scroll when its header and footer could hide the editor. */
+@media (max-width: 799px), (max-height: 700px) {
+  .vm-window { scroll-padding-block: 4px; }
+  .vm-content { flex: none; overflow: visible; }
+  .vm-window textarea { max-height: 60dvh; }
 }
 @media (max-width: 480px) {
   .vm-window {

@@ -36,9 +36,34 @@ function inside(root: string, path: string) {
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
 }
 
-function sameIdentity(before: Stats | BigIntStats, after: Stats | BigIntStats) {
+type Identity = Pick<Stats, "dev" | "ino"> | Pick<BigIntStats, "dev" | "ino">;
+function sameIdentity(before: Identity, after: Identity) {
   return before.dev === after.dev && before.ino === after.ino;
 }
+
+// Another valid catalog can be bound to the very same source. Send
+// stable identifiers through structured clone, without job or page names.
+function identity({ dev, ino }: BigIntStats) {
+  return { dev, ino };
+}
+export type CatalogPin = ReturnType<typeof pinCatalog>;
+export function pinCatalog(directory: string) {
+  const root = realpathSync.native(directory);
+  const folder = lstatSync(root, { bigint: true });
+  const file = lstatSync(join(root, "catalog.sqlite"), { bigint: true, throwIfNoEntry: false });
+  if (!file) throw Error("Missing desktop catalog. Reconnect before resuming.");
+  if (!folder.isDirectory() || !file.isFile()) throw Error("Linked or invalid catalog file.");
+  const objects = lstatSync(join(root, "objects"), { bigint: true });
+  if (!objects.isDirectory()) throw Error("Linked or invalid object directory.");
+  return { root, folder: identity(folder), file: identity(file), objects: identity(objects) };
+}
+export function checkCatalogPin(directory: string, expected: CatalogPin) {
+  const now = pinCatalog(directory);
+  if (now.root !== expected.root || !sameIdentity(now.folder, expected.folder) ||
+      !sameIdentity(now.file, expected.file) || !sameIdentity(now.objects, expected.objects))
+    throw Error("Catalog changed. Reconnect the original and check pending copies.");
+}
+
 function sameFile(before: Stats, after: Stats) {
   return (
     sameIdentity(before, after) &&
@@ -80,10 +105,9 @@ async function withFileCleanup<T>(run: () => Promise<T>, cleanup: () => Promise<
 }
 
 function relativeFilename(name: unknown): name is string {
+  // Check segments without allocating a string for every separator.
   return (
-    typeof name === "string" &&
-    !isAbsolute(name) &&
-    name.split("/").every((p) => !!p && p !== ".." && p !== "." && !/[\\:\0]/.test(p))
+    typeof name === "string" && !isAbsolute(name) && !/[\\:\0]|(?:^|\/)\.{0,2}(?:\/|$)/.test(name)
   );
 }
 
@@ -234,9 +258,6 @@ async function syncDirectory(path: string) {
   );
 }
 
-const latestRows =
-  "SELECT * FROM history WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY name COLLATE BINARY) ORDER BY name COLLATE BINARY";
-
 function checkHistory(db: DatabaseSync) {
   const table = db
     .prepare(
@@ -293,6 +314,37 @@ function hasCopyQueue(db: DatabaseSync) {
   return true;
 }
 
+// These are fixed SQL expressions. Check byte lengths before scanning or
+// returning damaged TEXT. A native path of 32,767 UTF-16 units fits even
+// at three UTF-8 bytes per unit. Historical queue keys need not be UUIDs.
+const maxCatalogText = 128 * 1024;
+function registerCatalogText(db: DatabaseSync) {
+  const encoding = String(db.prepare("PRAGMA encoding").get()?.encoding);
+  const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
+  db.function("vitrine_text", { deterministic: true, directOnly: true }, (bytes) => {
+    if (!(bytes instanceof Uint8Array)) return null;
+    try {
+      const value = decoder.decode(bytes);
+      return value.includes("\0") ? null : value;
+    } catch {
+      return null;
+    }
+  });
+}
+function checkedText(column: string, bytes = maxCatalogText) {
+  return `CASE WHEN octet_length(${column}) BETWEEN 1 AND ${bytes}
+    THEN vitrine_text(CAST(${column} AS BLOB)) END`;
+}
+
+// Working catalogs, migration and detached verification use the same
+// projection. A truncated name can identify a different file.
+const historyColumns = `revision, ${checkedText("name")} AS name,
+  ${checkedText("digest", 128)} AS digest, ${checkedText("mode", 18)} AS mode,
+  bytes, width, height`;
+const latestRows = `SELECT ${historyColumns} FROM history
+  WHERE revision IN (SELECT MAX(revision) FROM history GROUP BY history.name COLLATE BINARY)
+  ORDER BY history.name COLLATE BINARY`;
+
 // References have no local bytes to probe. Check their metadata by the
 // same rules as managed revisions, including retired entries. Detect NUL
 // in SQLite before the driver can truncate it to a valid-looking prefix.
@@ -300,14 +352,12 @@ async function validateSnapshotHistory(db: DatabaseSync, signal?: AbortSignal) {
   let revisions = 0,
     references = 0;
   const rows = db.prepare(`
-    SELECT revision, name, digest, mode, bytes, width, height,
-      instr(name, char(0)) OR instr(digest, char(0)) OR instr(mode, char(0)) AS truncated
+    SELECT ${historyColumns}
     FROM history ORDER BY revision
   `);
   for (const row of rows.iterate()) {
     const { revision, name, digest, mode, bytes, width, height } = row;
     if (
-      row.truncated ||
       typeof revision !== "number" ||
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
@@ -340,9 +390,11 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
   // node:sqlite may truncate text at NUL. Check the original SQL values
   // before accepting a shortened path, job key or checksum.
   const jobs = db.prepare(`
-    SELECT q.id, q.name, q.digest,
-      instr(q.id, char(0)) OR instr(q.name, char(0)) OR instr(q.digest, char(0)) AS truncated,
-      q.prior IS NULL OR q.name = h.name COLLATE BINARY AS validPrior
+    SELECT ${checkedText("q.id")} AS id, ${checkedText("q.name")} AS name,
+      ${checkedText("q.digest", 128)} AS digest,
+      CASE WHEN q.prior IS NULL THEN 1
+           WHEN octet_length(q.name) <= ${maxCatalogText} AND octet_length(h.name) <= ${maxCatalogText}
+           THEN q.name = h.name COLLATE BINARY END AS validPrior
     FROM copy_queue AS q LEFT JOIN history AS h ON h.revision = q.prior
     ORDER BY q.id COLLATE BINARY
   `);
@@ -358,7 +410,6 @@ async function snapshotQueueSize(db: DatabaseSync, signal?: AbortSignal) {
       !relativeFilename(row.name) ||
       typeof row.digest !== "string" ||
       !/^[a-f0-9]{64}$/.test(row.digest) ||
-      row.truncated ||
       !row.validPrior
     )
       throw Error("Invalid snapshot queue entry.");
@@ -373,7 +424,7 @@ function checkBinding(db: DatabaseSync, key?: string) {
   // Some node:sqlite versions return only the prefix before an embedded NUL.
   const binding = db
     .prepare(
-      "SELECT fingerprint FROM source_binding WHERE slot=1 AND length(fingerprint)=64 AND instr(fingerprint,char(0))=0",
+      `SELECT ${checkedText("fingerprint", 128)} AS fingerprint FROM source_binding WHERE slot=1`,
     )
     .get()?.fingerprint;
   if (typeof binding !== "string" || !/^[a-f0-9]{64}$/.test(binding))
@@ -389,9 +440,10 @@ function checkBinding(db: DatabaseSync, key?: string) {
 // recorded bytes. Earlier revisions may legitimately no longer exist there.
 async function verifyLegacySource(db: DatabaseSync, input: string) {
   const scanned = new Map<string, Stats>();
-  for (const { name, digest } of db.prepare(latestRows).all()) {
+  for (const { name, digest, mode } of db.prepare(latestRows).all()) {
     try {
-      if (typeof name !== "string") throw Error("Invalid catalog entry.");
+      if (typeof name !== "string" || (mode !== "reference" && mode !== "copy"))
+        throw Error("Invalid catalog entry.");
       const { bytes, info } = await readRegular(input, name);
       if (sha(bytes) !== digest) throw Error("Image mismatch.");
       scanned.set(name, info);
@@ -455,8 +507,11 @@ export async function openLocalLibrary(
   source?: string,
   intent: "open" | "resume" = "open",
   watchedRoot?: BigIntStats,
+  expectedCatalog?: CatalogPin,
 ) {
   const root = await realpath(directory);
+  const folder = lstatSync(root, { bigint: true });
+  if (expectedCatalog) checkCatalogPin(directory, expectedCatalog);
   const input =
     source === undefined
       ? undefined
@@ -488,14 +543,14 @@ export async function openLocalLibrary(
   const catalog = join(root, "catalog.sqlite");
   // Open disconnected catalogs read-only. A missing input must never create
   // an empty catalog in an unintended location.
-  let existing = false;
+  let existing: BigIntStats | undefined;
   for (const path of [catalog, catalog + "-wal", catalog + "-shm", catalog + "-journal"]) {
-    const info = await lstat(path).catch((error) => {
+    const info = await lstat(path, { bigint: true }).catch((error) => {
       if (error.code !== "ENOENT") throw error;
       return undefined;
     });
     if (info && !info.isFile()) throw Error("Linked or invalid catalog file.");
-    if (path === catalog) existing = !!info;
+    if (path === catalog) existing = info;
     else if (info && !existing) throw Error("Missing desktop catalog. Keep its recovery files.");
   }
   if (!existing) {
@@ -515,15 +570,29 @@ export async function openLocalLibrary(
         throw Error("Missing desktop catalog. Recover the index before importing.");
     }
   }
+  // A post-open stat alone can attach the first database handle to
+  // the second catalog's object directory. Check both sides of open.
+  function checkCatalogFile() {
+    if (realpathSync.native(directory) !== root ||
+        !sameIdentity(folder, lstatSync(root, { bigint: true })) ||
+        (existing && !sameIdentity(existing, lstatSync(catalog, { bigint: true }))))
+      throw Error("Catalog file changed. Reopen the catalog.");
+  }
+  checkCatalogFile();
+  if (expectedCatalog) checkCatalogPin(directory, expectedCatalog);
   const db = new DatabaseSync(catalog, { readOnly: !input });
   try {
+    const created = !existing;
+    existing ??= lstatSync(catalog, { bigint: true });
+    checkCatalogFile();
     db.exec("PRAGMA busy_timeout=3000;");
+    registerCatalogText(db);
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (intent === "resume" && version !== 2)
       throw Error("Open the current desktop catalog before resuming copies.");
     if (version !== 0 && version !== 1 && version !== 2)
       throw Error("Unsupported desktop catalog version.");
-    if (version === 0 && (existing || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()))
+    if (version === 0 && (!created || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()))
       throw Error("Unrecognized desktop catalog.");
     if (version !== 0) {
       checkHistory(db);
@@ -532,13 +601,15 @@ export async function openLocalLibrary(
       if (input) hasCopyQueue(db);
     }
     const binding = version === 2 ? checkBinding(db, key) : key;
-    const catalogFile = await lstat(catalog);
+    checkCatalogFile();
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
     const legacy = version === 1 && input ? await verifyLegacySource(db, input) : undefined;
     if (input && intent === "open") await mkdir(objects, { recursive: true, mode: 0o700 });
     const objectRoot = await lstat(objects, { bigint: true });
     if (!objectRoot.isDirectory() || (await realpath(objects)) !== objects)
       throw Error("Linked or invalid object directory.");
+    checkCatalogFile();
+    if (expectedCatalog) checkCatalogPin(directory, expectedCatalog);
     function checkObjectRoot() {
       // A link back to a moved directory leaves all child identities intact.
       if (!sameIdentity(objectRoot, lstatSync(objects, { bigint: true })))
@@ -562,16 +633,21 @@ export async function openLocalLibrary(
       }
     }
     const latest = db.prepare(
-      "SELECT * FROM history WHERE name=? COLLATE BINARY ORDER BY revision DESC LIMIT 1",
+      `SELECT ${historyColumns} FROM history WHERE history.name=? COLLATE BINARY ORDER BY revision DESC LIMIT 1`,
     );
     const add = db.prepare(
       "INSERT INTO history(name,digest,mode,bytes,width,height) VALUES (?,?,?,?,?,?)",
     );
     // Keep the optional queue beside history so a successful import can
     // consume its request atomically. Offline opens never create the table.
+    function checkQueueId(id: string) {
+      if (typeof id !== "string" || !id || id.length > maxCatalogText || id.includes("\0") || /[\uD800-\uDFFF]/u.test(id))
+        throw Error("Invalid queued copy.");
+    }
     // During a drain, probe the primary key instead of grouping every pending
     // page for each failed job. Another writer can consume it between checks.
     function hasPendingCopy(id: string) {
+      checkQueueId(id);
       return (
         hasCopyQueue(db) &&
         !!db.prepare("SELECT 1 FROM copy_queue WHERE id=? COLLATE BINARY LIMIT 1").get(id)
@@ -579,11 +655,17 @@ export async function openLocalLibrary(
     }
     function pendingCopies() {
       if (!hasCopyQueue(db)) return [];
-      return db
-        .prepare(
-          "SELECT id, count(*) AS pages FROM copy_queue GROUP BY id COLLATE BINARY ORDER BY min(rowid)",
-        )
-        .all();
+      // A damaged ID must never be returned as a valid prefix to a worker.
+      const jobs = db.prepare(`
+        SELECT ${checkedText("q.id")} AS id, count(*) AS pages
+        FROM copy_queue AS q GROUP BY q.id COLLATE BINARY ORDER BY min(q.rowid)
+      `);
+      const pending = [];
+      for (const job of jobs.iterate()) {
+        if (typeof job.id !== "string") throw Error("Invalid queued copy.");
+        pending.push(job);
+      }
+      return pending;
     }
     // The scan happens outside SQLite's write lock. Check file identities
     // and the source root just before committing either a job or a batch.
@@ -610,6 +692,7 @@ export async function openLocalLibrary(
     // request as well as publish one. Switch only just before writing,
     // to avoid a hot rollback journal that needs a writable reopen.
     function prepareWrite(signal?: AbortSignal, pollStop?: () => void) {
+      checkCatalogFile();
       if (intent !== "resume" || db.isTransaction) return;
       if (db.prepare("PRAGMA journal_mode").get()?.journal_mode === "wal") return;
       pollStop?.();
@@ -653,7 +736,7 @@ export async function openLocalLibrary(
           addPage.run(id, name, digest, prior);
         }
         checkSourceSnapshot(source, scanned);
-        if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+        checkCatalogFile();
         db.exec("COMMIT");
         return id;
       } catch (error) {
@@ -665,7 +748,7 @@ export async function openLocalLibrary(
     function cancelCopy(id: string) {
       if (!key) throw Error("Reconnect the source before cancelling.");
       checkBinding(db, key);
-      if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+      checkCatalogFile();
       if (!hasPendingCopy(id)) return 0;
       prepareWrite();
       return db.prepare("DELETE FROM copy_queue WHERE id=? COLLATE BINARY").run(id).changes;
@@ -676,22 +759,61 @@ export async function openLocalLibrary(
       progress?: (done: number) => void,
       pollStop?: () => void,
     ) {
+      signal?.throwIfAborted();
+      checkQueueId(id);
       await connectedSource();
       if (!hasCopyQueue(db)) throw Error("Unknown or completed copy.");
-      const rows = db
-        .prepare(
-          "SELECT name,digest,prior FROM copy_queue WHERE id=? COLLATE BINARY ORDER BY rowid LIMIT 4097",
+      // Validate the whole plan before touching any input. A superseded prior
+      // is valid only when it still identifies this exact path. Use zero for
+      // a broken revision so NULL can retain its meaning of no prior image.
+      const rows = db.prepare(`
+        SELECT ${checkedText("q.id")} IS NOT NULL AS validId, ${checkedText("q.name")} AS name,
+          ${checkedText("q.digest", 128)} AS digest,
+          CASE WHEN q.prior IS NULL THEN NULL
+            WHEN q.prior BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+              AND ${checkedText("q.name")} = ${checkedText("h.name")} COLLATE BINARY
+              THEN q.prior ELSE 0 END AS prior
+        FROM copy_queue AS q LEFT JOIN history AS h ON h.revision=q.prior
+        WHERE q.id=? COLLATE BINARY ORDER BY q.rowid LIMIT 4097
+      `);
+      const expected = new Map<string, { digest: string; prior: number | null }>();
+      for (const row of rows.iterate(id)) {
+        const { name, digest, prior } = row;
+        if (
+          !row.validId ||
+          expected.size >= 4096 ||
+          !relativeFilename(name) ||
+          expected.has(name) ||
+          typeof digest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(digest) ||
+          (prior !== null && (typeof prior !== "number" || prior < 1))
         )
-        .all(id);
-      if (!rows.length) throw Error("Unknown or completed copy.");
-      if (rows.length > 4096) throw Error("Invalid queued copy.");
-      const expected = new Map(
-        rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
-      );
+          throw Error("Invalid queued copy.");
+        expected.set(name, { digest, prior });
+      }
+      if (!expected.size) throw Error("Unknown or completed copy.");
+      // A replacement plan can have the same job key and page count.
+      // Compare ordered metadata again while holding the publication lock.
+      function checkPlan() {
+        const pages = expected.entries();
+        for (const row of rows.iterate(id)) {
+          const page = pages.next();
+          if (
+            page.done ||
+            !row.validId ||
+            row.name !== page.value[0] ||
+            row.digest !== page.value[1].digest ||
+            row.prior !== page.value[1].prior
+          )
+            throw Error("Queued copy changed. Review the current request.");
+        }
+        // A removed tail or cancelled job is caught by the DELETE count.
+      }
       try {
         return await importBatch([...expected.keys()], "copy", signal, progress, {
           id,
           expected,
+          checkPlan,
           pollStop,
         });
       } catch (error) {
@@ -719,17 +841,14 @@ export async function openLocalLibrary(
         | {
             id: string;
             expected: Map<string, { digest: unknown; prior: unknown }>;
+            checkPlan: () => void;
             pollStop?: () => void;
           },
     ) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
       const queued = request === "watch" ? undefined : request;
       const names = queued ? selection : selectionPaths(selection);
-      async function checkCatalog() {
-        if (!sameIdentity(catalogFile, await lstat(catalog)))
-          throw Error("Catalog file changed. Reopen the catalog.");
-      }
-      await checkCatalog();
+      checkCatalogFile();
       if (mode === "copy") checkObjectRoot();
       const source = await connectedSource();
       checkBinding(db, key);
@@ -744,7 +863,20 @@ export async function openLocalLibrary(
         const digest = sha(bytes);
         if (queued && queued.expected.get(name)?.digest !== digest)
           throw Error("Queued image changed. Restore the original or queue a new copy.");
-        if (mode === "copy" && !managed.has(digest))
+        // Reference scans keep unchanged managed revisions. Verify their
+        // object too, rebuilding only a missing file from matching bytes.
+        const prior = request === "watch" && mode === "reference" ? latest.get(name) : undefined;
+        const retained = prior?.mode === "copy" && prior.digest === digest;
+        if (retained) {
+          checkObjectRoot();
+          if (
+            prior.bytes !== bytes.length ||
+            prior.width !== dimensions.width ||
+            prior.height !== dimensions.height
+          )
+            throw Error("Catalog metadata does not match the image.");
+        }
+        if ((mode === "copy" || retained) && !managed.has(digest))
           managed.set(digest, await persist(objects, digest, bytes, checkObjectRoot, signal));
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
         if (progress) ignoreObserverRejection(progress(pending.length));
@@ -766,6 +898,7 @@ export async function openLocalLibrary(
         signal?.throwIfAborted();
         checkBinding(db, key);
         // A cancelled or competing worker cannot publish stale results.
+        queued?.checkPlan();
         if (queued && cancelCopy(queued.id) !== names.length)
           throw Error("Queued copy was cancelled or completed elsewhere.");
         let saved = 0;
@@ -794,9 +927,8 @@ export async function openLocalLibrary(
             throw Error("Stored object changed during import. Retry the batch.");
         }
         checkSourceSnapshot(source, scanned);
-        if (mode === "copy") checkObjectRoot();
-        if (!sameIdentity(catalogFile, lstatSync(catalog)))
-          throw Error("Catalog file changed. Reopen the catalog.");
+        if (mode === "copy" || managed.size) checkObjectRoot();
+        checkCatalogFile();
         queued?.pollStop?.();
         signal?.throwIfAborted();
         db.exec("COMMIT");
@@ -808,11 +940,14 @@ export async function openLocalLibrary(
       }
     }
     function list(limit = -1) {
-      return db.prepare(latestRows + " LIMIT ?").all(limit);
+      const rows = db.prepare(latestRows + " LIMIT ?").all(limit);
+      if (rows.some(({ name, digest, mode }) => name === null || digest === null || mode === null))
+        throw Error("Invalid offline catalog entry.");
+      return rows;
     }
     async function read(revision: number, signal?: AbortSignal) {
       signal?.throwIfAborted();
-      const row = db.prepare("SELECT * FROM history WHERE revision=?").get(revision);
+      const row = db.prepare(`SELECT ${historyColumns} FROM history WHERE revision=?`).get(revision);
       if (!row || typeof row.digest !== "string" || !/^[a-f0-9]{64}$/.test(row.digest))
         throw Error("Unknown image.");
       if ((row.mode !== "copy" && row.mode !== "reference") || typeof row.name !== "string")
@@ -916,6 +1051,7 @@ export async function openLocalLibrary(
         queued = 0,
         bytes = 0;
       try {
+        registerCatalogText(copied);
         if (copied.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
           throw Error("Snapshot catalog failed verification.");
         // The connected host binds to v2. Disconnected v1 must stay v1.
@@ -1002,7 +1138,7 @@ export async function openLocalLibrary(
     }
     function checkInventoryRoots() {
       checkObjectRoot();
-      if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+      checkCatalogFile();
     }
     return {
       snapshot: createSnapshot,
@@ -1143,6 +1279,7 @@ export async function verifyRecoverySnapshot(
   checkDetached();
   const db = new DatabaseSync(pathToFileURL(catalog).href + "?immutable=1", { readOnly: true });
   try {
+    registerCatalogText(db);
     if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
       throw Error("Snapshot catalog failed verification.");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;

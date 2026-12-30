@@ -121,7 +121,7 @@ export function Inspector({
                     value={title}
                     onChange={(event) => setTitle(event.target.value)}
                     onBlur={() => void save({ title })}
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
@@ -130,7 +130,7 @@ export function Inspector({
                     value={artist}
                     onChange={(event) => setArtist(event.target.value)}
                     onBlur={() => void save({ artist })}
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
@@ -138,7 +138,7 @@ export function Inspector({
                   <select
                     value={piece.shelfId}
                     onChange={(event) => void save({ shelfId: event.target.value })}
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   >
                     {shelves.map((shelf) => (
                       <option key={shelf.id} value={shelf.id}>
@@ -154,7 +154,7 @@ export function Inspector({
                     onChange={(event) => setTags(event.target.value)}
                     onBlur={() => void save({ tags: parseTags(tags) })}
                     placeholder="study, night, reference"
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case placeholder:text-muted"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case placeholder:text-muted"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
@@ -164,7 +164,7 @@ export function Inspector({
                     onChange={(event) => setNotes(event.target.value)}
                     onBlur={() => void save({ notes })}
                     rows={4}
-                    className="rounded-md border border-line bg-bg px-3 py-2 text-base tracking-normal text-fg normal-case"
+                    className="rounded-md border border-muted bg-bg px-3 py-2 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <p className="text-sm text-muted">

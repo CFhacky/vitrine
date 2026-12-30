@@ -725,6 +725,27 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   const originalDigest = () => phone.locator(".vr-pages img").first().evaluate(async img =>
     Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await (await fetch(img.src)).arrayBuffer())))
   );
+  // Separate persistence failures from a stalled or unavailable library.
+  // Only inspect the synthetic reader position and its trim preference.
+  const savedReader = () => phone.evaluate(() => {
+    const page = JSON.parse(localStorage.getItem("vitrine-progress") ?? "{}").history?.[0];
+    const key = "vitrine-reader:s" + page?.split("-")[0];
+    return { page, trim: JSON.parse(localStorage.getItem(key) ?? "{}").trim };
+  });
+  async function reopenTrimmedPage() {
+    const saved = await savedReader();
+    assert.match(saved.page ?? "", /^[123]-1-[1-6]$/, "Missing Chapter 1 history before reload");
+    assert.equal(saved.trim, 5, "Trim preference did not persist before reload");
+    await phone.reload();
+    const ready = phone.locator('button[aria-label="Cabinet backup"]:enabled');
+    const unavailable = phone.getByRole("heading", { name: "Library unavailable" });
+    await ready.or(unavailable).first().waitFor();
+    assert.equal(await unavailable.count(), 0, "Storage unavailable after reader reload");
+    assert.deepEqual(await savedReader(), saved, "Reload changed the saved reader position or trim");
+    const resume = button(phone, "Resume");
+    assert(await resume.isVisible(), "Library opened without Resume for a saved page");
+    await resume.click();
+  }
   const white = [255,255,255,255];
   const original = await originalDigest();
   assert.deepEqual(await borderColor(phone),white);
@@ -732,16 +753,27 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
   const margin = phone.getByRole("slider",{name:"Trim margins",exact:true});
   const supported = await phone.evaluate(()=>CSS.supports("object-view-box","inset(5%)"));
   if (supported) {
-    await margin.focus();
+    await phone.setViewportSize({ width: 320, height: 240 });
+    await phone.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+    await phone.getByLabel("Direction").press("Tab");
     for(let i=0;i<5;i++) await phone.keyboard.press("ArrowRight");
     assert.equal(await margin.getAttribute("aria-valuetext"),"5% per edge");
+    assert(await margin.evaluate(input => {
+      const dialog = input.closest('[role="dialog"]');
+      const bounds = dialog.getBoundingClientRect();
+      const r = input.getBoundingClientRect();
+      return document.activeElement === input && r.width >= 128 && r.height >= 44 &&
+        r.top >= bounds.top && r.bottom <= bounds.bottom &&
+        dialog.scrollWidth <= dialog.clientWidth + 1;
+    }), "Trim slider must stay visible and usable at 320 × 240 with 200% text");
+    await phone.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+    await phone.setViewportSize({ width: 390, height: 780 });
     await press("Done");
     const trimmed = await borderColor(phone);
     assert.notDeepEqual(trimmed,white);
     await phone.keyboard.press("t");
     assert.deepEqual(await borderColor(phone),white);
-    await phone.reload();
-    await press("Resume");
+    await reopenTrimmedPage();
     assert.deepEqual(await borderColor(phone),trimmed);
     assert.deepEqual(await originalDigest(),original);
     await press("Reading settings");
@@ -759,8 +791,7 @@ async function checkNotebook({ freshCabinet, button, seed, errors }) {
     const key = Object.keys(localStorage).find(key=>key.startsWith("vitrine-reader:"));
     localStorage.setItem(key,JSON.stringify({...JSON.parse(localStorage.getItem(key)), trim:5}));
   });
-  await phone.reload();
-  await press("Resume");
+  await reopenTrimmedPage();
   assert.deepEqual(await borderColor(phone),white);
   await press("Reading settings");
   await phone.getByText(/This browser cannot trim/).waitFor();

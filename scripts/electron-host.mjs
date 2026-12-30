@@ -1,5 +1,6 @@
 // Bundled into a fresh temporary directory as CommonJS. Test only.
 import assert from "node:assert/strict";
+import { fixtureCode } from "./electron-bundle.mjs";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -12,11 +13,14 @@ import { once } from "node:events";
 import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 import { openResumableBook } from "../src/desktop/offline-resume.ts";
 
-const source = join(__dirname, "fixture-input");
+// The launcher creates a new state directory outside the read-only bundle.
+const state = process.env.VITRINE_ELECTRON_STATE;
+assert.ok(state, "Launch through scripts/electron-reader.mjs.");
+const source = join(state, "fixture-input");
 const phase = process.env.VITRINE_ELECTRON_FIXTURE;
 const session = phase === "preview" || phase === "proof";
-const storage = join(__dirname, phase === "initial" ? "fixture-catalog" : "recovered");
-const receipt = join(__dirname, "catalog-digest");
+const storage = join(state, phase === "initial" ? "fixture-catalog" : "recovered");
+const receipt = join(state, "catalog-digest");
 
 // Run the same bundled catalog code off the Electron main thread. The
 // first worker exits after staging one object, before SQLite publication.
@@ -33,7 +37,7 @@ async function resumeJob() {
 }
 
 async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
-  const profile = join(__dirname, "profile-" + phase);
+  const profile = join(state, "profile-" + phase);
   mkdirSync(profile, { recursive: true });
   app.setPath("userData", profile);
   app.setPath("sessionData", profile);
@@ -421,9 +425,9 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     // progress marker, input drive or the original catalog.
     const live = await openLocalLibrary(storage);
     try {
-      const { directory, catalogDigest } = await live.snapshot(__dirname);
+      const { directory, catalogDigest } = await live.snapshot(state);
       await writeFile(receipt, catalogDigest, { flag: "wx" });
-      await rename(directory, join(__dirname, "recovered"));
+      await rename(directory, join(state, "recovered"));
     } finally {
       live.close();
     }
@@ -447,13 +451,13 @@ if (isMainThread) {
   run(electron).then(
     () => electron.app.exit(0),
     (error) => {
-      console.error("Electron fixture failed:", error.message);
+      console.error("Vitrine fixture failure", fixtureCode(error?.code));
       electron.app.exit(1);
     },
   );
 } else {
   resumeJob().catch((error) => {
-    console.error("Copy fixture failed:", error.message);
+    console.error("Vitrine fixture failure", fixtureCode(error?.code));
     process.exitCode = 1;
   });
 }
