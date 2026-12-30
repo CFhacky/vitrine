@@ -1,3 +1,4 @@
+import { validateBackupPreferences } from "@/lib/backup-preferences";
 import { inspectRawRecords } from "@/lib/audit-storage";
 import { pageDigest } from "@/lib/page-digest";
 import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
@@ -216,6 +217,7 @@ export function BackupPanel({disabled=false, onRepair}: {
  const file=e.target.files?.[0];if(!file)return;
  setCopy(null);e.target.value="";
  void run(async()=>{const data=await decodeBackup(file);
+ validateBackupPreferences(data.preferences);
  const records=inspectRawRecords(data.shelves,data.pages);
  if(records.issues.some(i=>i.severity==="error")) throw Error("Malformed cabinet records. This backup cannot be restored.");
  setCopy(data);

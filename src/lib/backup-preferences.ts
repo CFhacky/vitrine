@@ -1,0 +1,108 @@
+import { NOTEBOOK_KEY, readNotes } from "./notebook.ts";
+import { SERIES_METADATA_KEY, decodeSeriesRecords } from "./series-metadata.ts";
+import { STUDIO_KEY, readVolumes } from "./studio.ts";
+import { WAITING_KEY, readWaiting } from "./waiting-imports.ts";
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function id(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function placements(value: unknown) {
+  return (
+    record(value) &&
+    Object.entries(value).every(([key, page]) => id(key) && id(page))
+  );
+}
+
+function readingOptions(value: Record<string, unknown>) {
+  return (
+    (value.rtl === undefined || typeof value.rtl === "boolean") &&
+    (value.fit === undefined ||
+      value.fit === "width" ||
+      value.fit === "height" ||
+      value.fit === "page")
+  );
+}
+
+// Older progress records predate bookmarks and export history. Missing fields
+// take readProgress defaults. Present fields must survive restore without loss.
+function progress(value: unknown) {
+  if (!record(value) || !readingOptions(value)) return false;
+  if (value.page !== undefined && !placements(value.page)) return false;
+  return ["seen", "history", "bookmarks", "exported"].every((key) => {
+    const rows = value[key];
+    return rows === undefined || (Array.isArray(rows) && rows.every(id));
+  });
+}
+
+function reader(value: unknown) {
+  return (
+    record(value) &&
+    readingOptions(value) &&
+    (value.mode === undefined ||
+      value.mode === "single" ||
+      value.mode === "spread" ||
+      value.mode === "scroll") &&
+    (value.cover === undefined || typeof value.cover === "boolean")
+  );
+}
+
+function blocked(value: unknown) {
+  const hashes = (rows: unknown) =>
+    Array.isArray(rows) &&
+    rows.every(
+      (hash) => typeof hash === "string" && /^[a-f0-9]{16}$/i.test(hash),
+    );
+  // Legacy backups stored an unscoped list rather than a map by shelf.
+  return hashes(value) || (record(value) && Object.values(value).every(hashes));
+}
+
+function validate(key: string, raw: string) {
+  switch (key) {
+    case NOTEBOOK_KEY:
+      readNotes({ getItem: () => raw });
+      return true;
+    case SERIES_METADATA_KEY:
+      decodeSeriesRecords(raw);
+      return true;
+    case STUDIO_KEY:
+      readVolumes(raw);
+      return true;
+    case WAITING_KEY:
+      readWaiting(raw);
+      return true;
+    case "vitrine-progress":
+      return progress(JSON.parse(raw));
+    case "vitrine-covers":
+      return placements(JSON.parse(raw));
+    case "vitrine-blocked-hashes":
+      return blocked(JSON.parse(raw));
+    case "vitrine-theme":
+      return ["archive", "midnight", "mono"].includes(raw);
+    default:
+      // The restore panel applies an allowlist. Ignore unfamiliar keys.
+      return !key.startsWith("vitrine-reader:") || reader(JSON.parse(raw));
+  }
+}
+
+/** Read-only preflight. Call before changing local storage or IndexedDB. */
+export function validateBackupPreferences(
+  values: Record<string, string | null>,
+): void {
+  if (!record(values)) throw new Error("Invalid backup preferences.");
+  for (const [key, raw] of Object.entries(values)) {
+    if (raw === null) continue;
+    try {
+      if (typeof raw === "string" && validate(key, raw)) continue;
+    } catch {
+      // Do not expose note contents or other raw data in parser errors.
+    }
+    throw new Error(
+      "Invalid backup preference " + key + ". Restore cancelled.",
+    );
+  }
+}

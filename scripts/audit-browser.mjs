@@ -271,7 +271,8 @@ try {
   await button(p,"Cabinet backup").click();
   await button(p,"Verify cabinet").click();
   await waitMessage(p,"0 findings");
-  await p.evaluate(()=>localStorage.setItem("vitrine-series-meta-v1",JSON.stringify({s1:{author:"Rowan"}})));
+  const metadata = { s1: { alternateTitle: "", author: "Rowan", artist: "", tags: [], status: "", notes: "", arcs: [] } };
+  await p.evaluate(records => localStorage.setItem("vitrine-series-meta-v1", JSON.stringify(records)), metadata);
   const [download]=await Promise.all([p.waitForEvent("download"),button(p,"Download backup").click()]);
   const path=join(dir,"repaired.vitrine");
   await download.saveAs(path);
@@ -281,7 +282,7 @@ try {
   await waitMessage(restored,"Verified 2 pages");
   await button(restored,"Restore into empty cabinet").click();
   await restored.locator(".vt-volume").first().waitFor();
-  assert.equal(await restored.evaluate(()=>JSON.parse(localStorage.getItem("vitrine-series-meta-v1")).s1.author),"Rowan");
+  assert.deepEqual(await restored.evaluate(() => JSON.parse(localStorage.getItem("vitrine-series-meta-v1"))), metadata);
   for(const page of [p,restored]){
     await page.reload();
     await button(page,"Cabinet backup").click();

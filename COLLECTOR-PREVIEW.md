@@ -40,13 +40,17 @@ Use the folder picker for local image trees. Review names, layout and selected c
 
 Open a series to enter alternate title, author, artist, status, tags and notes. Name an arc by selecting chapters or a range. The same chapter can appear in multiple arcs without copying its pages. Search for an author or arc from the library. Series details are included in new backups.
 
+When opening a backup, Vitrine checks saved reading settings, notes, story arcs, volumes and import queue entries before enabling restore. A rejected backup leaves the destination unchanged.
+
 Run Verify cabinet before replacing damaged images. A replacement keeps the same page ID and retains the previous bytes for undo. Retained versions consume storage and are included in backups. Keep an independent backup on another drive. A malformed record may require manual recovery.
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and six Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and seven Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
+
+For a separate startup benchmark, run **node scripts/startup-browser.mjs**. It uses a temporary Chrome profile seeded with 1,000 generated JPEGs, restarts the browser three times and reports median times from navigation. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
 ## Limits
 
