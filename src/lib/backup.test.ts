@@ -6,6 +6,7 @@ import {
   encodeBackup,
   decodeBackup,
   inspectBackup,
+  verifyTransferBackup,
   type CabinetCopy,
   type BackupProgress,
 } from "./backup.ts";
@@ -191,6 +192,39 @@ test("metadata-only verification honours cancellation requested after the final 
   });
   await assert.rejects(operation, { name: "AbortError" });
   assert.deepEqual(await decodeBackup(file), copy);
+});
+
+test("duplicate JSON names cannot hide earlier metadata in a checksummed archive", async () => {
+  const json = JSON.stringify({
+    shelves: source.shelves,
+    pages: [],
+    journal: { jobs: [], quarantine: [] },
+    preferences: { "vitrine-theme": "mono" },
+  });
+  const outer = JSON.stringify({ format: "vitrine-1", images: [], json });
+  const inner = json.replace('"mono"', '"mono", "vitrine-\\u0074heme": null');
+  for (const text of [
+    outer.replace('"json":', '"json": "private", "json":'),
+    JSON.stringify({ format: "vitrine-1", images: [], json: inner }),
+  ]) {
+    await assert.rejects(decodeBackup(archive(Buffer.from(text))), {
+      message: "Invalid, damaged or unsupported Vitrine backup.",
+    });
+  }
+});
+
+test("full and delta restore reject payloads lost through missing or repeated part references", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const change of [
+    (copy: CabinetCopy) => delete copy.pages[0].originals,
+    (copy: CabinetCopy) => Object.assign(copy.pages[0], { blob: { imagePart: 2 } }),
+  ]) {
+    const invalid = await rewrite(full, change);
+    await assert.rejects(decodeBackup(invalid), /Invalid/);
+    await assert.rejects(encodeBackup(source, invalid), /Invalid/);
+    await assert.rejects(decodeBackup(await rewrite(delta, change), full), /Invalid/);
+  }
 });
 
 test("reject malformed jobs and held page metadata even with intact checksums", async () => {
@@ -581,5 +615,36 @@ test("a late metadata repair cannot make an invalid captured manifest exportable
       },
     }),
     /Invalid Vitrine backup source inventory/,
+  );
+});
+
+test("transfer verification requires all source digests in order and checks every byte", async () => {
+  const digests = ["first", "second"].map((text) => createHash("sha256").update(text).digest("hex"));
+  const copy = structuredClone(source);
+  copy.journal = { jobs: [], quarantine: [] };
+  copy.pages = ["first", "second"].map((text, i) => ({
+    ...metadata,
+    id: text,
+    order: i,
+    savedAt: i,
+    sourceDigest: digests[i],
+    blob: new Blob([text]),
+    bytes: text.length,
+  }));
+  const full = await encodeBackup(copy);
+  await verifyTransferBackup(full, digests);
+  await assert.rejects(verifyTransferBackup(full, [...digests].reverse()), /Incomplete/);
+  await assert.rejects(verifyTransferBackup(full, digests.slice(1)), /Incomplete/);
+  const damaged = new Blob([full.slice(0, -1), "!"]);
+  await assert.rejects(verifyTransferBackup(damaged, digests), /Invalid/);
+  copy.pages[0].sourceDigest = digests[1];
+  await assert.rejects(
+    verifyTransferBackup(await encodeBackup(copy), [digests[1], digests[1]]),
+    /Incomplete/,
+  );
+  copy.pages[0].sourceDigest = undefined;
+  await assert.rejects(
+    verifyTransferBackup(await encodeBackup(copy), [undefined, digests[1]]),
+    /Incomplete/,
   );
 });

@@ -1,3 +1,4 @@
+import { ExportIssue } from "./export-issue.ts";
 import type { NamedFile } from "./export-set.ts";
 
 // A repeatable source. A cancelled export may be retried with a new signal.
@@ -16,7 +17,7 @@ function checkName(name: string, seen: Set<string>) {
     name.split("/").some((part) => !part || part === "." || part === "..") ||
     new TextEncoder().encode(name).length > 65535
   )
-    throw Error("Duplicate or invalid archive path. Check the volume before saving.");
+    throw new ExportIssue("Duplicate or invalid archive path. Check the volume before saving.");
   seen.add(key);
 }
 
@@ -26,11 +27,11 @@ export async function* checkedArchive(plan: ArchivePlan, signal: AbortSignal) {
   for await (const file of plan.produce(signal)) {
     signal.throwIfAborted();
     checkName(file.name, names);
-    if (names.size > plan.length) throw Error("Unexpected extra archive files.");
+    if (names.size > plan.length) throw new ExportIssue("Unexpected extra archive files.");
     yield file;
     signal.throwIfAborted();
   }
-  if (names.size !== plan.length) throw Error("Missing archive files. Review this volume.");
+  if (names.size !== plan.length) throw new ExportIssue("Missing archive files. Review this volume.");
 }
 
 // Keep the existing classic ZIP path for readers that cannot open ZIP64.
@@ -43,7 +44,7 @@ export async function streamZip64(
 ) {
   signal.throwIfAborted();
   if (!Number.isSafeInteger(files.length) || files.length < 1)
-    throw Error("Choose at least one file.");
+    throw new ExportIssue("Choose at least one file.");
   // Eager callers can validate every path before opening a writable. A
   // streamed plan validates each path before writing, aborting on failure.
   if (Array.isArray(files)) {

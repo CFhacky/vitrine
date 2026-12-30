@@ -2,7 +2,7 @@
 export * from "../src/lib/restore-recovery";
 export * from "../src/lib/import-journal";
 export * from "../src/lib/cabinet-store";
-export { decodeBackup } from "../src/lib/backup";
+export { decodeBackup, encodeBackup } from "../src/lib/backup";
 export { validateBackupPreferences } from "../src/lib/backup-preferences";
 export { buildLibrary } from "../src/lib/library";
 export { readProgress } from "../src/lib/progress";

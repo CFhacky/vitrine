@@ -22,3 +22,12 @@ export async function checkedBlob(
   if ((await digestBytes(bytes)) !== digest) throw Error(mismatch);
   return new Blob([bytes], { type: blob.type });
 }
+
+// WebKit can invalidate a previously readable IndexedDB file as soon as
+// its owning record changes. Unknown browser engines take the safe path.
+// Avoid duplicating a full cabinet on verified Blink and Gecko desktops
+// and in Node, where the desktop export is built from owned buffers.
+export function detachStoredBlobs() {
+  return typeof window !== "undefined" &&
+    (!/Chrome\/|Firefox\//.test(navigator.userAgent) || /Apple/.test(navigator.vendor));
+}

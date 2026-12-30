@@ -2,16 +2,21 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "vite";
 import { chromium } from "playwright";
 import JSZip from "jszip";
 
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
 assert.equal(pkg.scripts.dev, "vite dev --host 127.0.0.1 --port 8080");
-const server = await createServer({ server: { port: 0 }, logLevel: "error" });
-let browser;
+// Worktrees may share installed dependencies. Keep the optimizer from
+// invalidating a running server's client modules or using its warm cache.
+const cacheDir = await mkdtemp(join(tmpdir(), "vitrine-privacy-"));
+let browser, server;
 try {
+  server = await createServer({ cacheDir, server: { port: 0 }, logLevel: "error" });
   assert.equal(server.config.server.host, "127.0.0.1");
   assert.equal(server.config.preview.host, "127.0.0.1");
   await server.listen();
@@ -93,6 +98,13 @@ try {
     });
   });
   const page = await context.newPage();
+  const documents = [];
+  page.on("response", (response) => {
+    const type = response.request().resourceType();
+    if (response.status() >= 400) errors.push("HTTP " + response.status() + " for " + type);
+    if (type === "document") documents.push(new URL(response.url()).origin);
+  });
+  page.on("requestfailed", (request) => errors.push("Failed " + request.resourceType() + " request"));
   page.on("pageerror", (e) => errors.push(e.message));
   const response = await page.goto(origin, { timeout: 90000 });
   assert.equal(response.status(), 200);
@@ -163,6 +175,8 @@ try {
   assert.deepEqual(unexpected, []);
   assert.ok(sockets > 0, "Expected to observe Vite's local socket");
   assert.deepEqual(errors, []);
+  // An optimizer reload can hide a failed first hydration behind a successful retry.
+  assert.deepEqual(documents, [origin, preview, origin], "Unexpected reload during hydration");
   assert.deepEqual(await context.cookies(), []);
   console.log(
     "PASS cold and warm launcher checks, accented filenames and query separators retained locally through reload and backup,",
@@ -174,6 +188,13 @@ try {
     "local GETs during backup, no cookies or unexpected requests.",
   );
 } finally {
-  await browser?.close();
-  await server.close();
+  try {
+    await browser?.close();
+  } finally {
+    try {
+      await server?.close();
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
 }

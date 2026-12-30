@@ -160,3 +160,20 @@ test("private shelf IDs and unknown extension names stay out of errors", () => {
         !error.message.includes("private"),
     );
 });
+
+test("known JSON settings reject duplicate names without logging the key or prior value", () => {
+  const secret = "private";
+  const raw = '{"seen":["private"],"\\u0073een":[]}';
+  assert.throws(
+    () => check({ "vitrine-progress": raw }),
+    (error: unknown) =>
+      error instanceof Error &&
+      error.message.includes("vitrine-progress") &&
+      !error.message.includes(secret),
+  );
+  // Repeating a name in separate objects or in prose is not a collision.
+  check({
+    "vitrine-future": raw,
+    "vitrine-progress": JSON.stringify({ seen: [String.raw`{ "a":1, "a":2 } \\`], page: { seen: "p" } }),
+  });
+});

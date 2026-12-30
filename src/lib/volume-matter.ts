@@ -1,3 +1,4 @@
+import { ExportIssue } from "./export-issue.ts";
 export type Matter = { front: string; back: string };
 export const MATTER_LIMIT = 360;
 export const MATTER_WIDTH = 1600;
@@ -45,7 +46,7 @@ export function drawMatter(canvas: HTMLCanvasElement, text: string) {
   canvas.width = MATTER_WIDTH;
   canvas.height = MATTER_HEIGHT;
   const ctx = canvas.getContext("2d");
-  if (!ctx) throw Error("A canvas is required to create volume text pages.");
+  if (!ctx) throw new ExportIssue("A canvas is required to create volume text pages.");
   ctx.fillStyle = "#f7f3e9";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.strokeStyle = "#9e7d4a";
@@ -65,7 +66,7 @@ export function drawMatter(canvas: HTMLCanvasElement, text: string) {
     );
     return;
   }
-  throw Error("Shorten the text on this page before exporting.");
+  throw new ExportIssue("Shorten the text on this page before exporting.");
 }
 
 export async function createMatterPage(text: string) {
@@ -73,7 +74,7 @@ export async function createMatterPage(text: string) {
   try {
     drawMatter(canvas, text);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob?.size) throw Error("Could not render the volume text page.");
+    if (!blob?.size) throw new ExportIssue("Could not render the volume text page.");
     return blob;
   } finally {
     canvas.width = canvas.height = 0;

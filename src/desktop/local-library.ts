@@ -533,8 +533,8 @@ export async function openLocalLibrary(
         throw error;
       }
     }
-    function list() {
-      return db.prepare(latestRows).all();
+    function list(limit = -1) {
+      return db.prepare(latestRows + " LIMIT ?").all(limit);
     }
     async function read(revision: number, signal?: AbortSignal) {
       signal?.throwIfAborted();

@@ -52,7 +52,7 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop and OCR tests, the production build and fifteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop and OCR tests, the production build and sixteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 

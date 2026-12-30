@@ -50,6 +50,7 @@ import { Inspector } from "@/components/cabinet/inspector";
 import { KeysSheet } from "@/components/cabinet/keys-sheet";
 import { PdfExportDialog, type PdfMode, type PdfQuality, type PdfProgress } from "@/components/cabinet/pdf-dialog";
 import { recordExport } from "@/lib/record-export";
+import { ExportIssue, exportMessage } from "@/lib/export-issue";
 import { streamZip64, type ArchiveFiles } from "@/lib/stream-archive";
 import { SaveDesk } from "@/components/cabinet/save-desk";
 import { appPath } from "@/lib/app-path";
@@ -270,11 +271,12 @@ async function savePdfBlob(blob: Blob, fileName: string) {
     // The picker callback runs before createWritable. Once the user chose
     // a destination, never redirect a failed write into Downloads.
     if (selected) {
-      throw new Error("Could not save the PDF to the chosen file. Check permissions and free space, then retry.");
+      throw new ExportIssue("Could not save the PDF to the chosen file. Check permissions and free space, then retry.");
     }
     // browser-fs-access already requests a download on unsupported browsers.
     // A rejected picker must never trigger a second, unapproved destination.
-    throw error;
+    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    throw new ExportIssue("Could not start saving the PDF. Check browser permissions and try again.");
   }
 }
 
@@ -1445,7 +1447,7 @@ function ReadyCabinet() {
           continue;
         }
         const original = readBlob(piece.id);
-        if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
+        if (!original) throw new ExportIssue("Stored image missing. Repair this chapter before exporting.");
         const rotation = chapter?.rotations?.get(piece.id);
         const crop = chapter?.crops?.get(piece.id);
         const derived = rotation || crop ? await editedStill(original, rotation, crop) : undefined;
@@ -1543,9 +1545,9 @@ function ReadyCabinet() {
     try {
       for await(const file of archiveFilesForPieces(list, "Vitrine", assembly, includeAddresses, matter)) files.push(file);
       if (new Set(files.map(f=>f.name.toLowerCase())).size !== files.length)
-        throw new Error("Duplicate output paths. Save these chapters individually.");
+        throw new ExportIssue("Duplicate output paths. Save these chapters individually.");
     } catch(error) {
-      toast.error(errorMessage(error,"Could not prepare export."));
+      toast.error(exportMessage(error, "Could not prepare export. Check the original pages and retry."));
       return;
     }
     if (files.length === 0) {
@@ -1652,7 +1654,7 @@ function ReadyCabinet() {
           signal.throwIfAborted();
           if (spreads.ends.has(piece.id)) continue;
           const original = pieceBlob(piece.id);
-          if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
+          if (!original) throw new ExportIssue("Stored image missing. Repair this chapter before exporting.");
           const angle = rotations.get(piece.id);
           const crop = crops.get(piece.id);
           const spread = spreads.starts.get(piece.id);
@@ -1736,9 +1738,9 @@ function ReadyCabinet() {
             });
           } catch (error) {
             if (error instanceof DOMException && error.name === "QuotaExceededError")
-              throw Error("Not enough space to save ZIP64. Check the destination, free space or export fewer chapters to a new file.");
+              throw new ExportIssue("Not enough space to save ZIP64. Check the destination, free space or export fewer chapters to a new file.");
             if (!signal.aborted && error instanceof DOMException && error.name === "AbortError")
-              throw Error("ZIP64 write interrupted. Check the destination before retrying.");
+              throw new ExportIssue("ZIP64 write interrupted. Check the destination before retrying.");
             throw error;
           }
           recordExport({ title: zipName, format: "ZIP64", count: files.length, outcome: "written" });
@@ -1754,9 +1756,13 @@ function ReadyCabinet() {
       setPdfDialogOpen(false);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
-      const message = errorMessage(error, "Could not create that PDF.");
-      if (volume) toast.error(message);
-      else setPdfError(message);
+      const message = exportMessage(error, stream
+        ? "Could not write ZIP64. Check the destination and free space, then retry."
+        : mode === "combined"
+          ? "Could not create that PDF. Review the original pages and retry."
+          : "Could not prepare the PDF ZIP. Review the original pages or export fewer chapters.");
+      if (volume) return message;
+      setPdfError(message);
     } finally {
       setPdfProgress(undefined);
     }

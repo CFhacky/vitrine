@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, open, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -155,27 +156,51 @@ for (const phase of ["encoding", "verification"]) {
   });
 }
 
-test("transfer rejects over-limit snapshots before opening any image", async (t) => {
-  const { db } = await fixture(t);
-  const [row] = db.list();
-  for (const [count, limit] of [
-    [4097, /4,096/],
-    [9, /256 MiB/],
-  ] as const) {
-    const oversized = {
-      ...db,
-      list: () =>
-        Array.from({ length: count }, (_, i) => ({
-          ...row,
-          name: i + ".png",
-          bytes: 32 * 1024 * 1024,
-        })),
+const mib = 1024 * 1024;
+function row(name: string, bytes = 1) {
+  return { name, bytes, revision: 1, digest: "a".repeat(64) };
+}
+const fullBatch = Array.from({ length: 8 }, (_, i) => row(i + ".png", 32 * mib));
+
+for (const [label, rows, expected] of [
+  ["entry count", Array.from({ length: 4097 }, (_, i) => row(i + ".png")), /4,096/],
+  ["batch size", [...fullBatch, row("last.png")], /256 MiB/],
+  ["single page", [row("ok.png"), row("oversized.png", 32 * mib + 1)], /32 MiB/],
+  ["negative size", [...fullBatch, row("last.png"), row("offset.png", -1)], /32 MiB/],
+  ["fractional size", [row("ok.png"), row("invalid.png", 0.5)], /32 MiB/],
+  ["metadata alias", [...fullBatch, row("ComicInfo.xml")], /supported images/i],
+  ["invalid path", [row("ok.png"), row("../bad.png")], /folder structure/],
+  ["case collision", [row("Cover.png"), row("cover.PNG")], /duplicate path/i],
+  ["Unicode collision", [row("é.png"), row("e\u0301.png")], /duplicate path/i],
+  ["invalid Unicode", [row("ok.png"), row("bad\ud800.png")], /supported images/i],
+] as const) {
+  test("transfer refuses " + label + " before reading any page", async () => {
+    let reads = 0;
+    const catalog = {
+      list: () => [...rows],
       async read(): Promise<never> {
+        reads++;
         throw Error("Unexpected image read");
       },
     };
-    await assert.rejects(previewTransfer(oversized, "Shelf"), limit);
-  }
+    await assert.rejects(previewTransfer(catalog, "Shelf"), expected);
+    assert.equal(reads, 0);
+  });
+}
+
+test("the exact 256 MiB transfer boundary reaches the first read with a bounded inventory", async () => {
+  let requested: number | undefined;
+  const catalog = {
+    list(limit?: number) {
+      requested = limit;
+      return fullBatch;
+    },
+    async read(): Promise<never> {
+      throw Error("First read reached");
+    },
+  };
+  await assert.rejects(previewTransfer(catalog, "Shelf"), /First read reached/);
+  assert.equal(requested, 4097);
 });
 
 for (const mode of ["copy", "reference"] as const) {
@@ -282,5 +307,22 @@ test("same-size changes to an unread reference never enter the snapshot", async 
   assert.deepEqual(await images(await previewTransfer(db, "Shelf")), [
     ["Shelf/2.png", first],
     ["Shelf/10.png", second],
+  ]);
+});
+
+test("a sliced native buffer transfers only the selected image bytes", async () => {
+  const buffer = Buffer.concat([second, first, second]);
+  const page = {
+    ...row("image.png", first.length),
+    digest: createHash("sha256").update(first).digest("hex"),
+  };
+  const catalog = {
+    list: () => [page],
+    async read() {
+      return buffer.subarray(second.length, second.length + first.length);
+    },
+  };
+  assert.deepEqual(await images(await previewTransfer(catalog, "Shelf")), [
+    ["Shelf/image.png", first],
   ]);
 });

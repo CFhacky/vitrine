@@ -126,7 +126,7 @@ function transferPlan(row: Row) {
   return { key: JSON.stringify(identity), payloads };
 }
 
-export async function prepareTransfers(rows: Map<string, Row>): Promise<Transfers> {
+export async function prepareTransfers(rows: Map<string, Row>, replacingImage = false): Promise<Transfers> {
   const copies: Transfers = new Map();
   for (const row of rows.values()) {
     const { key, payloads } = transferPlan(row);
@@ -134,6 +134,12 @@ export async function prepareTransfers(rows: Map<string, Row>): Promise<Transfer
     for (const { holder, digest } of payloads) {
       const blob = holder.blob;
       if (!blob) throw Error("Missing receiving page image.");
+      // A repair may be replacing a known damaged image. The caller
+      // supplies independently checked replacement bytes in this case.
+      if (replacingImage && holder === row) {
+        detached.push(blob);
+        continue;
+      }
       // Legacy originals may have no checksum. Preserve that distinction.
       detached.push(
         digest

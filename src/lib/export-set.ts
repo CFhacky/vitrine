@@ -1,3 +1,4 @@
+import { ExportIssue } from "./export-issue.ts";
 import { checkedArchive, type ArchiveFiles } from "./stream-archive.ts";
 export type NamedFile = { name: string; blob: Blob };
 
@@ -57,7 +58,7 @@ export async function zipStored(
   progress?: (done: number,total: number) => void,
 ): Promise<Blob> {
   const encoder = new TextEncoder();
-  const tooLarge = () => Error("Archive exceeds classic ZIP limits. Save a folder or export smaller batches.");
+  const tooLarge = () => new ExportIssue("Archive exceeds classic ZIP limits. Save a folder or export smaller batches.");
   if (files.length >= 65535) throw tooLarge();
   let length = 22;
   function account(file: NamedFile) {
@@ -87,7 +88,7 @@ export async function zipStored(
       const part = size <= chunkSize ? file.blob : file.blob.slice(start, end, type);
       const bytes = new Uint8Array(await part.arrayBuffer());
       signal.throwIfAborted();
-      if (bytes.length !== end - start) throw Error("Incomplete file read while preparing ZIP.");
+      if (bytes.length !== end - start) throw new ExportIssue("Incomplete file read while preparing ZIP.");
       crc = crc32(bytes, crc);
     }
     const name = encoder.encode(file.name);
@@ -189,7 +190,7 @@ export async function cbzStored(
 
 export async function pickDirectory(): Promise<Directory> {
   const pick = directoryPicker();
-  if (!pick) throw new Error("This browser has no folder picker. Download the zip instead.");
+  if (!pick) throw new ExportIssue("This browser has no folder picker. Download the zip instead.");
   return pick({ mode: "readwrite" });
 }
 

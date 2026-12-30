@@ -1,8 +1,8 @@
-import { attachments, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
+import { applyTransfer, attachments, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
-import { checkedBlob, pageDigest } from "./page-digest";
+import { checkedBlob, detachStoredBlobs, pageDigest } from "./page-digest";
 import { sniffImageMime } from "./image-probe";
 import { useSyncExternalStore } from "react";
 import { sequencePieces } from "@/lib/order";
@@ -266,21 +266,66 @@ export async function renameShelf(id: string, name: string) {
 
 export async function removeShelf(id: string) {
   if (id === UNSORTED_ID) return;
+  const expected = snapshot.shelves.find((shelf) => shelf.id === id);
+  if (!expected) return;
   const database = await openDb();
-  const moving = snapshot.pieces.filter((piece) => piece.shelfId === id);
-  const tx = database.transaction(["shelves", "pieces"], "readwrite");
-  tx.objectStore("shelves").delete(id);
-  for (const piece of moving) {
-    const blob = blobs.get(piece.id);
-    if (!blob) continue;
-    tx.objectStore("pieces").put({ ...piece, shelfId: UNSORTED_ID, blob });
+  const moving = new Map<string, StoredPiece>();
+  const changed = () => Error("Shelf changed. Reload the cabinet and try again.");
+
+  // The first scan includes arrivals that this tab has not seen. Detach
+  // their payloads outside the transaction, then verify every membership
+  // and revision again under the same lock as the shelf deletion.
+  async function scan(copies?: Awaited<ReturnType<typeof prepareTransfers>>) {
+    const tx = database.transaction(["shelves", "pieces"], copies ? "readwrite" : "readonly");
+    const done = transactionDone(tx);
+    const shelves = tx.objectStore("shelves");
+    const selected = shelves.get(id);
+    const fallback = shelves.get(UNSORTED_ID);
+    const cursor = tx.objectStore("pieces").openCursor();
+    let count = 0;
+    let failure: unknown;
+    cursor.onsuccess = () => {
+      try {
+        const current = cursor.result;
+        if (!current) {
+          const live = selected.result as Shelf | undefined;
+          if (!live || live.name !== expected?.name || live.createdAt !== expected?.createdAt ||
+              !fallback.result || count !== moving.size) throw changed();
+          if (copies) shelves.delete(id);
+          return;
+        }
+        const row: StoredPiece = current.value;
+        const members: Piece[] = [];
+        walkPages(row, (part) => {
+          if (part.shelfId === id) members.push(part);
+        });
+        if (members.length) {
+          count++;
+          if (copies) {
+            if (!moving.has(row.id) || !applyTransfer(row, copies)) throw changed();
+            for (const member of members) member.shelfId = UNSORTED_ID;
+            current.update(row);
+          } else moving.set(row.id, row);
+        }
+        current.continue();
+      } catch (error) {
+        failure = error;
+        tx.abort();
+      }
+    };
+    try {
+      await done;
+    } catch (error) {
+      throw explain(failure ?? error);
+    }
   }
-  await transactionDone(tx);
-  publish({
-    ...snapshot,
-    shelves: snapshot.shelves.filter((shelf) => shelf.id !== id),
-    pieces: snapshot.pieces.map((piece) => (piece.shelfId === id ? { ...piece, shelfId: UNSORTED_ID } : piece)),
-  });
+  await scan();
+  await scan(await prepareTransfers(moving));
+  // Refresh moved, deleted and newly arrived rows from durable storage.
+  for (const piece of snapshot.pieces)
+    if (piece.shelfId === id || moving.has(piece.id)) releaseBlob(piece.id);
+  moving.clear();
+  await load();
 }
 
 export type PieceInput = Omit<Piece, "id" | "savedAt" | "bytes" | "order"> & {
@@ -353,9 +398,25 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
   }
   if (replaced.size && created.length !== inputs.length) throw new Error("Stitch conflict. Originals were kept.");
   if (created.length === 0) return [];
+  // A stale tab can still select a shelf another tab has removed. Check
+  // every destination, including stitched originals, under the write lock.
+  // Moving a partial batch to Unsorted would bypass duplicate detection.
+  const destinations = new Set<string>();
+  for (const { piece } of created) walkPages(piece, (part) => destinations.add(part.shelfId));
   const database = await openDb();
-  const tx = database.transaction("pieces", "readwrite");
+  const tx = database.transaction(["pieces", "shelves"], "readwrite");
   const store = tx.objectStore("pieces");
+  const shelves = tx.objectStore("shelves");
+  let failure: Error | undefined;
+  for (const id of destinations) {
+    const target = shelves.getKey(id);
+    target.onsuccess = () => {
+      if (target.result !== id) {
+        failure = Error("Shelf changed. Reload the cabinet and try again.");
+        tx.abort();
+      }
+    };
+  }
   for (const row of created) {
     for (const original of row.piece.originals ?? []) {
       if (replaced.has(original.id)) guardReplacement(store, original);
@@ -366,7 +427,7 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
   try {
     await transactionDone(tx);
   } catch (error) {
-    throw explain(error);
+    throw explain(failure ?? error);
   }
   for (const id of replaced) releaseBlob(id);
   for (const row of created) blobs.set(row.piece.id, row.blob);
@@ -382,23 +443,51 @@ export async function addPiece(input: PieceInput): Promise<Piece> {
   return piece;
 }
 
+// Rewriting an IndexedDB Blob into its own record can leave an unreadable
+// file after WebKit restarts. Prepare independent images, history and PDF
+// originals outside the write transaction. Never write stale metadata back.
+// Chromium and Firefox can reuse their live blobs without buffering a
+// second copy of a potentially large multi-selection.
+async function prepareEdit(database: IDBDatabase, ids: Set<string>, replacingImage = false) {
+  if (!detachStoredBlobs()) return;
+  const scan = database.transaction("pieces", "readonly");
+  const store = scan.objectStore("pieces");
+  const plan = new Map<string, StoredPiece>();
+  for (const id of ids) {
+    const read = store.get(id);
+    read.onsuccess = () => {
+      if (read.result) plan.set(id, read.result);
+    };
+  }
+  await transactionDone(scan);
+  return prepareTransfers(plan, replacingImage);
+}
+
+function detachEdit(row: StoredPiece, copies: Awaited<ReturnType<typeof prepareEdit>>) {
+  if (copies && !applyTransfer(row, copies))
+    throw Error("The page changed. Reload and retry your edit.");
+}
+
 // Metadata changes cannot carry cached image bytes back into storage. A different
 // tab may have repaired that page, stitched it or removed it since this tab opened.
 async function editStoredRows(ids:string[], change:(row:StoredPiece,shelves:Shelf[])=>StoredPiece) {
   if(!ids.length) return;
   const database=await openDb();
+  const touched = new Set(ids);
+  const copies = await prepareEdit(database, touched);
   const tx=database.transaction(["pieces","shelves"],"readwrite");
   const done=transactionDone(tx);
   const shelves=tx.objectStore("shelves").getAll();
   const store=tx.objectStore("pieces");
   const latest=new Map<string,StoredPiece>();
   let failure:unknown;
-  for(const id of new Set(ids)){
+  for(const id of touched){
     const read=store.get(id);
     read.onsuccess=()=>{
       try {
         if(!read.result) return;
         const current = read.result as StoredPiece;
+        detachEdit(current, copies);
         const next=change(current,shelves.result);
         if(current!==next) store.put(next);
         latest.set(id,next);
@@ -406,7 +495,7 @@ async function editStoredRows(ids:string[], change:(row:StoredPiece,shelves:Shel
     };
   }
   try {await done;} catch(error){throw explain(failure??error);}
-  const touched=new Set(ids);
+
   const pieces=snapshot.pieces.flatMap(piece=>{
     if(!touched.has(piece.id)) return [piece];
     const row=latest.get(piece.id);
@@ -475,6 +564,7 @@ function requireFreeIds(store: IDBObjectStore, ids: Set<string>, write: () => vo
 
 export async function changePageLink(expected: Piece, id: string, unlink: boolean) {
   const db = await openDb();
+  const copies = await prepareEdit(db, new Set([expected.id]));
   const tx = db.transaction("pieces", "readwrite");
   const store = tx.objectStore("pieces");
   const done = transactionDone(tx);
@@ -493,6 +583,7 @@ export async function changePageLink(expected: Piece, id: string, unlink: boolea
             JSON.stringify(row.relinkedIds) !== JSON.stringify(expected.relinkedIds)) {
           throw Error("The destination changed. Reload and check the page.");
         }
+        detachEdit(row, copies);
         updated = editPageLink(row, id, unlink);
         store.put(updated);
       } catch (error) {
@@ -686,6 +777,10 @@ function sameImage(row: StoredPiece | undefined, guard: ImageGuard) {
 async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => StoredPiece, signal?: AbortSignal) {
   const db = await openDb();
   signal?.throwIfAborted();
+  // The transform supplies fresh bytes for the current image. Detach
+  // everything else, including older repairs and embedded PDF sources.
+  const copies = await prepareEdit(db, new Set([guard.id]), true);
+  signal?.throwIfAborted();
   const tx = db.transaction("pieces","readwrite");
   const done = transactionDone(tx);
   const store = tx.objectStore("pieces");
@@ -695,6 +790,7 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
   get.onsuccess = () => {
     try {
       if (!sameImage(get.result,guard)) throw Error("Page changed. Verify again before editing.");
+      detachEdit(get.result, copies);
       updated = transform(get.result);
       store.put(updated);
     } catch (error) {

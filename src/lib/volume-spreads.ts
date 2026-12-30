@@ -1,3 +1,4 @@
+import { ExportIssue } from "./export-issue.ts";
 import { editedStill } from "./page-rotation.ts";
 import { pageDigest } from "./page-digest.ts";
 import type { StudioChapter } from "./studio.ts";
@@ -56,24 +57,24 @@ export async function renderSpread(
   const [first, second, direction] = spread;
   const a = chapter.pieces.find((piece) => piece.id === first);
   const b = chapter.pieces.find((piece) => piece.id === second);
-  if (!a || !b) throw Error("Missing spread page.");
+  if (!a || !b) throw new ExportIssue("Missing spread page.");
   const { width, height } = spreadSize(a,b);
   if (width * height > 48_000_000 || Math.max(width, height) > 16384)
-    throw Error("Spread exceeds image limits. Split it or crop the pages before exporting.");
+    throw new ExportIssue("Spread exceeds image limits. Split it or crop the pages before exporting.");
   const canvas = document.createElement("canvas");
   const sources = [];
   try {
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) throw Error("Could not prepare spread.");
+    if (!ctx) throw new ExportIssue("Could not prepare spread.");
     ctx.fillStyle = "white";
     ctx.fillRect(0, 0, width, height);
     const left = direction === "ltr" ? a : b;
     for (const piece of [a, b]) {
       const id = piece.id;
       const blob = original(id);
-      if (!blob) throw Error("Missing spread image. Repair the chapter before exporting.");
+      if (!blob) throw new ExportIssue("Missing spread image. Repair the chapter before exporting.");
       const crop = chapter.crops?.get(id);
       const clockwiseDegrees = chapter.rotations?.get(id);
       const processed =
@@ -81,7 +82,7 @@ export async function renderSpread(
       const bitmap = await createImageBitmap(processed);
       try {
         if (bitmap.width !== piece.width || bitmap.height !== piece.height)
-          throw Error("A page changed. Review this spread before export.");
+          throw new ExportIssue("A page changed. Review this spread before export.");
         ctx.drawImage(bitmap, piece === left ? 0 : left.width, Math.floor((height - bitmap.height) / 2));
       } finally {
         bitmap.close();
@@ -93,7 +94,7 @@ export async function renderSpread(
       });
     }
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob?.size) throw Error("Could not encode spread.");
+    if (!blob?.size) throw new ExportIssue("Could not encode spread.");
     return { width, height, blob, spread: { direction, sources } };
   } finally {
     canvas.width = canvas.height = 0;

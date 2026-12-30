@@ -47,6 +47,12 @@ try {
 
   if (engine === chromium) cases.unshift({ mode: "quota", boundary: "cabinet" });
   cases.push({ mode: "legacy", boundary: "archive" }, { mode: "legacy", boundary: "editions" });
+  const repairs = process.argv.find((arg) => arg.startsWith("--repair-cycles="))?.split("=")[1];
+  const repeat = repairs ?? process.argv.find((arg) => arg.startsWith("--cycles="))?.slice(9);
+  if (repeat !== undefined) {
+    assert.match(repeat, /^([1-9]|1[0-2])$/);
+    cases.splice(0, cases.length, { mode: "cycles", boundary: "images" });
+  }
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -81,6 +87,18 @@ try {
         content: output.find((item) => item.type === "chunk").code,
       });
       return tab;
+    }
+    if (mode === "cycles") {
+      const { checkStorage } = repairs
+        ? await import("./repair-cycles.mjs")
+        : await import("./storage-cycles.mjs");
+      for (let cycle = 0; cycle <= Number(repeat); cycle++) {
+        if (cycle) await launch();
+        await checkStorage(await open(), cycle, Number(repeat));
+        await context.close();
+        assert.deepEqual(errors, []);
+      }
+      continue;
     }
     if (mode === "quota") {
       await restoreQuota(open, context, origin);

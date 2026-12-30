@@ -1,3 +1,4 @@
+import { uniqueJsonNames } from "./backup-json.ts";
 import { EXPORT_HISTORY_KEY, readExports } from "./export-history.ts";
 import { validReadingList } from "./read-later.ts";
 import { validReaderTrim } from "./reader-trim.ts";
@@ -74,31 +75,36 @@ function validate(key: string, raw: string) {
   switch (key) {
     case EXPORT_HISTORY_KEY:
       readExports(raw);
-      return true;
+      break;
     case NOTEBOOK_KEY:
       readNotes({ getItem: () => raw });
-      return true;
+      break;
     case SERIES_METADATA_KEY:
       decodeSeriesRecords(raw);
-      return true;
+      break;
     case STUDIO_KEY:
       readVolumes(raw);
-      return true;
+      break;
     case WAITING_KEY:
       readWaiting(raw);
-      return true;
+      break;
     case "vitrine-progress":
-      return progress(JSON.parse(raw));
+      if (!progress(JSON.parse(raw))) return false;
+      break;
     case "vitrine-covers":
-      return placements(JSON.parse(raw));
+      if (!placements(JSON.parse(raw))) return false;
+      break;
     case "vitrine-blocked-hashes":
-      return blocked(JSON.parse(raw));
+      if (!blocked(JSON.parse(raw))) return false;
+      break;
     case "vitrine-theme":
       return ["archive", "midnight", "mono"].includes(raw);
     default:
       // The restore panel applies an allowlist. Ignore unfamiliar keys.
-      return !key.startsWith("vitrine-reader:") || reader(JSON.parse(raw));
+      if (!key.startsWith("vitrine-reader:")) return true;
+      if (!reader(JSON.parse(raw))) return false;
   }
+  return uniqueJsonNames(raw);
 }
 
 /** Read-only preflight. Call before changing local storage or IndexedDB. */

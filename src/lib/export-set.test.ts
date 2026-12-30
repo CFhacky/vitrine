@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { crc32 } from "node:zlib";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { exportMessage } from "./export-issue.ts";
 import { cbzDownloadName, cbzStored, pictureFileName, writeDirectory, zipStored } from "./export-set.ts";
 
 test("file names stay unique and in scan position", () => {
@@ -29,6 +30,17 @@ test("cbz exports a valid stored archive with comicbook mime type", async () => 
   assert.equal(bytes[1], 0x4b);
 });
 
+
+test("export guidance keeps authored recovery steps and omits private exception details", async () => {
+  const privatePath = "private-fixture/documents/full.zip";
+  assert.equal(exportMessage(new Error(privatePath), "Try again."), "Try again.");
+  assert.match(exportMessage(new DOMException(privatePath, "NotAllowedError"), ""), /^Access denied/);
+  assert.match(exportMessage(new DOMException(privatePath, "QuotaExceededError"), ""), /^Not enough space/);
+  await assert.rejects(zipStored([{ name: "large", blob: { size: 4294967295 } as Blob }]), error => {
+    assert.match(exportMessage(error, ""), /ZIP limits.*smaller batches/);
+    return true;
+  });
+});
 
 test("oversized archives stop before reading any image", async () => {
   const file = { name: "test", blob: { size: 4294967295 } as Blob };

@@ -330,7 +330,7 @@ try {
           async createWritable() {
             const stream = new WritableStream({
               write() {
-                if (++state.writes === 2) throw Error("Fixture disk full");
+                if (++state.writes === 2) throw Error("private-fixture/full.zip");
               },
               close() { state.closed = true; },
             });
@@ -364,12 +364,32 @@ try {
       };
       return localStorage.getItem("vitrine-progress");
     });
+    await p.evaluate(() => {
+      window.showDirectoryPicker = async () => {
+        throw new DOMException("private-fixture/folder", "NotAllowedError");
+      };
+    });
+    await button(p, "Choose a folder").click();
+    await p.getByText(/Access denied.*browser permissions/).waitFor();
+    assert.doesNotMatch(await p.getByRole("dialog").innerText(), /private-fixture/);
+    await p.evaluate(() => {
+      const read = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = async function () {
+        Blob.prototype.arrayBuffer = read;
+        throw new Error("private-fixture/page.png");
+      };
+    });
+    await button(p, "Pack CBZ").click();
+    await p.getByText(/Could not pack that CBZ/).waitFor();
+    assert.doesNotMatch(await p.getByRole("dialog").innerText(), /private-fixture/);
+    assert.deepEqual((await snapshot(p)).exports, []);
     const stream = button(p, "Stream ZIP64");
     await stream.click();
     await p.getByText("ZIP64 save cancelled.", { exact: true }).waitFor();
     assert.deepEqual((await snapshot(p)).progress, beforeStudio.progress);
     await stream.click();
-    await p.getByText(/Fixture disk full/).waitFor();
+    await p.getByText(/Could not write ZIP64/).waitFor();
+    assert.doesNotMatch(await p.getByRole("dialog").innerText(), /private-fixture/);
     assert.deepEqual(await p.evaluate(() => window.testZip), {
       picks: 2, writes: 2, aborted: true, closed: false,
     });
@@ -420,7 +440,7 @@ try {
     assert.deepEqual(current.progress.exported.slice().sort(), ids.slice().sort());
     assert.deepEqual(current.pages, beforeStudio.pages);
     assert.deepEqual(current.exports.map(row=>[row.format,row.outcome]), [["ZIP64","written"]]);
-    console.log("PASS ZIP64 picker and mid-write cancellation, failed write abort, OPFS readback, CRC and 12 ordered SHA-256 digests.");
+    console.log("PASS private folder, CBZ and ZIP64 errors, picker and mid-write cancellation, failed write abort, OPFS readback, CRC and 12 ordered SHA-256 digests.");
     // Keep the original cancelled-save regression independent of this
     // completed export. Reload to drop picker stubs and cached progress.
     await p.evaluate((saved) => {

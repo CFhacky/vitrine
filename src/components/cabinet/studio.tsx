@@ -15,7 +15,7 @@ import { PrintSettings } from "./print-settings";
 import { ContactSheet } from "./contact-sheet";
 import "./studio.css";
 
-type Output = (chapters: StudioChapter[], title: string, print?: Volume["print"], matter?: Volume["matter"]) => void | Promise<void>;
+type Output = (chapters: StudioChapter[], title: string, print?: Volume["print"], matter?: Volume["matter"]) => Promise<string | undefined>;
 
 export function Studio({series, busy, onPdf, onSave}: {
   series: Series[];
@@ -24,6 +24,8 @@ export function Studio({series, busy, onPdf, onSave}: {
   onSave: (chapters: StudioChapter[], title: string, includeAddresses: boolean, matter?: Volume["matter"]) => void | Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const [pdfError, setPdfError] = useState("");
+  const failure = useRef<HTMLParagraphElement>(null);
   const [includeAddresses, setIncludeAddresses] = useState(false);
   const [raw, setRaw] = useState<string | null>(null);
   const [projects, setProjects] = useState<Volume[]>([]);
@@ -47,6 +49,7 @@ export function Studio({series, busy, onPdf, onSave}: {
   const ready = !!project.title.trim() && chapters.length > 0 && !busy;
 
   function load(next: Volume) {
+    setPdfError("");
     setProject(next);
     setIncludeAddresses(false);
     setFilter("");
@@ -54,6 +57,7 @@ export function Studio({series, busy, onPdf, onSave}: {
     setDraft(false);
   }
   function edit(next: Volume) {
+    setPdfError("");
     setProject(next);
     setDraft(true);
     setNote("");
@@ -83,6 +87,7 @@ export function Studio({series, busy, onPdf, onSave}: {
   }, [working, open]);
 
   function show(next: boolean) {
+    setPdfError("");
     setOpen(next);
     setIncludeAddresses(false);
     if (!next) return;
@@ -129,11 +134,18 @@ export function Studio({series, busy, onPdf, onSave}: {
     const remaining = projects.filter(p => p.id !== project.id);
     persist(remaining, remaining[0] ?? newVolume(series[0]), "Volume deleted.");
   }
-  function exportVolume(kind: "files" | "pdf") {
+  async function exportVolume(kind: "files" | "pdf") {
     if (!ready) return;
     setOpen(false);
-    if (kind === "pdf") void onPdf(chapters,project.title.trim(),project.print,project.matter);
-    else void onSave(chapters,project.title.trim(),includeAddresses,project.matter);
+    setPdfError("");
+    if (kind === "files") return onSave(chapters,project.title.trim(),includeAddresses,project.matter);
+    const error = await onPdf(chapters,project.title.trim(),project.print,project.matter);
+    if (error) {
+      // Reopen the current draft so retry never reloads an older saved volume.
+      setIncludeAddresses(false);
+      setPdfError(error);
+      setOpen(true);
+    }
   }
 
   return <Dialog.Root open={open} onOpenChange={show}>
@@ -142,7 +154,14 @@ export function Studio({series, busy, onPdf, onSave}: {
     </Dialog.Trigger>
     <Dialog.Portal>
       <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60"/>
-      <Dialog.Content className="vs-window" onKeyDown={e => e.stopPropagation()} onPaste={e => e.stopPropagation()}>
+      <Dialog.Content className="vs-window"
+        onOpenAutoFocus={event => {
+          if (!failure.current) return;
+          event.preventDefault();
+          failure.current.focus({preventScroll: true});
+          failure.current.scrollIntoView({block: "start"});
+        }}
+        onKeyDown={e => e.stopPropagation()} onPaste={e => e.stopPropagation()}>
         <header>
           <div>
             <Dialog.Title className="vt-heading">Volume Studio</Dialog.Title>
@@ -252,8 +271,12 @@ export function Studio({series, busy, onPdf, onSave}: {
           <VolumeMatter value={project.matter} apply={matter => edit({...project,matter})}/>
           <ExportHistory/>
           <VolumeReview chapters={chapters} print={project.print} pageOffset={front}/>
-          <Button tone="quiet" disabled={!ready} onClick={()=>exportVolume("files")}>Save files</Button>
-          <Button disabled={!ready} onClick={()=>exportVolume("pdf")}>Export PDF</Button>
+          <Button tone="quiet" disabled={!ready} onClick={()=>void exportVolume("files")}>Save files</Button>
+          {pdfError && <p ref={failure} role="alert" tabIndex={-1}
+            className="basis-full scroll-m-2 rounded-md border border-danger p-3 wrap-anywhere">
+            {pdfError}
+          </p>}
+          <Button disabled={!ready} onClick={()=>void exportVolume("pdf")}>Export PDF</Button>
         </footer>
       </Dialog.Content>
     </Dialog.Portal>

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { recordExport } from "@/lib/record-export";
+import { ExportIssue, exportMessage } from "@/lib/export-issue";
 import { streamZip64, type ArchiveFiles } from "@/lib/stream-archive";
 import { Button } from "@/components/cabinet/button";
 import {
@@ -57,11 +58,13 @@ export function SaveDesk({
     active.current = controller;
     setJob("folder");
     setNote("Choose a destination…");
+    let selected = false;
     let created = "";
     try {
       const directory = await pickDirectory();
+      selected = true;
       controller.signal.throwIfAborted();
-      if (!directory.getDirectoryHandle) throw Error("Choose a folder that supports subfolders.");
+      if (!directory.getDirectoryHandle) throw new ExportIssue("Choose a folder that supports subfolders.");
       const name = "Vitrine-" + new Date().toISOString().replace(/[:.]/g,"-") + "-" + crypto.randomUUID().slice(0,8);
       const destination = await directory.getDirectoryHandle(name, {create:true});
       created = name;
@@ -70,8 +73,8 @@ export function SaveDesk({
       onWritten?.();
       setNote(`Wrote ${files.length} files into ${name}, in scan order (with ComicInfo.xml + manifest.json).`);
     } catch (error) {
-      const stopped = controller.signal.aborted || (error instanceof DOMException && error.name==="AbortError");
-      const issue = stopped ? "Folder save cancelled." : error instanceof Error ? error.message : "Could not write that folder.";
+      const stopped = controller.signal.aborted || (!selected && error instanceof DOMException && error.name==="AbortError");
+      const issue = stopped ? "Folder save cancelled." : exportMessage(error, "Could not write that folder. Check permissions and free space, then retry.");
       setNote(issue + (created ? " Partial files may remain in " + created + "." : ""));
     } finally {
       active.current = null;
@@ -85,11 +88,13 @@ export function SaveDesk({
     active.current = controller;
     setJob("zip64");
     setNote("Choose a ZIP destination…");
+    let selected = false;
     try {
       const picker = window as unknown as {
         showSaveFilePicker(options: {suggestedName:string}): Promise<FileSystemFileHandle>;
       };
       const handle = await picker.showSaveFilePicker({suggestedName:zipName});
+      selected = true;
       setNote("Preparing ZIP64 · 0 of " + files.length);
       await streamZip64(files, () => handle.createWritable(), controller.signal,
         (done,total) => setNote("Writing ZIP64 · " + done + " of " + total));
@@ -97,9 +102,9 @@ export function SaveDesk({
       onWritten?.();
       setNote("Wrote ZIP64 · " + files.length + " files. Check the archive before deleting originals.");
     } catch (error) {
-      if (controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError"))
+      if (controller.signal.aborted || (!selected && error instanceof DOMException && error.name === "AbortError"))
         setNote("ZIP64 save cancelled.");
-      else setNote(error instanceof Error ? error.message : "Could not write ZIP64.");
+      else setNote(exportMessage(error, "Could not write ZIP64. Check the destination and free space, then retry."));
     } finally {
       active.current = null;
       setJob(null);
@@ -128,7 +133,7 @@ export function SaveDesk({
           : "The zip is packed. Press Save zip. Then unzip it into a folder.",
       );
     } catch (error) {
-      setNote(active.current?.signal.aborted ? "Packing cancelled." : error instanceof Error ? error.message : `Could not pack that ${kind}.`);
+      setNote(active.current?.signal.aborted ? "Packing cancelled." : exportMessage(error, `Could not pack that ${kind.toUpperCase()}. Check the original pages or export fewer chapters.`));
     } finally {
       active.current = null;
       setJob(null);

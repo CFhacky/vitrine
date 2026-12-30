@@ -1,3 +1,4 @@
+import { ExportIssue } from "./export-issue.ts";
 export type Rotation = 90 | 180 | 270;
 
 export function rotatePage(previous: Map<string, Rotation>, id: string, delta: 90 | -90) {
@@ -51,24 +52,24 @@ export async function editedStill(source: Blob, angle?: Rotation, crop?: Crop) {
   const canvas = document.createElement("canvas");
   try {
     if (image.width * image.height > 48_000_000 || Math.max(image.width, image.height) > 16384)
-      throw Error("This page is too large to edit. Reset its crop and rotation before exporting.");
+      throw new ExportIssue("This page is too large to edit. Reset its crop and rotation before exporting.");
     const size = outputSize(image, angle, crop);
-    if (!size) throw Error("This page changed. Review its crop before exporting.");
+    if (!size) throw new ExportIssue("This page changed. Review its crop before exporting.");
     canvas.width = size.width;
     canvas.height = size.height;
     const ctx = canvas.getContext("2d");
-    if (!ctx) throw Error("Image editing is unavailable in this browser.");
+    if (!ctx) throw new ExportIssue("Image editing is unavailable in this browser.");
     if (angle === 90) ctx.setTransform(0, 1, -1, 0, canvas.width, 0);
     else if (angle === 180) ctx.setTransform(-1, 0, 0, -1, canvas.width, canvas.height);
     else if (angle === 270) ctx.setTransform(0, -1, 1, 0, 0, canvas.height);
-    else if (angle !== undefined) throw Error("Invalid page rotation.");
+    else if (angle !== undefined) throw new ExportIssue("Invalid page rotation.");
     if (crop) {
       const w = crop.width - crop.left - crop.right;
       const h = crop.height - crop.top - crop.bottom;
       ctx.drawImage(image, crop.left, crop.top, w, h, 0, 0, w, h);
     } else ctx.drawImage(image, 0, 0);
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob?.size) throw Error("Could not encode the edited image.");
+    if (!blob?.size) throw new ExportIssue("Could not encode the edited image.");
     return { blob, width: canvas.width, height: canvas.height };
   } finally {
     image.close();

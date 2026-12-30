@@ -174,7 +174,7 @@ export function folderSelection(plan: FolderPlan) {
       labels.add(label);
       chapters++;
       for (const f of ch.files) {
-        if (!f.size || f.size > MAX_IMAGE)
+        if (!Number.isSafeInteger(f.size) || f.size < 1 || f.size > MAX_IMAGE)
           throw Error("Empty image or file over 32 MiB: " + f.webkitRelativePath);
         bytes += f.size;
         count++;

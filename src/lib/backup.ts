@@ -1,3 +1,5 @@
+import { detachStoredBlobs } from "./page-digest.ts";
+import { uniqueJsonNames } from "./backup-json.ts";
 import { validateBackupPreferences } from "./backup-preferences.ts";
 import { inspectRawRecords } from "./audit-storage.ts";
 import type { Piece, Shelf } from "./cabinet-store.ts";
@@ -144,11 +146,17 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
 }
 
 function readRecords(json: string, blobs: Blob[]): CabinetCopy {
-  return parseBackup(json, (_, v) => {
+  // Both v1 writers assign a distinct part for each occurrence, even
+  // when bytes or digests are shared. Never drop a verified original.
+  const used = new Uint8Array(blobs.length);
+  const data: CabinetCopy = parseBackup(json, (_, v) => {
     if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
     if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
+    used[v.imagePart] = 1;
     return blobs[v.imagePart] ?? invalid();
   });
+  if (used.includes(0)) invalid();
+  return data;
 }
 
 // Deltas are relative to one independently verified full backup. Preserve a
@@ -166,15 +174,22 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
   const images: Part[] = [];
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
+  // A WebKit download may still be reading after the user edits a page.
+  // Retain only emitted parts, using the same bytes already read for hashing.
+  const owned = detachStoredBlobs() ? new Map<Blob, Blob>() : undefined;
   const report = track(options, "encode", parts.length);
   await report(0);
   for (const part of parts) {
     if (!part.size) throw Error("Cannot back up an empty image.");
-    const hash = hashes.get(part) ?? (await sum(part, options.signal));
+    const bytes = owned && !hashes.has(part) ? await part.arrayBuffer() : undefined;
+    const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
     hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };
     if (base?.byHash.get(hash)?.size === part.size) item.fromBase = true;
-    else payload.push(part);
+    else {
+      if (bytes) owned?.set(part, new Blob([bytes], { type: part.type }));
+      payload.push(owned?.get(part) ?? part);
+    }
     images.push(item);
     await report(images.length);
   }
@@ -214,6 +229,25 @@ export async function inspectBackup(file: Blob, full?: Blob, options: BackupOpti
   return { data, integrity };
 }
 
+// A fresh desktop transfer only needs a verified export, not a second set
+// of detached images. Keep slices inside validation and never return them
+// to a caller that might persist file-backed bytes after a drive disconnects.
+export async function verifyTransferBackup(
+  file: Blob,
+  expected: readonly (string | undefined)[],
+  signal?: AbortSignal,
+) {
+  const index = await readIndex(file, false, signal);
+  const { data, integrity } = await unpack(file, index, { signal }, undefined, new Set());
+  if (
+    integrity.mismatched ||
+    integrity.unverified ||
+    data.pages.length !== expected.length ||
+    data.pages.some((page, i) => page.sourceDigest !== expected[i])
+  )
+    throw Error("Incomplete desktop transfer.");
+}
+
 function invalid(): never {
   throw Error("Invalid, damaged or unsupported Vitrine backup.");
 }
@@ -224,7 +258,9 @@ function parseBackup(input: ArrayBuffer | string, reviver?: Parameters<typeof JS
   try {
     const text =
       typeof input === "string" ? input : new TextDecoder("utf-8", { fatal: true }).decode(input);
-    return JSON.parse(text, reviver);
+    const parsed = JSON.parse(text, reviver);
+    if (!uniqueJsonNames(text)) invalid();
+    return parsed;
   } catch {
     invalid();
   }

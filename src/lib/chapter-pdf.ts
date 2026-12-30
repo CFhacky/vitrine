@@ -1,3 +1,4 @@
+import { ExportIssue } from "./export-issue.ts";
 import { PDFDocument, PDFHexString, PDFName, type PDFImage } from "pdf-lib";
 import { printPlacement, type PrintPreset } from "./print-layout.ts";
 import { sniffImageMime } from "./image-probe.ts";
@@ -28,7 +29,7 @@ async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptio
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
-    if (!context) throw new Error("Canvas 2D context is unavailable.");
+    if (!context) throw new ExportIssue("Canvas 2D context is unavailable.");
     context.fillStyle = "#ffffff";
     context.fillRect(0, 0, width, height);
     context.imageSmoothingEnabled = scale < 1;
@@ -36,7 +37,7 @@ async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptio
     context.drawImage(bitmap, 0, 0, width, height);
     const quality = options?.jpegQuality ?? 0.9;
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-    if (!blob) throw new Error("Could not convert image for PDF.");
+    if (!blob) throw new ExportIssue("Could not convert image for PDF.");
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
     bitmap.close();

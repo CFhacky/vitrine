@@ -31,31 +31,34 @@ export async function checkPdfRetries(page) {
     const prior = await history();
     const before = downloads.length;
     await page.evaluate((stream) => {
-      let failures = 2;
+      let attempts = 0;
       if (!stream) {
         delete window.showSaveFilePicker;
         const read = Blob.prototype.arrayBuffer;
         Blob.prototype.arrayBuffer = async function () {
-          if (this.type === "application/pdf" && failures-- > 0)
-            throw new Error("Fixture PDF read failed");
+          if (this.type === "application/pdf" && ++attempts <= 2)
+            throw new Error("private-fixture/cabinet.pdf");
           return read.call(this);
         };
         return;
       }
-      window.showSaveFilePicker = async () => ({
-        async createWritable() {
-          if (failures-- > 0) throw new DOMException("Disk full", "QuotaExceededError");
-          const chunks = [];
-          return new WritableStream({
-            write(chunk) {
-              chunks.push(chunk);
-            },
-            async close() {
-              window.zipBytes = Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
-            },
-          });
-        },
-      });
+      window.showSaveFilePicker = async () => {
+        if (++attempts === 1) throw new Error("private-fixture/picker.zip");
+        return {
+          async createWritable() {
+            if (attempts === 2) throw new DOMException("private-fixture/full.zip", "QuotaExceededError");
+            const chunks = [];
+            return new WritableStream({
+              write(chunk) {
+                chunks.push(chunk);
+              },
+              async close() {
+                window.zipBytes = Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
+              },
+            });
+          },
+        };
+      };
     }, stream);
 
     await button("List view").press("Enter");
@@ -71,8 +74,10 @@ export async function checkPdfRetries(page) {
       await page.waitForFunction(() => document.activeElement?.getAttribute("role") === "alert");
       assert.match(
         await alert.innerText(),
-        stream ? /Not enough space to save ZIP64/ : /Fixture PDF read failed/,
+        !stream ? /Could not prepare the PDF ZIP/ :
+          attempt === 0 ? /Could not write ZIP64/ : /Not enough space to save ZIP64/,
       );
+      assert.doesNotMatch(await dialog.innerText(), /private-fixture/);
       assert.equal(downloads.length, before);
       assert.deepEqual(await history(), prior);
       await page.keyboard.press("Tab");

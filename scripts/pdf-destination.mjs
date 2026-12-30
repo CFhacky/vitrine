@@ -29,7 +29,7 @@ export async function checkPdfDestination(page, snapshot) {
             async createWritable() {
               return new WritableStream({
                 write() {
-                  throw new DOMException("Disk full", "QuotaExceededError");
+                  throw new DOMException("private-fixture/full.pdf", "QuotaExceededError");
                 },
               });
             },
@@ -39,15 +39,23 @@ export async function checkPdfDestination(page, snapshot) {
         case 5:
           throw new DOMException("Picker blocked", "SecurityError");
         case 6:
-          throw new Error("Picker unavailable");
+          throw new Error("private-fixture/secret.pdf");
         default:
           return handle;
       }
     };
   });
   for (let pick = 1; pick <= 7; pick++) {
-    await button("Studio").click();
-    await button("Export PDF").click();
+    // Only the initial cancellation returns to the library. Failed attempts
+    // reopen Studio with the explanation immediately before the retry button.
+    if (pick <= 2) {
+      await button("Studio").click();
+      await button("Export PDF").press("Enter");
+    } else {
+      await page.keyboard.press("Tab");
+      assert(await button("Export PDF").evaluate((el) => el === document.activeElement));
+      await page.keyboard.press("Enter");
+    }
     await page.waitForFunction(
       (n) => window.pdfPicks === n ||
         document.querySelector('[role="dialog"]')?.textContent.includes("PDF ready"),
@@ -57,13 +65,23 @@ export async function checkPdfDestination(page, snapshot) {
       await button("Choose where to save").click();
     await page.waitForFunction((n) => window.pdfPicks === n, pick);
     await button("Cancel PDF export").waitFor({ state: "hidden" });
+    if (pick > 1 && pick < 7) {
+      const notice = page.getByRole("dialog").getByRole("alert");
+      await page.waitForFunction(() => document.activeElement?.getAttribute("role") === "alert");
+      assert.doesNotMatch(await notice.innerText(), /private-fixture/);
+      assert.match(await notice.innerText(), pick < 4 ? /chosen file/ : /browser permissions/);
+      assert(await notice.evaluate((el) => {
+        const top = el.getBoundingClientRect().top;
+        return el === document.activeElement && top >= 0 && top < innerHeight;
+      }));
+    }
     if (pick < 7) {
       assert.deepEqual(downloads, [], "Unexpected fallback on attempt " + pick);
       assert.deepEqual(await snapshot(page), baseline);
     }
   }
   await page.waitForFunction(
-    () => JSON.parse(localStorage.getItem("vitrine-export-history-v1"))[0]?.format === "PDF",
+    () => JSON.parse(localStorage.getItem("vitrine-export-history-v1") ?? "[]")[0]?.format === "PDF",
   );
   const result = await snapshot(page);
   assert.equal(result.exports[0].outcome, "written");
