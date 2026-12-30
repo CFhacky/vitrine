@@ -193,20 +193,40 @@ function displayPiece(piece: Piece, order = piece.order ?? 0): Piece {
   return { ...piece, tags: piece.tags ?? [], order };
 }
 
+// Edits receive a displayed page, but their write guard must still match the
+// exact stored shelf. Never treat two missing shelf IDs as equivalent.
+const fallbackShelves = new WeakMap<ImageGuard, string>();
+
+function storedPlacement(guard: ImageGuard): ImageGuard {
+  const shelfId = fallbackShelves.get(guard);
+  return shelfId === undefined ? guard : { ...guard, shelfId };
+}
+
 async function load() {
   const {shelves,pages} = await readRawCabinet();
+  const missing = new Map<string, string>();
   const pieces: Piece[] = [];
   const shelfIds = new Set(shelves.map(shelf => shelf.id));
   resetImageCache();
   for (const row of pages) {
     const { blob, ...piece } = row;
     blobs.set(piece.id,blob);
-    if (!shelfIds.has(piece.shelfId)) piece.shelfId = UNSORTED_ID;
+    if (!shelfIds.has(piece.shelfId)) {
+      missing.set(piece.id, piece.shelfId);
+      piece.shelfId = UNSORTED_ID;
+    }
     pieces.push(displayPiece(piece));
   }
   // The display ordering and fallback shelf are not repairs. Never rewrite a
   // potentially damaged source record merely because the library was opened.
-  publish({ ready: true, error: null, shelves, pieces: sequencePieces(pieces).pieces });
+  const ordered = sequencePieces(pieces).pieces;
+  if (missing.size) {
+    for (const piece of ordered) {
+      const original = missing.get(piece.id);
+      if (original !== undefined) fallbackShelves.set(piece, original);
+    }
+  }
+  publish({ ready: true, error: null, shelves, pieces: ordered });
 }
 
 // Refresh placements and shelf IDs when taking over from a different tab.
@@ -597,6 +617,14 @@ async function editStoredRows(ids:string[], change:(row:StoredPiece,shelves:Shel
   }
   try {await done;} catch(error){throw explain(failure??error);}
 
+  // Positions are relative to the displayed shelf. A local or peer move
+  // must rebuild both shelves from raw order, just like a cold start.
+  const placementChanged = snapshot.pieces.some((piece) => {
+    const row = latest.get(piece.id);
+    return row && row.shelfId !== piece.shelfId;
+  });
+  if (placementChanged && !storageSession.aborted) return load();
+
   const pieces=snapshot.pieces.flatMap(piece=>{
     if(!touched.has(piece.id)) return [piece];
     const row=latest.get(piece.id);
@@ -613,15 +641,31 @@ async function editStoredRows(ids:string[], change:(row:StoredPiece,shelves:Shel
 export async function updatePiece(
   id: string,
   patch: Partial<Pick<Piece, "shelfId" | "title" | "artist" | "notes" | "tags">>,
+  expected?: Piece,
 ) {
-  await editStoredRows([id], (current,shelves) => ({
-    ...current,
-    title: (patch.title ?? current.title).trim().slice(0, 140) || "Untitled",
-    artist: (patch.artist ?? current.artist).trim().slice(0, 120),
-    notes: (patch.notes ?? current.notes).trim().slice(0, 2000),
-    shelfId: patch.shelfId === undefined ? current.shelfId : knownShelf(patch.shelfId, shelves),
-    tags: (patch.tags ?? current.tags ?? []).map((tag) => tag.trim().slice(0, 24)).filter(Boolean).slice(0, 12),
-  }));
+  await editStoredRows([id], (current, shelves) => {
+    // The inspector may be editing an old draft. Compare only the fields
+    // being saved so independent annotations can still merge.
+    if (expected && (
+      expected.id !== id ||
+      (patch.title !== undefined && expected.title !== current.title) ||
+      (patch.artist !== undefined && expected.artist !== current.artist) ||
+      (patch.notes !== undefined && expected.notes !== current.notes) ||
+      (patch.shelfId !== undefined && storedPlacement(expected).shelfId !== current.shelfId) ||
+      (patch.tags !== undefined && JSON.stringify(expected.tags) !== JSON.stringify(current.tags ?? []))
+    )) throw Error("This field changed in another tab. Copy your draft and reload to review it.");
+
+    // A one-field save must not truncate other labels or add omitted
+    // legacy defaults to storage. The transaction read the latest row.
+    const next = { ...current };
+    if (patch.title !== undefined) next.title = patch.title.trim().slice(0, 140) || "Untitled";
+    if (patch.artist !== undefined) next.artist = patch.artist.trim().slice(0, 120);
+    if (patch.notes !== undefined) next.notes = patch.notes.trim().slice(0, 2000);
+    if (patch.shelfId !== undefined) next.shelfId = knownShelf(patch.shelfId, shelves);
+    if (patch.tags !== undefined)
+      next.tags = patch.tags.map((tag) => tag.trim().slice(0, 24)).filter(Boolean).slice(0, 12);
+    return next;
+  });
 }
 
 export async function movePieces(ids: string[], shelfId: string) {
@@ -633,8 +677,9 @@ export async function tagPieces(ids: string[], tag: string) {
   if (!clean) return;
   await editStoredRows(ids,current=>{
     const tags=current.tags??[];
-    if(tags.some(item=>item.toLowerCase()===clean.toLowerCase())) return current;
-    return {...current,tags:[...tags,clean].slice(0,12)};
+    if (tags.length >= 12 || tags.some((item) => item.toLowerCase() === clean.toLowerCase()))
+      return current;
+    return { ...current, tags: [...tags, clean] };
   });
 }
 
@@ -977,6 +1022,8 @@ async function changeImage(guard: ImageGuard, transform: (row: StoredPiece) => S
   try { await done; } catch (error) { throw explain(failure ?? error); }
   finally { signal?.removeEventListener("abort", cancel); }
   if (!updated) throw Error("Image update did not finish.");
+  if (!storageSession.aborted && knownShelf(updated.shelfId, snapshot.shelves) !== updated.shelfId)
+    return load();
   const {blob,...piece} = updated;
   releaseBlob(piece.id);
   blobs.set(piece.id, blob);
@@ -992,7 +1039,7 @@ export async function savePageText(guard: Piece, pageText: PageText, signal?: Ab
   const source = pieceBlob(guard.id);
   if (!source) throw Error("Page changed. Verify again before editing.");
   const blob = await checkedBlob(source, pageText.digest);
-  await changeImage(guard, row => {
+  await changeImage(storedPlacement(guard), row => {
     if (row.pageText?.digest === pageText.digest && row.pageText.source === "pdf")
       throw Error("This page already has PDF text.");
     if (JSON.stringify(row.pageText) !== JSON.stringify(guard.pageText))
@@ -1061,6 +1108,7 @@ export async function replaceDamagedImage(guard: ImageGuard, originalHash:string
 }
 
 export async function undoImageReplacement(guard: ImageGuard) {
+  guard = storedPlacement(guard);
   const db = await openDb();
   const latest = await request<StoredPiece>(db.transaction("pieces").objectStore("pieces").get(guard.id));
   if (!sameImage(latest,guard)) throw Error("Page changed. Verify again before editing.");

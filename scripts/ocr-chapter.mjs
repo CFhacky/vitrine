@@ -1,7 +1,8 @@
-// VITRINE_BROWSER=chromium node scripts/text-search-browser.mjs --chapter [--close-search]
+// VITRINE_BROWSER=chromium node scripts/text-search-browser.mjs --chapter [--close-search | --idle-error]
+// VITRINE_BROWSER=chromium node scripts/text-search-browser.mjs --large-chapter
 import assert from "node:assert/strict";
 
-export async function checkChapterOcr(page, panel, requests) {
+export async function checkChapterOcr(page, panel, requests, extraPages = 0) {
   const toggle = panel.getByText("Recognize chapter text", { exact: true });
   const button = (name) => panel.getByRole("button", { name, exact: true });
   const start = button("Start chapter recognition");
@@ -31,7 +32,8 @@ export async function checkChapterOcr(page, panel, requests) {
   };
   await narrow();
   const original = await inspect(page);
-  await panel.getByText("14 pages indexed").waitFor();
+  assert.equal(Object.keys(original).length, 20);
+  await panel.getByText(14 + extraPages + " pages indexed").waitFor();
   await through.check();
   assert.equal(await toggle.count(), 0);
   await through.uncheck();
@@ -43,6 +45,24 @@ export async function checkChapterOcr(page, panel, requests) {
       .locator("p")
       .evaluateAll((items, id) => items.find((p) => p.id === id)?.textContent, hint);
   assert.match(await description(), /Process 4 pages.*English.*Closing search/);
+  if (process.argv.includes("--idle-error")) {
+    await interruptIdleWorker(page, start);
+    const done = panel.getByText(
+      "Chapter recognition finished. 3 pages saved. No text found on 1 page.",
+    );
+    await done.waitFor({ timeout: 60000 });
+    await visible(search, done);
+    await page.reload();
+    const saved = await inspect(page);
+    checkChapterWrites(original, saved);
+    assert.equal(saved.Ash12.layer.boxes[0].text, "ORANGE");
+    assert.equal(saved.Ash14.layer.boxes[0].text, "GREEN");
+    assert.equal(requests(), 2);
+    console.log(
+      "PASS failed idle OCR worker retired, resumed with a fresh model and preserved all 20 originals.",
+    );
+    return;
+  }
   const closeSearch = process.argv.includes("--close-search");
   const picker = panel.getByLabel("Local language model");
   if (closeSearch) {
@@ -105,6 +125,8 @@ export async function checkChapterOcr(page, panel, requests) {
       }
     };
   });
+  if (extraPages) await search.fill("moon valley");
+  const started = performance.now();
   await start.press("Enter");
   await page.waitForFunction(() => window.heldResult, null, { timeout: 60000 });
   assert.equal(requests(), 1);
@@ -130,7 +152,7 @@ export async function checkChapterOcr(page, panel, requests) {
     await page.keyboard.press("Enter");
     await panel.getByText("OCR language · English").waitFor();
     assert.equal(await picker.evaluate((el) => el.files.length), 0);
-    await panel.getByText("15 pages indexed").waitFor();
+    await panel.getByText(15 + extraPages + " pages indexed").waitFor();
   } else {
     await cancel.press("Enter");
     const cancelled = panel.getByText("Recognition cancelled. 1 page saved.");
@@ -141,6 +163,15 @@ export async function checkChapterOcr(page, panel, requests) {
   const partial = await inspect(page);
   assert.equal(partial.Ash11.source, "ocr");
   assert.equal(partial.Ash12.source, undefined);
+  const stress = extraPages > 0 && !closeSearch;
+  if (stress) {
+    console.log(
+      "Chapter OCR cancellation checkpoint (ms)",
+      Math.round(performance.now() - started),
+    );
+    await checkCorrections(page, panel, start, search, toggle);
+    await visible(panel.getByRole("alert"));
+  }
   await page.reload();
   if (closeSearch) {
     assert.equal(requests(), 1);
@@ -157,24 +188,115 @@ export async function checkChapterOcr(page, panel, requests) {
   await narrow();
   await page.getByRole("button", { name: "Search page text" }).click();
   await toggle.press("Enter");
-  await panel.getByText(/Process 3 pages/).waitFor();
+  if (stress) {
+    await search.fill("peer record");
+    await panel.getByText(/1 matching page · /).waitFor();
+    await search.fill("orange");
+    await panel.getByText(/0 matching pages · /).waitFor();
+  }
+  await panel.getByText(stress ? /Process 2 pages/ : /Process 3 pages/).waitFor();
   await start.press("Enter");
   await panel
-    .getByText("Chapter recognition finished. 2 pages saved. No text found on 1 page.")
+    .getByText(
+      "Chapter recognition finished. " +
+        (stress ? "1 page" : "2 pages") +
+        " saved. No text found on 1 page.",
+    )
     .waitFor({ timeout: 60000 });
   await visible(search, panel.getByText(/Chapter recognition finished/));
   await page.reload();
   const saved = await inspect(page);
-  for (const [id, row] of Object.entries(original)) {
-    assert.equal(saved[id].digest, row.digest);
-    if (["Ash11", "Ash12", "Ash14"].includes(id)) assert.equal(saved[id].source, "ocr");
-    else assert.deepEqual(saved[id], row);
+  checkChapterWrites(original, saved);
+  if (stress) {
+    assert.equal(requests(), 3);
+    assert.equal(saved.Ash11.layer.boxes[0].text, "CERULEAN");
+    assert.equal(saved.Ash11.layer.boxes[0].x, 0.62);
+    assert.equal(saved.Ash12.layer.boxes[0].text, "PEER RECORD");
+    assert.equal(saved.Ash14.layer.boxes[0].text, "GREEN");
+    console.log(
+      "PASS 5,000 pages, cancelled OCR, corrected text and highlight, protected peer save and resumed after reload (ms)",
+      Math.round(performance.now() - started),
+    );
+    return;
   }
   assert.deepEqual(saved.Ash11, partial.Ash11);
   assert.equal(requests(), 2);
   console.log(
     "PASS chapter OCR stopped after one save, resumed three pages, skipped stale and saved text, left a blank unindexed and preserved all 20 originals.",
   );
+}
+
+function checkChapterWrites(original, saved) {
+  for (const [id, row] of Object.entries(original)) {
+    assert.equal(saved[id].digest, row.digest);
+    if (["Ash11", "Ash12", "Ash14"].includes(id)) assert.equal(saved[id].source, "ocr");
+    else assert.deepEqual(saved[id], row);
+  }
+}
+
+// Pause the second decode after the first page has committed. Throw in
+// the real idle worker, then resume only after the app has retired it.
+async function interruptIdleWorker(page, start) {
+  await page.evaluate(() => {
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(...args) {
+        super(...args);
+        window.Worker = NativeWorker;
+        this.addEventListener("error", (event) => { window.idleFault = event; }, { once: true });
+      }
+    };
+    const decode = window.createImageBitmap;
+    let calls = 0;
+    window.createImageBitmap = async (...args) => {
+      if (++calls === 2) {
+        window.createImageBitmap = decode;
+        await new Promise((resolve) => { window.resumeImage = resolve; });
+      }
+      return decode(...args);
+    };
+  });
+  await start.press("Enter");
+  await page.waitForFunction(() => typeof window.resumeImage === "function");
+  const workers = page.workers().filter((worker) => worker.url().includes("worker.min"));
+  assert.equal(workers.length, 1);
+  const [worker] = workers;
+  await Promise.all([
+    worker.waitForEvent("close", { timeout: 5000 }),
+    worker.evaluate(() => {
+      setTimeout(() => { throw new Error("Synthetic idle OCR fault"); }, 0);
+    }),
+  ]);
+  assert(await page.evaluate(() => window.idleFault?.defaultPrevented));
+  await page.evaluate(() => window.resumeImage());
+}
+
+async function checkCorrections(page, panel, start, search, toggle) {
+  const correct = (id, text, x) =>
+    page.evaluate(([id, text, x]) => window.correctLayer(id, text, x), [id, text, x]);
+  await panel.getByText(/1 matching page · /).waitFor();
+  await correct("Ash11", "CERULEAN", 0.2);
+  await panel.getByText(/0 matching pages · /).waitFor();
+  await search.fill("cerulean");
+  await panel.getByRole("button", { name: /Preview highlights/ }).click();
+  const highlight = panel.getByRole("option");
+  assert.equal(await highlight.evaluate((el) => el.style.left), "20%");
+  await correct("Ash11", "CERULEAN", 0.62);
+  assert.equal(await highlight.evaluate((el) => el.style.left), "62%");
+
+  // Save a competing correction after the chapter plan was captured.
+  // Fall back to the offline fixture's normal model delivery.
+  await page.context().route(
+    /\.gz$/,
+    async (route) => {
+      await correct("Ash12", "PEER RECORD", 0.1);
+      await route.fallback();
+    },
+    { times: 1 },
+  );
+  await toggle.press("Enter");
+  await start.press("Enter");
+  await panel.getByText(/Stopped on page 2.*Text changed/).waitFor({ timeout: 60000 });
 }
 
 async function inspect(page) {
@@ -186,7 +308,12 @@ async function inspect(page) {
     });
     try {
       const rows = await new Promise((resolve, reject) => {
-        const req = db.transaction("pieces").objectStore("pieces").getAll();
+        // Only inspect the original Ash and Orchard chapters. Stress rows
+        // sort after them and should never be materialized a second time.
+        const req = db
+          .transaction("pieces")
+          .objectStore("pieces")
+          .getAll(IDBKeyRange.upperBound("Stress", true));
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });

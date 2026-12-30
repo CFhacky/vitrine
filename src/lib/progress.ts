@@ -79,6 +79,23 @@ function mergeProgress(before: Progress, next: Progress, latest: Progress): Prog
   };
 }
 
+// Another tab can clear the entire record. Carry only local changes into
+// the empty record, including any visits pending after a refused write.
+function afterReset(before: Progress, next: Progress): Progress {
+  const added = (prior: string[], current: string[]) => {
+    const old = new Set(prior);
+    return current.filter(id => !old.has(id));
+  };
+  const changes = mergeProgress(before, next, EMPTY);
+  const history = [...new Set([...changes.history, ...added(before.history, next.history)])].slice(0, 60);
+  return {
+    ...changes,
+    history,
+    seen: [...new Set([...added(before.seen, next.seen), ...history])],
+    exported: added(before.exported, next.exported),
+  };
+}
+
 type ProgressStorage = Pick<Storage, "getItem" | "setItem">;
 
 export function writeProgress(progress: Progress, storage?: ProgressStorage) {
@@ -111,7 +128,7 @@ export function createProgressWriter(
             next,
             unchanged ? baseline : decodeProgress(data as Partial<Progress>),
           )
-        : next;
+        : baseline === EMPTY ? next : afterReset(baseline, next);
       const serialized = JSON.stringify({ ...data, ...merged, readLater: data.readLater });
       target.setItem(PROGRESS_KEY, serialized);
       baseline = merged;

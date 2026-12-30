@@ -52,6 +52,8 @@ Queue a URL or selected releases while another tab is importing in the same brow
 
 Choose **Stop** to interrupt discovery or an active download. Wait for the stopped status before closing the tab. Completed batches stay in the cabinet. Retry the incomplete chapter to request the missing pages. If the page list or order has changed, check the source before retrying. A waiting request stays in the queue.
 
+If a source stays unreachable for ten seconds, Vitrine pauses requests to that host for 30 seconds. Pages on reachable hosts can still finish. Once the connection returns and the pause ends, use **Retry** under **Incomplete imports**. Respect any longer wait requested by the source.
+
 ## Collector tools
 
 Drop a CBZ or ZIP onto the library, or choose Files. Use one series per archive. The current limits are 256 MiB per book, 4,096 entries, 32 MiB and 48 megapixels per image. Studio lets you name a volume, add chapters, change order and save the assembly. Export a combined PDF with chapter bookmarks or use Save files to create a CBZ. In the reader, open Notebook to write and tag a note, jump to another page or export Markdown. Saved volumes and notes are included in the private cabinet backup.
@@ -65,6 +67,8 @@ If a tab closes before discovery finishes, open Waiting imports and resume. An o
 Use the folder picker for local image trees. Review names, layout and selected chapters before saving. Limits are 4,096 files, 256 MiB per selected batch and 32 MiB or 48 megapixels per image. Original files on disk stay unchanged.
 
 ## Organize and repair
+
+To edit one picture, press `I` in the reader. Move out of an edited field to save it. Tabbing through unchanged fields leaves existing titles and tags intact. If another tab saved a different value in that field, copy your draft before closing the picture or reloading. Review the other tab’s version and reapply the changes you want.
 
 Open a series to enter alternate title, author, artist, status, tags and notes. Name an arc by selecting chapters or a range. The same chapter can appear in multiple arcs without copying its pages. Search for an author or arc from the library. Series details are included in new backups.
 
@@ -116,6 +120,10 @@ The stitch suite aborts an IndexedDB write and compares original hashes, then ch
 
 For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 compact`. Choose 50, 1000 or 5000 pages, and compact (240×360 JPEGs), scan (1600×2400 synthetic pages with repeated panel patterns) or mixed (varied aspect ratios). Allow several GiB of free disk space for 5000 scans. A temporary profile restarts three times for smaller fixtures and five times at 5000 pages. The gallery and reader timings include image decoding and two frame callbacks. The reader opens automatically after the first cover is ready. Heap measures JavaScript only. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
+To measure a library with saved text, run `node scripts/startup-browser.mjs 1000 compact full --text`. Each generated image has 24 synthetic word boxes. After every restart the check opens search, finds a unique token on the last page, decodes that page and verifies its reading history ID. Replace `full` with `compare` for alternating runs with the experimental metadata index. That index excludes migration and update costs. Add `--tmp-profile` to keep the disposable profile on the system temporary volume. If that volume uses RAM, its results do not measure drive performance.
+
+For correction and conflict recovery, run `node scripts/text-search-browser.mjs --large-chapter`. This uses 20 active images and 4,980 additional records that share an image. It checks cancellation and a competing text edit, then reopens the library to finish the chapter. Add `--close-search` to test closing during recognition instead.
+
 For 100 synthetic titles and five restarts use `node scripts/startup-browser.mjs 5000 compact`. An explicit page count takes priority over `VITRINE_PAGES`.
 
 ## Arrange and print a volume
@@ -154,7 +162,7 @@ In **Studio**, use **Front and back** to enter a title page and closing note. Le
 
 In the reader choose **Search page text**. New PDF imports can supply searchable text automatically. For a verified image without text, choose **Recognize this page** to run the bundled English model locally. Recognition can be cancelled. Search across saved pages and preview highlighted lines or words before jumping. A new image checksum hides old results.
 
-For more than one image, open **Recognize chapter text**. Check the number of pages and language, then choose **Start chapter recognition**. Vitrine works through the current chapter in reading order, one image at a time. **Only pages read in this series through here** limits this operation as well as search. Pages with a saved text layer or no checksum are skipped. If only the current page qualifies, use **Recognize this page**.
+For more than one image, open **Recognize chapter text**. Check the number of pages and language, then choose **Start chapter recognition**. Vitrine works through the current chapter in reading order, one image at a time. It reuses the local recognition engine for up to eight pages, then starts a fresh one. **Only pages read in this series through here** limits this operation as well as search. Pages with a saved text layer or no checksum are skipped. If only the current page qualifies, use **Recognize this page**.
 
 Keep search open during recognition. **Cancel recognition** or closing search stops remaining work. Completed pages stay searchable. Start again to process pages still missing text. An image with no recognized words remains eligible. If another tab changes a page, reload and review it before trying again. This operation runs locally. OCR text travels with your cabinet backups.
 

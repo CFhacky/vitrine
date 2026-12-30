@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createProgressWriter, type Progress, PROGRESS_KEY } from "./progress.ts";
+import { createProgressWriter, writeProgress, type Progress, PROGRESS_KEY } from "./progress.ts";
 
 const start: Progress = {
   history: ["a"],
@@ -135,4 +135,45 @@ test("report write failures once and report recovery only after a successful ret
   save(turn(view, "g"));
   assert.deepEqual(events, [false, true]);
   assert.ok(JSON.parse(disk.raw).seen.includes("e"));
+});
+
+test("a peer reset cannot be undone by an unrelated bookmark or page turn", () => {
+  const disk = {
+    ...cabinet(),
+    raw: null as string | null,
+  };
+  writeProgress(start, disk);
+  assert.deepEqual(JSON.parse(disk.raw ?? "null"), start);
+  const write = createProgressWriter(start, disk);
+  const prior = write({ ...turn(start, "last"), exported: ["old-export"] });
+  disk.raw = null;
+  const saved = write({ ...prior, bookmarks: [...prior.bookmarks, "local"] });
+  assert.deepEqual(saved.bookmarks, ["local"]);
+  assert.deepEqual(saved.history, []);
+  assert.deepEqual(saved.seen, []);
+  assert.deepEqual(saved.exported, []);
+  assert.deepEqual(saved.page, {});
+  assert.equal(saved.fit, "page");
+  disk.raw = null;
+  const next = write(turn(saved, "new"));
+  assert.deepEqual(next.bookmarks, []);
+  assert.deepEqual(next.history, ["new"]);
+  assert.deepEqual(next.seen, ["new"]);
+  assert.deepEqual(next.page, { chapter: "new" });
+});
+
+test("pending visits survive a peer reset without bringing back old state", () => {
+  const disk = { ...cabinet(), raw: JSON.stringify(start) as string | null };
+  const write = createProgressWriter(start, disk);
+  disk.full = true;
+  const pending = write(turn(start, "first"));
+  disk.raw = null;
+  disk.full = false;
+  const saved = write({ ...turn(pending, "second"), exported: ["new"] });
+  assert.deepEqual(saved.history, ["second", "first"]);
+  assert.deepEqual(saved.seen, ["first", "second"]);
+  assert.deepEqual(saved.bookmarks, []);
+  assert.deepEqual(saved.exported, ["new"]);
+  const retry = write(turn(saved, "third"));
+  assert.deepEqual(retry.history, ["third", "second", "first"]);
 });

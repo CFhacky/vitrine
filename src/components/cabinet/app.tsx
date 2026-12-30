@@ -2594,6 +2594,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
         ) : null}
         {readingChapter && readingPieces.length > 0 ? (
           <ReadView
+            indexData={{ library: fullLibrary, byId: pieceById, visibleId }}
             listPosition={reading?.list ? (reading.list.indexOf(reading.key) + 1) + " of " + reading.list.length : undefined}
             bookmarkIds={progress.bookmarks}
             onNoteJump={(id) => {

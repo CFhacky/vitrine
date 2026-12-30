@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, statfs, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join, basename } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import tailwind from "@tailwindcss/vite";
@@ -61,7 +62,9 @@ async function processMemory(context) {
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".startup-test-"));
 const origin = "https://vitrine.test";
-let browser;
+let browser, profile;
+const withText = process.argv.includes("--text");
+const temporaryProfile = process.argv.includes("--tmp-profile");
 try {
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
@@ -160,7 +163,7 @@ try {
     },
   });
   const openBrowser = () =>
-    chromium.launchPersistentContext(join(dir, "test-profile"), {
+    chromium.launchPersistentContext(profile, {
       channel: process.env.VITRINE_BROWSER || "chrome",
       headless: true,
       viewport: { width: 1280, height: 844 },
@@ -199,14 +202,17 @@ try {
     !["full", "metadata", "compare"].includes(mode)
   )
     throw Error(
-      "Usage: node scripts/startup-browser.mjs [50|1000|5000] [compact|scan|mixed] [full|metadata|compare]",
+      "Usage: node scripts/startup-browser.mjs [50|1000|5000] [compact|scan|mixed] [full|metadata|compare] [--text] [--tmp-profile]",
     );
-  const { bavail, bsize } = await statfs(dir);
+  // Keep the original space guard on the filesystem holding IndexedDB.
+  // Never reuse an existing profile or accept one supplied by the caller.
+  profile = await mkdtemp(join(temporaryProfile ? tmpdir() : dir, "vitrine-startup-"));
+  const { bavail, bsize } = await statfs(profile);
   const required = pages * (fixture === "compact" ? 256 * 1024 : 1024 * 1024) + 1024 ** 3;
   if (bavail * bsize < required) throw Error("Insufficient free space for this fixture.");
   const count = pages / 50;
   const runs = count === 100 ? 5 : 3;
-  console.log("Fixture", pages, fixture, mode);
+  console.log("Fixture", pages, fixture, mode, { withText, temporaryProfile });
   const modes = mode === "compare" ? ["full", "metadata"] : [mode];
   const readings = new Map(modes.map((name) => [name, []]));
   browser = await openBrowser();
@@ -215,7 +221,7 @@ try {
   console.log(
     "seed bytes",
     await p.evaluate(
-      async ({ count, fixture }) => {
+      async ({ count, fixture, withText }) => {
         const db = await new Promise((resolve, reject) => {
           const req = indexedDB.open("vitrine");
           req.onsuccess = () => resolve(req.result);
@@ -307,7 +313,25 @@ try {
                 const blob = sample
                   ? new Blob([sample.blob], { type: "image/jpeg" })
                   : await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.9));
+                // Synthetic output layers exercise deserialization and search.
+                // No OCR quality or visual alignment is inferred from these boxes.
+                let layer;
+                if (withText) {
+                  const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+                  const digest = Array.from(new Uint8Array(hash), (byte) =>
+                    byte.toString(16).padStart(2, "0"),
+                  ).join("");
+                  const boxes = Array.from({ length: 24 }, (_, i) => ({
+                    text: i === 23 ? "Archive-" + id + "." : "Chapter",
+                    x: (i % 4) / 4,
+                    y: Math.floor(i / 4) / 6,
+                    w: 0.2,
+                    h: 0.1,
+                  }));
+                  layer = { sourceDigest: digest, pageText: { source: "ocr", digest, boxes } };
+                }
                 rows.push({
+                  ...layer,
                   id,
                   shelfId: "s" + s,
                   title: "Chapter " + n + " image " + j,
@@ -349,7 +373,7 @@ try {
           index.close();
         }
       },
-      { count, fixture },
+      { count, fixture, withText },
     ),
   );
 
@@ -456,6 +480,11 @@ try {
       }
       assert.equal(result.rendered, count);
       assert.deepEqual(result.visible, ["Chapter 1 image 1", "Chapter 1 image 2"]);
+      if (withText) {
+        const { measureSearch } = await import("./startup-search.mjs");
+        Object.assign(result, await measureSearch(p, pages, count));
+        result.searchPssMiB = (await processMemory(browser)).pssMiB;
+      }
       readings.get(name).push({ ...result, readPages: read[3] });
       console.log("Restart", i + 1, name, JSON.stringify(result));
     }
@@ -481,6 +510,7 @@ try {
       "volumes",
       "frame",
       "readPages",
+      ...(withText ? ["openSearch", "findPage", "jump", "searchPssMiB"] : []),
     ];
     console.log(
       "Medians",
@@ -493,6 +523,10 @@ try {
   try {
     await browser?.close();
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    try {
+      if (profile) await rm(profile, { recursive: true, force: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 }

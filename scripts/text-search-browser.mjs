@@ -13,7 +13,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".text-search-test-"));
 const origin = "https://vitrine.test";
 let browser;
-const chapterMode = process.argv.includes("--chapter");
+const extraPages = process.argv.includes("--large-chapter") ? 4980 : 0;
+const chapterMode = extraPages > 0 || process.argv.includes("--chapter");
 async function exercise() {
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
@@ -26,6 +27,12 @@ async function exercise() {
     import "../src/styles.css";
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
+    import {savePageText, getCabinetSnapshot} from "../src/lib/cabinet-store";
+    window.correctLayer = (id, text, x) => {
+      const row = getCabinetSnapshot().pieces.find(piece => piece.id === id);
+      return savePageText(row, {source:"ocr", digest:row.sourceDigest,
+        boxes:[{x, y:0.1, w:0.2, h:0.2, text}]});
+    };
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
   `,
   );
@@ -97,7 +104,7 @@ async function exercise() {
   }
   const button = (page, name) => page.getByRole("button", { name, exact: true });
   const p = await freshCabinet();
-  await p.evaluate(async (chapterMode) => {
+  await p.evaluate(async ({ chapterMode, extraPages }) => {
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("vitrine");
       request.onsuccess = () => resolve(request.result);
@@ -182,6 +189,23 @@ async function exercise() {
           });
         }
     }
+    // IndexedDB clones each layer. Reuse one small PNG to bound the disk cost.
+    if (extraPages) {
+      const base = pages.find((piece) => piece.id === "Orchard11");
+      const boxes = Array.from({ length: 24 }, (_, i) => ({
+        x: (i % 6) / 6, y: Math.floor(i / 6) / 4, w: 0.1, h: 0.12, text: "Background",
+      }));
+      for (let i = 0; i < extraPages; i++) {
+        pages.push({
+          ...base,
+          id: "Stress" + i,
+          imageUrl: "https://example.org/stress" + i + ".png",
+          sourcePage: "https://example.org/orchard-chapter-" + (3 + Math.floor(i / 50)) + "/",
+          order: 1000 + i,
+          pageText: { source: "ocr", digest: base.sourceDigest, boxes },
+        });
+      }
+    }
     const t = db.transaction(["shelves", "pieces"], "readwrite");
     for (const id of ["Ash", "Orchard"])
       t.objectStore("shelves").put({ id, name: id, createdAt: 1 });
@@ -191,7 +215,7 @@ async function exercise() {
       t.onabort = () => reject(t.error);
     });
     db.close();
-  }, chapterMode);
+  }, { chapterMode, extraPages });
   await p.reload();
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
@@ -204,7 +228,7 @@ async function exercise() {
   assert(await query.evaluate((el) => el === document.activeElement));
   if (chapterMode) {
     const { checkChapterOcr } = await import("./ocr-chapter.mjs");
-    await checkChapterOcr(p, panel, () => modelRequests);
+    await checkChapterOcr(p, panel, () => modelRequests, extraPages);
     assert.deepEqual(errors, []);
     return;
   }
