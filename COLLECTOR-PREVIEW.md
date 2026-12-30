@@ -447,3 +447,9 @@ Keep the verified snapshot separate. The first native version can change SQLite'
 On Linux, run `node scripts/electron-background.mjs /absolute/path/to/electron` from the checkout with a local Electron executable. This test uses two generated images and a temporary catalog. It interrupts the transfer before publication, starts a fresh worker and closes the window. When the window reopens, it announces completion only if both the transfer and a separate offline check succeeded. A missing image or interrupted job must never produce that message.
 
 This test does not install a background service, send system notifications or certify recovery after power loss. Continue to keep the command window open for normal preview transfers.
+
+## Check a large illustrated restore
+
+Run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=1024 --illustrated` with Node 22.16 after npm ci. Use 3 to 1,024 synthetic pages. The test reopens disposable profiles after full and incremental restores, verifies each image hash and reads each page number from decoded pixels. For a larger byte load use the separate uncompressed stripe test without --illustrated and up to 255 pages.
+
+In edition comparison, **Find similar pages** reports how many available images it checked. Missing, unreadable and low-detail pages are counted separately from suggestions. **Cancel search** also works while reusing a previous comparison. In the library, press Escape in reading history to return to its button.

@@ -52,9 +52,8 @@
 .vt-theme, .vt-modes button, .vt-tools > button {
   height: 42px; min-width: 42px; display: inline-flex; align-items: center; justify-content: center;
 }
-.vt-theme { position: relative; }
-.vt-theme select { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
-.vt-theme:focus-within { outline: 2px solid var(--color-brass); }
+.vt-theme { max-width: 100%; gap: .25rem; }
+.vt-theme select { min-width: 0; height: 100%; background: var(--color-bg); color: var(--color-fg); font-size: .875rem; cursor: pointer; }
 .vt-tools .vt-add { background: var(--color-fg); color: var(--color-bg); padding: 0 1rem; font-size: .94rem; font-weight: 600; }
 .vt-tools button:hover, .vt-theme:hover, .vt-modes button:hover { color: var(--color-brass); }
 .vt-tools .vt-add:hover { color: var(--color-on-accent); background: var(--color-brass); }
@@ -145,7 +144,7 @@
   .vt-chapter > button:nth-child(5) { grid-column: 3; grid-row: 3; }
 }
 @media (max-width: 420px) {
-  .vt-bar .vt-sort { order: 3; max-width: none; display: block; flex-basis: 100%; min-height: 32px; }
+  .vt-bar .vt-sort { max-width: none; display: block; flex-basis: 100%; min-height: 32px; }
   .vt-name { font-size: 1.8rem; }
   .vt-tools > button, .vt-theme { min-width: 36px; }
   .vt-main, .vt-mast-inner { width: calc(100% - 1.5rem); }

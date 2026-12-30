@@ -209,9 +209,19 @@ export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
     const plans = tx.objectStore("jobs");
     const held = tx.objectStore("quarantine");
     plans.clear();
-    held.clear();
     for (const job of jobs) plans.add(withoutMarker(job));
-    for (const page of quarantine) held.add({ ...withoutMarker(page), _heldRevision: crypto.randomUUID() });
+    // WebKit may retain every backing file after clear(). Queue individual
+    // deletes before new holds, preserving atomic replacement across stores.
+    const keys = held.getAllKeys();
+    keys.onsuccess = () => {
+      try {
+        for (const key of keys.result) held.delete(key);
+        for (const page of quarantine)
+          held.add({ ...withoutMarker(page), _heldRevision: crypto.randomUUID() });
+      } catch {
+        tx.abort();
+      }
+    };
   });
 }
 

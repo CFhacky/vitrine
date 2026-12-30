@@ -789,7 +789,16 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
 export async function clearAllPieces(): Promise<void> {
   const database = await openDb();
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
-  tx.objectStore("pieces").clear();
+  const pieces = tx.objectStore("pieces");
+  if (detachStoredBlobs()) {
+    // On WebKit, clear() can leave every IndexedDB Blob file behind
+    // after restart. Delete live keys in this same transaction without
+    // loading images or trusting a possibly stale tab's inventory.
+    const keys = pieces.getAllKeys();
+    keys.onsuccess = () => {
+      for (const key of keys.result) pieces.delete(key);
+    };
+  } else pieces.clear();
   const shelfStore = tx.objectStore("shelves");
   for (const shelf of snapshot.shelves) {
     if (shelf.id !== UNSORTED_ID) shelfStore.delete(shelf.id);

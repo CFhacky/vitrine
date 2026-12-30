@@ -17,7 +17,8 @@ const dir = await mkdtemp(join(root, ".audit-test-"));
 const origin = "https://vitrine.test";
 let browser;
 async function run() {
-  const focusOnly = process.argv.includes("--backup-focus");
+  const stopOnly = process.argv.includes("--verification-stop");
+  const focusOnly = stopOnly || process.argv.includes("--backup-focus");
   await writeFile(
     join(dir, "library.css"),
     '@import "../src/styles.css"; @source "../src";',
@@ -208,8 +209,34 @@ async function run() {
     await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
   }
   await button(p, "Cabinet backup").press("Enter");
-  await button(p, "Verify cabinet").press("Enter");
   const dialog = p.getByRole("dialog");
+  if (focusOnly) {
+    // Deliberately hold the final real decode. Both images fit below the old
+    // ten-page progress threshold. Stopping must discard partial findings.
+    await p.evaluate(() => {
+      const decode = window.createImageBitmap;
+      let count = 0;
+      window.createImageBitmap = async (...args) => {
+        const image = await decode.call(window, ...args);
+        if (++count === 2) {
+          window.createImageBitmap = decode;
+          await new Promise((resolve) => { window.releaseLastDecode = resolve; });
+        }
+        return image;
+      };
+    });
+    await button(p, "Verify cabinet").press("Enter");
+    await p.waitForFunction(() => !!window.releaseLastDecode);
+    const stop = button(p, "Stop verification");
+    assert.ok(await stop.isVisible(), "Stop must be available in small cabinets");
+    await stop.press("Enter");
+    await dialog.getByRole("status").filter({ hasText: "Stopping verification" }).waitFor();
+    await p.evaluate(() => window.releaseLastDecode());
+    await dialog.getByRole("status").filter({ hasText: "Verification cancelled" }).waitFor();
+    assert.equal(await p.getByLabel("Choose a local replacement").count(), 0);
+    assert.deepEqual(await snapshot(), before);
+  }
+  await button(p, "Verify cabinet").press("Enter");
   await dialog
     .getByRole("status")
     .filter({ hasText: "Checked 2 pages" })
@@ -231,6 +258,13 @@ async function run() {
     }), String(target));
   };
   await focusedInDialog(dialog.getByRole("status"));
+  if (stopOnly) {
+    assert.equal(await p.getByLabel("Choose a local replacement").count(), 1);
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual(errors, []);
+    console.log("PASS stopped on the last image of two with no partial results, then retried at 200%.");
+    return;
+  }
   const descriptionOf = target => target.evaluate(el =>
     el.getAttribute("aria-describedby")?.split(" ").map(id => document.getElementById(id)?.textContent).join(" "));
   if (focusOnly) {
@@ -766,7 +800,24 @@ async function run() {
   await rejectedDelta(deltaPath, /could not be read|different full backup|invalid|damaged|changed/i);
   await button(destination, "Close").click();
   await loadBase(destination, latestPath);
+  // A mismatched manifest already rules out this pair. Don't start
+  // rechecking a whole drive of PNG payloads after that decision.
+  await destination.evaluate(() => {
+    const read = FileReader.prototype.readAsArrayBuffer;
+    const sizes = [];
+    FileReader.prototype.readAsArrayBuffer = function (blob) {
+      if (blob.type === "image/png") sizes.push(blob.size);
+      return read.call(this, blob);
+    };
+    window.endWrongBaseProbe = () => {
+      FileReader.prototype.readAsArrayBuffer = read;
+      delete window.endWrongBaseProbe;
+      return sizes;
+    };
+  });
   await rejectedDelta(deltaPath, /different full backup/i);
+  assert.deepEqual(await destination.evaluate(() => window.endWrongBaseProbe()), []);
+  console.log("PASS mismatched incremental pair rejected before any image reads.");
   await button(destination, "Close").click();
   await loadBase(destination, path);
   // Stop a real native read while checking the first base image for a

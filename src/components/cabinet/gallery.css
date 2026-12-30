@@ -4,7 +4,8 @@
 .vt-collections button,.vt-empty button { color:var(--color-brass); font-weight:600; min-height:42px; display:inline-flex; align-items:center; gap:.5rem; }
 .vt-collections button[aria-expanded=true] { text-decoration:underline; text-underline-offset:4px; }
 .vt-history { border-bottom:1px solid var(--color-line); padding-bottom:.75rem; }
-.vt-history ol { list-style:decimal inside; max-height:min(42vh,22rem); overflow:auto; overscroll-behavior:contain; margin:.5rem 0; font-variant-numeric:tabular-nums; }
+/* Keep a wrapped title and page number together at large text sizes. */
+.vt-history ol { list-style:decimal inside; max-height:clamp(7rem,42vh,22rem); overflow:auto; overscroll-behavior:contain; margin:.5rem 0; font-variant-numeric:tabular-nums; }
 .vt-history li { display:flex; border-top:1px solid var(--color-line); }
 .vt-history button { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.25rem .75rem; min-height:48px; width:100%; text-align:left; padding:.55rem .4rem; overflow-wrap:anywhere; }
 .vt-history button:hover { background:var(--color-raised); }

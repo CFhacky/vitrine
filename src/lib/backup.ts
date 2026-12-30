@@ -202,7 +202,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     if (value && typeof value === "object" && Object.hasOwn(value, "imagePart")) invalid();
     return value;
   });
-  const base = full ? await verifyBase(full, new Set(), options) : undefined;
+  const base = full ? await verifyBase(full, options) : undefined;
   const images: Part[] = [];
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
@@ -259,11 +259,7 @@ const verifiedParts = new WeakMap<Blob, Map<string, WeakRef<Blob>>>();
 
 export async function inspectBackup(file: Blob, full?: Blob, options: BackupOptions = {}) {
   const index = await readIndex(file, !!full, options.signal);
-  const needed = new Set<string>();
-  if (full) {
-    for (const part of index.images) if (part?.fromBase === true) needed.add(part.hash);
-  }
-  const base = full ? await verifyBase(full, needed, options) : undefined;
+  const base = full ? await verifyBase(full, options, index) : undefined;
   const { data, integrity, byHash } = await unpack(file, index, options, base);
   if (!base && typeof WeakRef !== "undefined") {
     const parts = new Map<string, WeakRef<Blob>>();
@@ -362,15 +358,36 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
 
 type Index = Awaited<ReturnType<typeof readIndex>>;
 
-// A base is always verified in full, including records and deleted pages.
+// Compare verified indexes before scanning a potentially huge wrong archive.
+// Always check a matching base in full, including records and deleted pages.
 // Only the selected delta's references need detached bytes. Encoding needs
 // just the digest and part sizes; discard the base metadata after validation.
 async function verifyBase(
   file: Blob,
-  retain: Set<string>,
   options: BackupOptions,
+  delta?: Index,
 ): Promise<FullBackup> {
   const index = await readIndex(file, false, options.signal);
+  if (delta && delta.required !== index.digest) {
+    // Preserve actionable preference errors from the index itself. No
+    // payload in a mismatched archive will be accepted or marked verified.
+    validateBackupPreferences(parseBackup(index.json)?.preferences);
+    throw Error(
+      "This incremental backup needs a different full backup. Verify the matching full file first.",
+    );
+  }
+  const retain = new Set<string>();
+  if (delta) {
+    // A syntactically valid reference may still name a missing image or
+    // disagree on its size. Reject either case before reading any payload.
+    const sizes = new Map<string, number>();
+    for (const part of index.images) sizes.set(part.hash, part.size);
+    for (const part of delta.images) {
+      if (!part.fromBase) continue;
+      if (sizes.get(part.hash) !== part.size) invalid();
+      retain.add(part.hash);
+    }
+  }
   const { byHash } = await unpack(file, index, options, undefined, retain);
   return { digest: index.digest, byHash };
 }
@@ -383,11 +400,7 @@ async function unpack(
   retain?: Set<string>,
 ) {
   let { offset } = index;
-  const { required, images, json } = index;
-  if (base && required !== base.digest)
-    throw Error(
-      "This incremental backup needs a different full backup. Verify the matching full file first.",
-    );
+  const { images, json } = index;
   const blobs: Blob[] = [];
   const byHash = new Map<string, Blob>();
   const hashes = new Map<Blob, string>();

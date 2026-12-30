@@ -99,23 +99,39 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  const [issues,setIssues]=useState<ReviewIssue[]>([]);
  const [replacement,setReplacement] = useState<{page: Piece; hash:string; file:File} | null>(null);
  const [cancel] = useState(()=>({requested:false}));
+ const [verifying,setVerifying] = useState(false);
  const edited = cabinet.pieces.filter(p => p.imageHistory?.length);
  async function verify(){
    cancel.requested=false;
+   setVerifying(true);
+   try {
+     await checkImages();
+   } finally {
+     setVerifying(false);
+   }
+ }
+ async function checkImages(){
+   function stopped(){
+     if(!cancel.requested) return false;
+     setMessage("Verification cancelled. No data changed.");
+     return true;
+   }
    setIssues([]);
    setReplacement(null);
    const [{jobs,quarantine},raw] = await Promise.all([readImportArchive(),readRawCabinet()]);
+   if(stopped()) return;
    const findings:ReviewIssue[]=[...raw.issues, ...auditCabinet({
      pages:raw.pages, shelves:raw.shelves, jobs, held:quarantine, bookmarks:readProgress().bookmarks
    })];
-   let legacy=0, checked=0;
+   let legacy=0;
    const inputs: PieceInput[] = [...raw.pages, ...quarantine.map(q=>q.input)];
    const visited = new Set<PieceInput>();
    for (let index=0; index<inputs.length; index++){
-     if(cancel.requested){ setMessage("Verification cancelled. No data changed."); return; }
+     if(stopped()) return;
      const piece=inputs[index];
      if(visited.has(piece)) continue;
      visited.add(piece);
+     if(index%10===0) setMessage("Checking image "+(index+1)+" of "+inputs.length);
      if(piece.originals) inputs.push(...piece.originals);
      const where=(raw.shelves.find(s=>s.id===piece.shelfId)?.name ?? "Unknown shelf")+" / "+piece.title;
      if(!(piece.blob instanceof Blob)){
@@ -128,6 +144,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
            findings.push({severity:"error",detail:"Original PDF checksum mismatch: "+where});
        } catch { findings.push({severity:"error",detail:"Unreadable original PDF: "+where}); }
      }
+     if(stopped()) return;
      const active = raw.pages[index];
      const damage: string[]=[];
      let hash:string | undefined;
@@ -140,11 +157,13 @@ export function BackupPanel({disabled=false, held, onRepair}: {
            if(hash!==piece.sourceDigest) damage.push("Checksum mismatch");
          } catch { findings.push({severity:"warning",detail:"Could not check digest: "+where}); }
        }
+       if(stopped()) return;
        try {
          const image=await createImageBitmap(piece.blob);
          image.close();
        } catch { damage.push("Unreadable image"); }
      }
+     if(stopped()) return;
      if(damage.length){
        // Offer replacement only for a current stored row, never its embedded
        // originals or a held page with a matching image address.
@@ -156,9 +175,8 @@ export function BackupPanel({disabled=false, held, onRepair}: {
          replacement: active && hash ? {page:active,hash} : undefined,
        });
      }
-     checked++;
-     if(checked%10===0) setMessage("Checking image "+checked+" of "+inputs.length);
    }
+   if(stopped()) return;
    setIssues(findings);
    setMessage("Checked "+raw.pages.length+" pages and "+(inputs.length-raw.pages.length)+
      " held or original images. "+findings.length+" findings. "+legacy+" without an original checksum.");
@@ -264,7 +282,11 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>
  <Button disabled={busy} onClick={()=>void run(verify)}>Verify cabinet</Button>
- {busy && message.startsWith("Checking image") && <Button tone="quiet" onClick={()=>{cancel.requested=true}}>Stop verification</Button>}
+ {verifying && <Button tone="quiet" aria-disabled={cancel.requested} onClick={()=>{
+   if(cancel.requested) return;
+   cancel.requested=true;
+   setMessage("Stopping verification after the current operation…");
+ }}>Stop verification</Button>}
  {issues.length>0 && <ol className="text-sm space-y-2">
   {issues.map(({severity,detail,repairUrl,replacement:target},index)=>(
     <li key={index} className="break-words">

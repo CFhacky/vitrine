@@ -20,7 +20,10 @@ const largeHistory = process.argv.includes("--progress");
 const forced = process.argv.includes("--forced-colors");
 const runContinuous = process.argv.includes("--continuous");
 const runSlider = process.argv.includes("--page-slider");
-const full = !runList && !runNotes && !largeHistory && !forced && !runContinuous && !runSlider;
+const runHistory = process.argv.includes("--history-focus");
+const runCover = process.argv.includes("--cover-focus");
+const runAppearance = process.argv.includes("--appearance");
+const full = !runAppearance && !runCover && !runHistory && !runList && !runNotes && !largeHistory && !forced && !runContinuous && !runSlider;
 let browser;
 try {
   await writeFile(
@@ -182,6 +185,9 @@ try {
     }
   }, sample);
   const fixture = { freshCabinet, button, seed, errors };
+  if (full || runAppearance) await checkAppearance(fixture);
+  if (full || runCover) await checkCoverFocus(fixture);
+  if (full || runHistory) await checkHistoryFocus(fixture);
   if (full || runSlider) await checkPageSlider(fixture);
   if (full || runContinuous) await checkContinuous(fixture);
   if (full || forced) await checkForcedColors(fixture);
@@ -195,6 +201,125 @@ try {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// A transparent native select only shows an icon. Keyboard users must
+// also see the selected appearance without opening a popup or hovering.
+async function checkAppearance({ freshCabinet, seed, button, errors }) {
+  const p = await freshCabinet({ viewport: { width: 320, height: 240 }, reducedMotion: "reduce" });
+  await seed(p);
+  await p.reload();
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  await button(p, "Keys").focus();
+  await p.keyboard.press("Tab");
+  const picker = p.getByLabel("Appearance");
+  for (const theme of ["archive", "midnight", "mono"]) {
+    await picker.selectOption(theme);
+    assert.equal(await p.locator("html").getAttribute("data-theme"), theme);
+    assert(await picker.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const measure = document.createElement("canvas").getContext("2d");
+      measure.font = style.fontSize + " " + style.fontFamily;
+      const textWidth = measure.measureText(el.selectedOptions[0].text).width;
+      return el === document.activeElement && style.opacity === "1" &&
+        rect.width >= textWidth + 16 && rect.top >= 0 && rect.bottom <= innerHeight &&
+        document.documentElement.scrollWidth <= innerWidth;
+    }), "Appearance hides its selected theme at 200% text");
+  }
+  await p.keyboard.press("Tab");
+  assert(await button(p, "Add titles").evaluate((el) => el === document.activeElement));
+  await p.reload();
+  await picker.waitFor();
+  assert.equal(await picker.inputValue(), "mono");
+  await p.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS visible appearance choices, keyboard order and reload at 320×240 with 200% text.");
+}
+
+// The cover alone can exceed the viewport. Keyboard browsing needs the
+// series name too, both moving down the shelf and returning up it.
+async function checkCoverFocus({ freshCabinet, seed, button, errors }) {
+  const p = await freshCabinet({ viewport: { width: 320, height: 240 }, reducedMotion: "reduce" });
+  await seed(p);
+  await p.reload();
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  // Reflow must preserve the keyboard order from sorting into the toolbar.
+  await button(p, "Start reading").focus();
+  await p.keyboard.press("Tab");
+  const sort = p.getByLabel("Sort library");
+  assert(await sort.evaluate((el) => el === document.activeElement));
+  await p.keyboard.press("Tab");
+  assert(await button(p, "Read later").evaluate((el) => {
+    const previous = document.querySelector(".vt-sort").getBoundingClientRect();
+    const next = el.getBoundingClientRect();
+    return el === document.activeElement && next.top >= previous.bottom;
+  }), "Tab moved above Sort library on the narrow toolbar");
+  await p.getByLabel("Smart collection").selectOption("gaps");
+  await button(p, "Show all series").press("Enter");
+  const covers = p.locator(".vt-volume");
+  for (const [key, index] of [["Tab", 0], ["Tab", 1], ["Tab", 2], ["Shift+Tab", 1], ["Shift+Tab", 0]]) {
+    await p.keyboard.press(key);
+    assert(await covers.nth(index).evaluate((el) => {
+      const title = el.querySelector("strong").getBoundingClientRect();
+      return el === document.activeElement && title.top >= 0 && title.bottom <= innerHeight;
+    }), "Keyboard focus hid the title of cover " + index);
+  }
+  await p.keyboard.press("Enter");
+  await button(p, "All series").press("Enter");
+  assert(await covers.first().evaluate((el) => el === document.activeElement));
+  await covers.nth(1).locator(".vt-cover").click();
+  await button(p, "All series").waitFor();
+  await p.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS gallery keyboard focus shows cover titles in both directions at 320×240 and 200% text.");
+}
+
+// A history button can have keyboard focus while the list clips its page
+// number. Verify both the list and the viewport, including after reader exit.
+async function checkHistoryFocus({ freshCabinet, seed, button, errors }) {
+  const p = await freshCabinet({ viewport: { width: 320, height: 240 }, reducedMotion: "reduce" });
+  await seed(p);
+  await p.reload();
+  await button(p, "Start reading").press("Enter");
+  await button(p, "Library").press("Enter");
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const smart = p.getByLabel("Smart collection");
+  await smart.selectOption("gaps");
+  await button(p, "Show all series").press("Enter");
+  assert(await smart.evaluate((el) => el === document.activeElement));
+  const toggle = button(p, "Reading history");
+  await p.keyboard.press("Tab");
+  assert(await toggle.evaluate((el) => el === document.activeElement));
+  await p.keyboard.press("Enter");
+  const recent = p.getByRole("region", { name: "Reading history" }).getByRole("button").first();
+  await recent.waitFor();
+  await p.keyboard.press("Tab");
+  async function checkVisit() {
+    assert.match(await recent.textContent(), /Chapter 1 · Page 1 of 6/);
+    assert(await recent.evaluate((el) => {
+      const clip = el.closest("ol").getBoundingClientRect();
+      const page = el.querySelector("span").getBoundingClientRect();
+      return el === document.activeElement && page.top >= Math.max(0, clip.top) &&
+        page.bottom <= Math.min(innerHeight, clip.bottom) &&
+        document.documentElement.scrollWidth <= innerWidth;
+    }), "Focused history entry lost its page number");
+  }
+  await checkVisit();
+  await p.keyboard.press("Enter");
+  await button(p, "Library").press("Enter");
+  await checkVisit();
+  await p.keyboard.press("Escape");
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert(await toggle.evaluate((el) => el === document.activeElement));
+  await p.keyboard.press("Enter");
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  await p.keyboard.press("Escape");
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await smart.inputValue(), "all");
+  await p.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS history page number, reopen and Escape at 320×240 with 200% text.");
 }
 
 // A three-digit spread can consume the entire footer at large text sizes
@@ -360,6 +485,27 @@ async function checkForcedColors({ freshCabinet, button, seed, errors }) {
   const press = name => button(p, name).press("Enter");
   await seed(p, "pairs");
   await p.reload();
+  const original = p.viewportSize();
+  await p.setViewportSize({ width: 320, height: 240 });
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  for (const colorScheme of ["light", "dark"]) {
+    await p.emulateMedia({ colorScheme, forcedColors: "active", reducedMotion: "reduce" });
+    await button(p, "Keys").focus();
+    await p.keyboard.press("Tab");
+    const picker = p.getByLabel("Appearance");
+    assert(await picker.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return matchMedia("(forced-colors: active)").matches && el === document.activeElement &&
+        style.opacity === "1" && style.color !== style.backgroundColor &&
+        style.outlineStyle !== "none" && parseFloat(style.outlineWidth) >= 2 &&
+        rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight &&
+        document.documentElement.scrollWidth <= innerWidth;
+    }), "Appearance lost contrast or keyboard focus in forced " + colorScheme);
+  }
+  await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+  await p.setViewportSize(original);
+  console.log("PASS visible Appearance and keyboard outline at 320×240 with 200% text in both forced palettes.");
   await p.locator(".vt-volume").first().press("Enter");
   await p.getByRole("button", { name: /Chapter 1 4 pages/ }).press("Enter");
   await press("Stitch 2 split pages");
