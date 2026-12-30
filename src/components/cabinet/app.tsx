@@ -4,6 +4,7 @@ import { pageIndex as indexTargets } from "@/lib/page-targets";
 import { recoverInterruptedRestore } from "@/lib/restore-recovery";
 import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting } from "@/lib/import-coordinator";
 import { type WaitingImport } from "@/lib/waiting-imports";
+import { pagePlacements } from "@/lib/cabinet-audit";
 import { copyHeldPage } from "@/lib/pdf-retention";
 import { pageDigest } from "@/lib/page-digest";
 import type { StudioChapter } from "@/lib/studio";
@@ -1119,9 +1120,9 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
         return placements.get(key)!;
       };
       for (const piece of [...livePieces, ...archive.quarantine.map(page => page.input)]) {
-        if (piece.shelfId !== shelf.id) continue;
-        if (piece.imageUrl) atSource(piece.sourcePage).add(piece.imageUrl);
-        for (const original of piece.originals ?? []) atSource(original.sourcePage).add(original.imageUrl);
+        for (const page of pagePlacements(piece)) {
+          if (page.shelfId === shelf.id && page.imageUrl) atSource(page.sourcePage).add(page.imageUrl);
+        }
       }
       queue = [...new Map(queue.map(url => [canonicalPage(url), url])).values()];
       const plans = new Map<string, ChapterJob>();
@@ -2286,7 +2287,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 onChange={(event) => setUrl(event.target.value)}
                 placeholder="Paste chapter address (e.g. https://site.com/comic/series-chapter-10/)"
                 inputMode="url"
-                className="h-11 min-w-0 sm:flex-1 rounded-md border border-line bg-raised px-3 text-base text-fg placeholder:text-muted"
+                className="h-11 min-w-0 sm:flex-1 rounded-md border border-muted bg-raised px-3 text-base text-fg placeholder:text-muted"
               />
               <div className="flex items-center gap-1.5">
                 <label className="sr-only" htmlFor="from-chapter">
@@ -2299,7 +2300,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                   value={fromChapter}
                   onChange={(event) => setFromChapter(event.target.value)}
                   placeholder="From"
-                  className="h-11 w-20 rounded-md border border-line bg-raised px-2 text-sm text-fg placeholder:text-muted"
+                  className="h-11 w-20 rounded-md border border-muted bg-raised px-2 text-sm text-fg placeholder:text-muted"
                 />
                 <span className="text-muted">–</span>
                 <label className="sr-only" htmlFor="to-chapter">
@@ -2312,7 +2313,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                   value={toChapter}
                   onChange={(event) => setToChapter(event.target.value)}
                   placeholder="To"
-                  className="h-11 w-20 rounded-md border border-line bg-raised px-2 text-sm text-fg placeholder:text-muted"
+                  className="h-11 w-20 rounded-md border border-muted bg-raised px-2 text-sm text-fg placeholder:text-muted"
                 />
               </div>
               <div className="flex flex-wrap gap-2">
@@ -2621,7 +2622,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                     value={query}
                     onChange={(event) => { setQuery(event.target.value); setSelectedChapters(new Set()); setPickedPages(new Set()); setExpandedChapter(null); setEdgeReviewShelfId(null); }}
                     placeholder="Series, chapter, author or arc"
-                    className="h-11 w-full rounded-md border border-line bg-surface pr-9 pl-9 text-sm text-fg placeholder:text-muted"
+                    className="h-11 w-full rounded-md border border-muted bg-surface pr-9 pl-9 text-sm text-fg placeholder:text-muted"
                   />
                   {query ? (
                     <button

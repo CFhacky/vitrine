@@ -197,7 +197,7 @@ Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a 
 
 The Electron check runs offscreen on Linux. It does not install a desktop app, test a Windows drive, or settle the choice of native shell.
 
-For a tall page, choose **Fit width** and use Shift with Up or Down to pan. **Fit page** shows the whole page again. The next page starts at the top. Changing the fit keeps the original pixels.
+Press **?** to open keyboard help. Escape returns to reading. For a tall page, choose **Fit width** and use Shift with Up or Down to pan. **Fit page** shows the whole page again. The next page starts at the top. Changing the fit keeps the original pixels.
 
 The experimental Electron host saves the last successfully displayed managed page in a local marker beside the catalog. Adding earlier pages keeps the same destination. If the catalog or page was replaced, or the marker cannot be read, the preview warns you and allows reading from the beginning without updating the marker. Damaged copies and disconnected references do not advance progress. The marker is specific to this catalog and is outside browser backups. The fixture exercises these paths with synthetic inputs.
 
@@ -218,6 +218,22 @@ node --experimental-strip-types --test src/desktop/catalog-snapshot.test.ts src/
 node --experimental-strip-types --test src/desktop/transfer.test.ts
 ```
 
-The native host calls `snapshot(parent)` on the open library. Use a private backup folder outside both managed storage and source images. The host creates a separate directory for each attempt. A completed snapshot has its own `catalog.sqlite` and `objects` directory. A pending index and partial objects cannot be opened as a backup. Leave them alone while workers may be active and retry to a fresh directory.
+The native host calls `snapshot(parent)` on the open library. Use a private backup folder outside both managed storage and source images. The host creates a separate directory for each attempt. A completed snapshot has its own `catalog.sqlite` and `objects` directory. Use a local destination with hard-link support and space for all managed revisions, including replaced pages.
+
+If space or a quota runs out, keep the original. Check the destination's free space and account quota, then retry in a fresh directory. Do not move individual files between attempts. A folder with only `.pending.sqlite` and `objects` is incomplete. Never rename the pending file or remove another worker's staging files.
+
+A process can exit just after creating `catalog.sqlite`, leaving both index names in the folder. Open only the folder through the host. Keep the staging file untouched until all workers have stopped and you have verified the copy. If the host reported a write or flush failure, retry even if the index is visible.
 
 For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. The host requires hard-link support. Windows, removable media and actual power failure remain untested.
+
+### Verify a detached desktop snapshot
+
+Before opening the copy, keep the `catalogDigest` returned by `snapshot(parent)` somewhere separate. It identifies the exact catalog and its list of original image hashes. Move the whole folder together. With the source disconnected and all writers closed, run this command in the development checkout, supplying the folder and the saved digest.
+
+```sh
+node --experimental-strip-types scripts/verify-snapshot.mjs "path/to/snapshot" "saved-64-character-digest"
+```
+
+Check for `"verified":true` and a zero exit status. The tool checks the closed catalog and each unique managed image, including earlier revisions. It prints counts only. `references` counts linked revisions and `queued` counts queued pages. Neither count means those external bytes were copied. A digest kept beside a modified catalog cannot prove who made it.
+
+If the check fails, retain both copies. An opened catalog may have SQLite recovery files. Leave them intact. Retry on a fresh detached snapshot with its own saved digest. This check never opens the source drive, repairs images or runs pending jobs.

@@ -14,7 +14,7 @@ body:has(.vr) { overflow:hidden; }
 .vr-options { position:absolute; z-index:11; top:calc(48px + env(safe-area-inset-top)); right:1rem; background:#242628; border:1px solid #414346; box-shadow:0 12px 36px #0006; padding:1rem; width:min(20rem, 100% - 2rem); max-height:calc(100% - 65px); overflow:auto; }
 .vr-options strong { font:1.5rem var(--font-display); }
 .vr-options label { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin:.65rem 0; }
-.vr-options select { max-width:100%; background:#17181a; padding:.6rem; border:1px solid #5a5d61; }
+.vr-options select { max-width:100%; background:#17181a; padding:.6rem; border:1px solid #878787; }
 .vr-options p { color:#bfbcb6; font-size:.875rem; }
 .vr-options button { margin-left:auto; color:#ffb87f; }
 .vr-stage { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; outline-offset:-2px; }
@@ -40,7 +40,7 @@ body:has(.vr) { overflow:hidden; }
 .vn-sheet h2 { font:600 1.65rem var(--font-display); }
 .vn-sheet p,.vn-sheet [role=status] { font-size:.85rem; color:var(--color-muted); }
 .vn-sheet p { overflow-wrap:anywhere; }
-.vn-sheet input,.vn-sheet textarea { display:block; margin-top:4px; width:100%; padding:10px; border:1px solid var(--color-line); border-radius:4px; background:var(--color-raised); }
+.vn-sheet input,.vn-sheet textarea { display:block; margin-top:4px; width:100%; padding:10px; border:1px solid var(--color-muted); border-radius:4px; background:var(--color-raised); }
 .vn-row { display:flex; align-items:center; flex-wrap:wrap; gap:10px; justify-content:space-between; }
 .vn-sheet button { min-height:40px; color:var(--color-brass); }
 .vn-sheet button:disabled { opacity:.65; }

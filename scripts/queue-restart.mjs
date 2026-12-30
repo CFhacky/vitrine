@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { chromium } from "playwright";
 
 export async function partialChapterRestart(bundle, queue, submit) {
+  // node scripts/queue-browser.mjs --repair-inventory runs the two-shelf restart check.
+  if (process.argv.includes("--repair-inventory")) return restart(bundle, queue, submit, "repair");
   // node scripts/queue-browser.mjs --versionchange targets the interrupted upgrade.
   if (process.argv.includes("--versionchange")) return restart(bundle, queue, submit, null, true);
   for (const drift of [null, "truncated", "reordered"]) await restart(bundle, queue, submit, drift);
@@ -17,11 +19,12 @@ export async function partialChapterRestart(bundle, queue, submit) {
 }
 
 async function restart(bundle, queue, submit, drift, versionchange = false) {
+  const repair = drift === "repair";
   let interrupted;
   const inventory = Object.fromEntries(
     queue.map(({ url }, i) => [
       url,
-      Array.from({ length: i ? 2 : 14 }, (_, j) => ({
+      Array.from({ length: i ? 2 : repair ? 4 : 14 }, (_, j) => ({
         url: url + "page-" + (j + 1) + ".png",
         alt: "Page " + (j + 1),
         kind: "page",
@@ -58,7 +61,7 @@ async function restart(bundle, queue, submit, drift, versionchange = false) {
         size.writeUInt32BE(header.length);
         return Buffer.concat([size, header, data]);
       });
-      if (requests.length === 1) {
+      if (requests.length === 1 && !repair) {
         // Non-contiguous, out of order. Half a frame must never become a saved image.
         interrupted = response;
         for (const i of delivery) response.write(frames[i]);
@@ -140,6 +143,108 @@ async function restart(bundle, queue, submit, drift, versionchange = false) {
       });
     }, all.length);
     all.forEach((url, i) => bytes.set(url, Buffer.from(samples[i], "base64")));
+    if (repair) {
+      // A nested join and a held page contain the first two originals.
+      // An original on a different shelf uses the third URL. It cannot
+      // satisfy this chapter's gap, even inside a join on the right shelf.
+      await owner.evaluate(
+        async ({ url, expected, samples, hashes }) => {
+          const page = (id, index, shelfId = "s", originals) => {
+            const bytes = Uint8Array.from(atob(samples[index ?? 0]), (c) => c.charCodeAt(0));
+            return {
+              id,
+              title: id,
+              shelfId,
+              sourcePage: url,
+              sourceDigest: hashes[index ?? 0],
+              imageUrl: expected[index] ?? "",
+              width: 880,
+              height: 1300,
+              artist: "",
+              host: "example.org",
+              notes: "",
+              tags: [],
+              savedAt: 1,
+              order: 0,
+              mime: "image/png",
+              bytes: bytes.length,
+              blob: new Blob([bytes], { type: "image/png" }),
+              originals,
+            };
+          };
+          const join = page("joined", null, "s", [
+            page("other", 2, "t"),
+            page("inner", null, "s", [page("second", 1)]),
+          ]);
+          const held = page("hidden", null, "t", [page("first", 0)]);
+          await window.vitrine.restoreCabinetCopy(
+            {
+              shelves: ["unsorted", "s", "t"].map((id) => ({ id, name: id, createdAt: 0 })),
+              pages: [join],
+              journal: {
+                jobs: [
+                  {
+                    url,
+                    label: "Chapter 1",
+                    shelfId: "s",
+                    state: "pending",
+                    expected,
+                    missing: expected,
+                    reason: "Interrupted",
+                  },
+                ],
+                quarantine: [{ id: "hold", rowKey: "chapter", reason: "review", input: held }],
+              },
+              preferences: {},
+            },
+            [],
+          );
+        },
+        {
+          url: queue[0].url,
+          expected: first,
+          samples,
+          hashes: first.map((url) => createHash("sha256").update(bytes.get(url)).digest("hex")),
+        },
+      );
+      async function audit() {
+        await context.close();
+        await launch();
+        const tab = await open(true);
+        const button = (name) => tab.getByRole("button", { name, exact: true });
+        await button("Cabinet backup").click();
+        await button("Verify cabinet").click();
+        const status = tab
+          .getByRole("dialog")
+          .getByRole("status")
+          .filter({ hasText: /findings?/ });
+        await status.waitFor();
+        return { tab, button, summary: await status.innerText() };
+      }
+      const before = await audit();
+      assert.match(before.summary, /\b1 findings?\b/);
+      await before.button("Repair missing pages").click();
+      await before.tab.waitForFunction(() => document.body.textContent.includes("Import finished"));
+      assert.deepEqual(requests, [first.slice(2)]);
+      const after = await audit();
+      assert.match(after.summary, /\b0 findings/);
+      assert.match(after.summary, /\b0 without an original checksum/);
+      const actual = await stored(after.tab);
+      assert.deepEqual(actual.saved.map((p) => p.imageUrl).sort(), ["", ...first.slice(2)]);
+      assert.deepEqual(
+        actual.jobs.map((job) => [job.state, job.missing]),
+        [["complete", []]],
+      );
+      assert.deepEqual(
+        actual.quarantine.map((row) => row.id),
+        ["hold"],
+      );
+      assert.deepEqual([...errors, ...actual.issues], []);
+      console.log(
+        "PASS cold audit and repair agree on nested originals and held pages by shelf, two gaps downloaded and zero findings after restart.",
+      );
+      return;
+    }
     await submit(owner, queue[0]);
     // Poll in-page so a pending IDB promise cannot count as a truthy predicate.
     await peer.evaluate(async (count) => {

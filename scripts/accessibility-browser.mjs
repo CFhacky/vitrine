@@ -121,24 +121,46 @@ async function run() {
         const linear = (v) => (v <= 10 ? v / 3294.6 : ((v / 255 + 0.055) / 1.055) ** 2.4);
         return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
       };
+      const ratio = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      // Text contrast does not cover the boundary of an empty field.
+      const solid = (color) => {
+        context.clearRect(0, 0, 1, 1);
+        context.globalAlpha = 1;
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+        return luminance();
+      };
+      const boundaries = [];
+      const controls = (foreground ?? document).querySelectorAll(
+        "#search, #page-url, #from-chapter, #to-chapter, .vr-options select, " +
+        ".vn-sheet textarea, .vn-sheet input:is([type=search], [type=text], :not([type]))",
+      );
+      for (const field of controls) {
+        if (!field.getClientRects().length || field.disabled) continue;
+        const style = getComputedStyle(field);
+        const panel = field.closest("#vt-import, .vn-sheet, .vr-options, body");
+        const outside = solid(getComputedStyle(panel).backgroundColor);
+        const inside = solid(style.backgroundColor);
+        const edge = solid(style.borderTopColor);
+        boundaries.push({
+          name: field.id || field.getAttribute("aria-label") || field.placeholder || field.tagName,
+          contrast: parseFloat(style.borderTopWidth) ? Math.min(ratio(inside, edge), ratio(outside, edge)) : 0,
+        });
+      }
       const placeholders = [];
       for (const field of (foreground ?? document).querySelectorAll(":placeholder-shown:enabled")) {
         if (!field.getClientRects().length) continue;
         const hint = getComputedStyle(field, "::placeholder");
-        context.clearRect(0, 0, 1, 1);
-        context.globalAlpha = 1;
-        context.fillStyle = getComputedStyle(field).backgroundColor;
-        context.fillRect(0, 0, 1, 1);
-        const bg = luminance();
+        const bg = solid(getComputedStyle(field).backgroundColor);
         context.globalAlpha = Number(hint.opacity);
         context.fillStyle = hint.color;
         context.fillRect(0, 0, 1, 1);
         const fg = luminance();
-        const ratio = (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
-        placeholders.push({ hint: field.placeholder, ratio });
+        placeholders.push({ hint: field.placeholder, ratio: ratio(bg, fg) });
       }
       return {
         unresolved,
+        boundaries,
         placeholders,
         overflow: document.documentElement.scrollWidth > window.innerWidth,
         passes: outcome.passes.length,
@@ -152,6 +174,8 @@ async function run() {
       };
     });
     assert.deepEqual(result.unresolved, [], screen + " foreground dialog contrast");
+    for (const { name, contrast } of result.boundaries)
+      assert(contrast >= 3, screen + " field boundary “" + name + "” contrast " + contrast);
     for (const { hint, ratio } of result.placeholders)
       assert(ratio >= 4.5, screen + " placeholder “" + hint + "” contrast " + ratio);
     if (result.failures.length) console.error(screen, JSON.stringify(result.failures));

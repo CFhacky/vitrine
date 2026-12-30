@@ -22,6 +22,24 @@ function canRepair(url: string) {
 
 type Placement = Pick<Piece, "shelfId" | "title" | "sourcePage" | "imageUrl" | "originals">;
 
+// Audit and repair must account for the same original pages. A join may
+// itself contain earlier joins or originals belonging to another shelf.
+export function* pagePlacements(root: Placement) {
+  if (!root.originals?.length) {
+    yield root;
+    return;
+  }
+  const visited = new Set<Placement>();
+  const stack = [root];
+  while (stack.length) {
+    const page = stack.pop()!;
+    if (visited.has(page)) continue;
+    visited.add(page);
+    yield page;
+    for (const original of page.originals ?? []) stack.push(original);
+  }
+}
+
 /** Compare the stored inventory with known import expectations. Does not fetch URLs,
  * inspect pixels, mutate the journal, or log source addresses. */
 export function auditCabinet(input: {
@@ -43,14 +61,8 @@ export function auditCabinet(input: {
     // The stitched output often inherits its first original's URL. Count that
     // placement once inside this output, but flag it in a second stored row.
     const own = new Set<string>();
-    const visited = new Set<Placement>();
-    const stack = [root];
-    while (stack.length) {
-      const page = stack.pop()!;
-      if (visited.has(page)) continue;
-      visited.add(page);
+    for (const page of pagePlacements(root)) {
       if (!names.has(page.shelfId)) error(label + " refers to a missing shelf.");
-      for (const original of page.originals ?? []) stack.push(original);
       if (!page.imageUrl) continue; // Local files have no remote identity.
       const key = sourceKey(page.shelfId, page.sourcePage);
       const identity = JSON.stringify([key, page.imageUrl]);

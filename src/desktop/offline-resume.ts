@@ -2,9 +2,11 @@
 // A catalog restored on another drive needs a new explicit bookmark.
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type BigIntStats,
   openSync,
   closeSync,
   fsyncSync,
+  fstatSync,
   lstatSync,
   readFileSync,
   renameSync,
@@ -12,9 +14,23 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openOfflineBook } from "./offline-book.ts";
 
 type Resume = { status: "none" | "unavailable" } | { status: "ready"; ordinal: number };
+
+// The file format stays unchanged across catalog upgrades. Two windows
+// can return to the same page through distinct atomic marker replacements.
+// Compare file generations too, so a late paint cannot erase that revisit.
+function markerState(value: string, file: BigIntStats) {
+  return { value, device: file.dev, inode: file.ino, born: file.birthtimeNs };
+}
+
+type Marker = ReturnType<typeof markerState> | null | undefined;
+function sameMarker(a: Marker, b: Marker) {
+  if (!a || !b) return a === b;
+  return a.value === b.value && a.device === b.device && a.inode === b.inode && a.born === b.born;
+}
 
 function catalogId(directory: string) {
   try {
@@ -26,6 +42,39 @@ function catalogId(directory: string) {
     return [String(info.dev), String(info.ino)];
   } catch {
     throw Error("Offline catalog unavailable.");
+  }
+}
+
+// Reserve an empty sidecar with SQLite's process-scoped writer lock. No
+// tables, persisted journal or catalog writes. Leave the file in place so
+// every writer locks the same inode, including after an abrupt process exit.
+function publishUnderLock(lock: string, publish: () => void) {
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    if (lstatSync(lock + suffix, { throwIfNoEntry: false })) throw Error("Invalid lock.");
+  }
+  if (!lstatSync(lock, { throwIfNoEntry: false })) {
+    try {
+      closeSync(openSync(lock, "wx", 0o600));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  function check() {
+    const info = lstatSync(lock, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || info.size !== 0n) throw Error("Invalid lock.");
+    return info;
+  }
+  const initial = check();
+  const db = new DatabaseSync(lock);
+  try {
+    // Fail immediately on contention. The caller retains the last read
+    // for retry and compares the marker again after acquiring the lock.
+    db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE");
+    const held = check();
+    if (initial.dev !== held.dev || initial.ino !== held.ino) throw Error("Lock changed.");
+    publish();
+  } finally {
+    db.close();
   }
 }
 
@@ -50,17 +99,17 @@ export async function openResumableBook(directory: string) {
   function currentMarker() {
     const current = catalogId(directory);
     if (current[0] !== id[0] || current[1] !== id[1]) throw Error("Catalog changed.");
-    const file = lstatSync(path, { throwIfNoEntry: false });
+    const file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!file) return null;
-    if (!file.isFile() || file.size > 81) throw Error("Invalid marker.");
+    if (!file.isFile() || file.size > 81n) throw Error("Invalid marker.");
     const value = readFileSync(path, "utf8");
     if (!/^[1-9][0-9]{0,15} [0-9a-f]{64}$/.test(value)) throw Error("Invalid marker.");
-    return value;
+    return markerState(value, file);
   }
 
   // Remember what this session observed. A second window may advance
   // progress while the first one is still decoding.
-  let observed: string | null | undefined;
+  let observed: Marker;
   try {
     observed = currentMarker();
   } catch {
@@ -74,14 +123,14 @@ export async function openResumableBook(directory: string) {
         const saved = currentMarker();
         // Refreshing progress from another window invalidates both a
         // pending decode and any unconfirmed paint from the old position.
-        if (observed !== saved) {
+        if (!sameMarker(observed, saved)) {
           generation++;
           lastRead = 0;
           observed = saved;
         }
         if (saved === null) return { status: "none" };
-        const ordinal = book.ordinalForRevision(Number.parseInt(saved, 10));
-        if (ordinal && markerFor(ordinal) === saved) return { status: "ready", ordinal };
+        const ordinal = book.ordinalForRevision(Number.parseInt(saved.value, 10));
+        if (ordinal && markerFor(ordinal) === saved.value) return { status: "ready", ordinal };
       } catch {
         // Corrupt or unavailable progress must not block manual reading.
       }
@@ -99,34 +148,52 @@ export async function openResumableBook(directory: string) {
       if (closed) throw Error("Offline book closed.");
       if (!lastRead || ordinal !== lastRead) throw Error("Read this page before saving progress.");
       const temp = path + "-" + randomUUID();
-      let staged = false;
       try {
         const marker = markerFor(ordinal);
         if (!marker) throw Error("Page unavailable.");
         const prior = currentMarker();
-        if (prior === marker) {
+        if (prior?.value === marker) {
           observed = prior;
           return;
         }
-        if (prior !== observed) throw Error("Progress changed.");
+        if (!sameMarker(prior, observed)) throw Error("Progress changed.");
+        // Keep the created inode pinned through publication and cleanup.
+        // A file moved into the staging path belongs to another writer.
         const fd = openSync(temp, "wx", 0o600);
-        staged = true;
+        function ownsStage() {
+          const file = fstatSync(fd, { bigint: true });
+          const atPath = lstatSync(temp, { bigint: true, throwIfNoEntry: false });
+          return (
+            atPath?.isFile() &&
+            atPath.nlink === 1n &&
+            file.dev === atPath.dev &&
+            file.ino === atPath.ino
+          );
+        }
+        let published = false;
         try {
           writeFileSync(fd, marker);
           fsyncSync(fd);
+          publishUnderLock(path + ".lock", () => {
+            if (
+              markerFor(ordinal) !== marker ||
+              !sameMarker(currentMarker(), prior) ||
+              !ownsStage()
+            )
+              throw Error("Progress changed.");
+            const replacement = markerState(marker, fstatSync(fd, { bigint: true }));
+            renameSync(temp, path);
+            observed = replacement;
+            published = true;
+          });
         } finally {
-          closeSync(fd);
+          try {
+            if (!published && ownsStage()) unlinkSync(temp);
+          } finally {
+            closeSync(fd);
+          }
         }
-        if (markerFor(ordinal) !== marker || currentMarker() !== prior)
-          throw Error("Progress changed.");
-        renameSync(temp, path);
-        observed = marker;
       } catch {
-        try {
-          if (staged) unlinkSync(temp);
-        } catch {
-          /* No staged marker to clean up. */
-        }
         throw Error("Could not save offline reading progress.");
       }
     },

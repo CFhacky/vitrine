@@ -48,6 +48,7 @@ export function OfflineReaderView({
   onClose,
 }: Props) {
   const viewport = useRef<HTMLDivElement>(null);
+  const help = useRef<HTMLDialogElement>(null);
   const fitButton = useRef<HTMLButtonElement>(null);
   const [fitWidth, setFitWidth] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -94,9 +95,16 @@ export function OfflineReaderView({
       if (result.status === "shown" && onShown && !progressUnavailable) {
         const token = ++confirmation.current;
         const report = (ok: boolean) => {
-          if (reader === active.current && token === confirmation.current) setSaveFailed(!ok);
+          if (reader === active.current && token === confirmation.current)
+            setSaveFailed(ok !== true);
         };
-        void onShown(result.ordinal).then(report, () => report(false));
+        // The host bridge may fail before returning its promise. Never
+        // forward the error (which can include paths) to the renderer.
+        try {
+          void onShown(result.ordinal).then(report, () => report(false));
+        } catch {
+          report(false);
+        }
       }
       setMessage(gap(result.skipped));
     },
@@ -180,6 +188,11 @@ export function OfflineReaderView({
       style={{ overflowWrap: "anywhere", padding: 12, color: "#faf6ed", background: "#17181a" }}
       onKeyDown={(event) => {
         if (event.altKey || event.metaKey || event.ctrlKey) return;
+        if (event.key === "?" && !issue && !(event.target instanceof HTMLInputElement)) {
+          event.preventDefault();
+          if (!event.repeat) help.current?.showModal();
+          return;
+        }
         if (event.shiftKey) {
           if (
             fitWidth &&
@@ -212,9 +225,20 @@ export function OfflineReaderView({
     >
       <div style={controls}>
         <strong style={{ marginRight: "auto" }}>Offline preview</strong>
-        <button style={control} type="button" onClick={close}>
+        <button style={control} type="button" onClick={close} aria-keyshortcuts="Escape">
           Close preview
         </button>
+        {!issue && (
+          <button
+            type="button"
+            style={control}
+            aria-haspopup="dialog"
+            aria-keyshortcuts="?"
+            onClick={() => help.current?.showModal()}
+          >
+            Keyboard help (?)
+          </button>
+        )}
       </div>
       {issue ? (
         <p role="status">{issue}</p>
@@ -229,7 +253,45 @@ export function OfflineReaderView({
               Progress could not be saved. Reopen the preview to check the saved position.
             </p>
           ) : null}
-          <p>Turn pages with the arrow keys. Use [ and ] to change chapters.</p>
+          <dialog
+            ref={help}
+            aria-label="Keyboard help"
+            style={{
+              maxWidth: "min(34rem, 92vw)",
+              maxHeight: "80vh",
+              color: "inherit",
+              background: "#17181a",
+              overflow: "auto",
+              overscrollBehavior: "contain",
+              boxSizing: "border-box",
+              padding: 12,
+            }}
+            onKeyDown={(event) => {
+              // Leave scrolling and Escape to the native dialog.
+              event.stopPropagation();
+            }}
+          >
+            <div style={controls}>
+              <strong style={{ marginRight: "auto" }}>Keyboard help</strong>
+              <button
+                style={control}
+                type="button"
+                aria-keyshortcuts="Escape"
+                onClick={() => help.current?.close()}
+              >
+                Close help
+              </button>
+            </div>
+            <ul style={{ paddingInlineStart: "1em" }}>
+              <li>Use Up or Page Up for the previous page and Down or Page Down for the next.</li>
+              <li>Left and Right turn pages in the reading direction.</li>
+              <li>Use [ and ] for the previous and next chapters.</li>
+              <li>Home and End jump to the first and last pages.</li>
+              <li>In Fit width, hold Shift and press Up or Down to pan.</li>
+              <li>In Page number, enter a number and press Enter to jump.</li>
+              <li>Press Escape to close help. Press it again to close the preview.</li>
+            </ul>
+          </dialog>
           <form
             style={controls}
             onSubmit={(event) => {
@@ -252,7 +314,7 @@ export function OfflineReaderView({
             <button style={control} type="button" aria-keyshortcuts="]" onClick={() => chapter(1)}>
               Next chapter
             </button>
-            <label>
+            <label style={{ maxWidth: "100%" }}>
               Page number{" "}
               <input
                 type="number"
@@ -261,7 +323,14 @@ export function OfflineReaderView({
                 required
                 value={ordinal}
                 onChange={(event) => setOrdinal(event.target.value)}
-                style={{ ...control, width: "6em", color: "#17181a", background: "#fff" }}
+                style={{
+                  ...control,
+                  width: "6em",
+                  maxWidth: "100%",
+                  boxSizing: "border-box",
+                  color: "#17181a",
+                  background: "#fff",
+                }}
               />
             </label>
             <span>of {pages.length}</span>

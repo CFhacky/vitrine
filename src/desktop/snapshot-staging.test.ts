@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { openLocalLibrary } from "./local-library.ts";
+import { storageFailure } from "./storage-failure.ts";
 
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -137,6 +138,72 @@ test("a replaced staging index or existing recovery sidecar prevents publication
   }
 });
 
+function interruptSnapshot(root: string, dest: string, point: "object" | "link") {
+  // No finally, connection close or cleanup in the isolated child.
+  const entry = new URL("./local-library.ts", import.meta.url).href;
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `import {openLocalLibrary} from ${JSON.stringify(entry)};
+    import fs from "node:fs/promises";
+    import {syncBuiltinESMExports} from "node:module";
+    const stop = () => {
+      if (process.platform === "win32") process.exit(37);
+      process.kill(process.pid, "SIGKILL");
+    };
+    const link = fs.link;
+    fs.link = async (...args) => {
+      await link(...args);
+      if (args[0].endsWith(".pending.sqlite")) stop();
+    };
+    syncBuiltinESMExports();
+    const book = await openLocalLibrary(process.argv[1]);
+    await book.snapshot(process.argv[2], {onCopy(n) {
+      if (n === 1 && process.argv[3] === "object") stop();
+    }});`,
+      root,
+      dest,
+      point,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.ifError(child.error);
+  if (process.platform === "win32") assert.equal(child.status, 37, child.stderr);
+  else assert.equal(child.signal, "SIGKILL", child.stderr);
+}
+
+test("an exit immediately after linking the catalog leaves a complete offline copy", async (t) => {
+  const { source, root, dest, writer } = await setup(t);
+  const other = Buffer.concat([png, Buffer.from("second")]);
+  await writeFile(join(source, "b.png"), other);
+  await writer.ingest(["a.png", "b.png"], "copy");
+  const job = await writer.queueCopy(["a.png", "b.png"]);
+  writer.close();
+  interruptSnapshot(root, dest, "link");
+  const [name] = await readdir(dest);
+  const saved = join(dest, name);
+  assert.ok((await readdir(saved)).includes(".pending.sqlite"));
+  for (const folder of [root, saved]) {
+    const db = new DatabaseSync(join(folder, "catalog.sqlite"), { readOnly: true });
+    try {
+      assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+    } finally {
+      db.close();
+    }
+    const reader = await openLocalLibrary(folder);
+    try {
+      assert.deepEqual(await reader.read(1), png);
+      assert.deepEqual(await reader.read(2), other);
+      assert.ok(reader.hasPendingCopy(job));
+    } finally {
+      reader.close();
+    }
+  }
+});
+
 test("a killed snapshot process leaves no usable partial catalog and a separate retry restores all managed bytes", async (t) => {
   const { source, root, dest, writer } = await setup(t);
   const other = Buffer.concat([png, Buffer.from("second")]);
@@ -146,29 +213,7 @@ test("a killed snapshot process leaves no usable partial catalog and a separate 
   const original = writer.list();
   writer.close();
 
-  // Stop between verified objects. No finally, connection close or cleanup.
-  const entry = new URL("./local-library.ts", import.meta.url).href;
-  const child = spawnSync(
-    process.execPath,
-    [
-      "--experimental-strip-types",
-      "--input-type=module",
-      "-e",
-      `import {openLocalLibrary} from ${JSON.stringify(entry)};
-    const book = await openLocalLibrary(process.argv[1]);
-    await book.snapshot(process.argv[2], {onCopy(n) {
-      if (n !== 1) return;
-      if (process.platform === "win32") process.exit(37);
-      process.kill(process.pid, "SIGKILL");
-    }});`,
-      root,
-      dest,
-    ],
-    { encoding: "utf8", timeout: 15000 },
-  );
-  assert.ifError(child.error);
-  if (process.platform === "win32") assert.equal(child.status, 37, child.stderr);
-  else assert.equal(child.signal, "SIGKILL", child.stderr);
+  interruptSnapshot(root, dest, "object");
   const [stopped] = await readdir(dest);
   const partial = join(dest, stopped);
   const staged = [".pending.sqlite", "objects"];
@@ -267,5 +312,73 @@ test("a second writer's replacement staging file survives final snapshot publica
   } finally {
     hook.mock.restore();
     syncBuiltinESMExports();
+  }
+});
+
+for (const fault of ["ENOSPC", "EDQUOT", "abort"]) {
+  test(
+    "a partial snapshot write with " + fault + " retires only its own stage and can retry",
+    async (t) => {
+      const { source, writer, dest } = await setup(t);
+      t.after(() => writer.close());
+      await writer.ingest(["a.png"], "copy");
+      const id = await writer.queueCopy(["b.png"]);
+      const file = await open(join(source, "a.png"), "r");
+      const prototype = Object.getPrototypeOf(file) as FileHandle;
+      await file.close();
+      const controller = new AbortController();
+      const hook = t.mock.method(prototype, "writeFile", async function (this: FileHandle) {
+        await this.write(Buffer.from("partial"));
+        const [folder] = await readdir(dest);
+        writeFileSync(join(dest, folder, "objects", ".incoming-peer"), "other writer", {
+          flag: "wx",
+        });
+        if (fault === "abort") {
+          controller.abort();
+          controller.signal.throwIfAborted();
+        }
+        throw Object.assign(Error("synthetic capacity fault"), { code: fault });
+      });
+      try {
+        await assert.rejects(writer.snapshot(dest, { signal: controller.signal }), (error) =>
+          fault === "abort"
+            ? error instanceof Error && error.name === "AbortError"
+            : storageFailure(error) === "capacity",
+        );
+      } finally {
+        hook.mock.restore();
+      }
+      const [folder] = await readdir(dest);
+      const partial = join(dest, folder);
+      assert.ok(!(await readdir(partial)).includes("catalog.sqlite"));
+      assert.deepEqual(await readdir(join(partial, "objects")), [".incoming-peer"]);
+      assert.equal(
+        await readFile(join(partial, "objects", ".incoming-peer"), "utf8"),
+        "other writer",
+      );
+      const { directory } = await writer.snapshot(dest);
+      assert.notEqual(partial, directory);
+      const offline = await openLocalLibrary(directory);
+      try {
+        assert.deepEqual(await offline.read(1), png);
+        assert.ok(offline.hasPendingCopy(id));
+        assert.ok(writer.hasPendingCopy(id));
+      } finally {
+        offline.close();
+      }
+    },
+  );
+}
+
+test("the SQLite page limit reports capacity without filling the host disk", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE sample(bytes BLOB); PRAGMA max_page_count=2;");
+    assert.throws(
+      () => db.exec("INSERT INTO sample VALUES (zeroblob(100000))"),
+      (error) => storageFailure(error) === "capacity",
+    );
+  } finally {
+    db.close();
   }
 });

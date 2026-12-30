@@ -3,6 +3,7 @@
 import { backup, DatabaseSync } from "node:sqlite";
 import {
   constants,
+  createReadStream,
   lstatSync,
   realpathSync,
   unlinkSync,
@@ -10,9 +11,11 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { open, link, mkdtemp, mkdir, lstat, realpath } from "node:fs/promises";
+import { open, link, mkdtemp, mkdir, lstat, realpath, type FileHandle } from "node:fs/promises";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { inspectObjects } from "./object-inventory.ts";
 import { ignoreObserverRejection } from "./observer.ts";
 import { storageFailure } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
@@ -58,7 +61,11 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
-async function readRegular(root: string, name: string, signal?: AbortSignal) {
+async function withRegular<T>(
+  root: string,
+  name: string,
+  consume: (handle: FileHandle, info: Stats) => Promise<T>,
+) {
   if (
     !name ||
     isAbsolute(name) ||
@@ -73,6 +80,16 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
     throw Error("Expected a regular image up to 32 MiB.");
   const handle = await open(file, "r");
   try {
+    const result = await consume(handle, info);
+    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+    return result;
+  } finally {
+    await handle.close();
+  }
+}
+
+function readRegular(root: string, name: string, signal?: AbortSignal) {
+  return withRegular(root, name, async (handle, info) => {
     const bytes = Buffer.alloc(info.size);
     let n = 0;
     while (n < bytes.length) {
@@ -81,11 +98,8 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
       if (!bytesRead) throw Error("File changed while reading.");
       n += bytesRead;
     }
-    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
     return { bytes, info };
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
 async function persist(
@@ -674,19 +688,25 @@ export async function openLocalLibrary(
       const stage = join(directory, ".pending.sqlite");
       await mkdir(target, { mode: 0o700 });
       const destination = await lstat(target, { bigint: true });
-      function check() {
-        signal?.throwIfAborted();
+      // Cleanup still needs to check ownership after an aborted write.
+      // Keep cancellation separate so it cannot strand our own stage.
+      function checkDestination() {
         if (
           !sameIdentity(destination, lstatSync(target, { bigint: true })) ||
           realpathSync.native(target) !== target
         )
           throw Error("Snapshot destination changed.");
       }
+      function check() {
+        signal?.throwIfAborted();
+        checkDestination();
+      }
       check();
       await backup(db, stage);
       check();
       const staged = await lstat(stage);
       if (!staged.isFile()) throw Error("Invalid snapshot catalog.");
+      const catalogDigest = await hashCatalog(stage, signal);
       // SQLite backup is self-contained, including committed WAL frames.
       // Verify just that image. An ordinary read-only WAL connection can
       // create orphaned .pending.sqlite-shm and .pending.sqlite-wal files.
@@ -739,7 +759,8 @@ export async function openLocalLibrary(
           if (data.length !== row.bytes || size.width !== row.width || size.height !== row.height)
             throw Error("Snapshot metadata does not match the image.");
           check();
-          const info = await persist(target, digest, data, check, signal);
+          const info = await persist(target, digest, data, checkDestination, signal);
+          signal?.throwIfAborted();
           saved.set(digest, { info, shape });
           bytes += data.length;
           ignoreObserverRejection(onCopy?.(saved.size));
@@ -772,7 +793,19 @@ export async function openLocalLibrary(
         await syncDirectory(directory);
         await syncDirectory(base);
       }
-      return { directory, revisions, references, queued, bytes, objects: saved.size };
+      return {
+        directory,
+        catalogDigest,
+        revisions,
+        references,
+        queued,
+        bytes,
+        objects: saved.size,
+      };
+    }
+    function checkInventoryRoots() {
+      checkObjectRoot();
+      if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
     }
     return {
       snapshot: createSnapshot,
@@ -788,10 +821,162 @@ export async function openLocalLibrary(
       hasPendingCopy,
       cancelCopy,
       resumeCopy,
+      inventory(signal?: AbortSignal) {
+        return inspectObjects(db, objects, () => hasCopyQueue(db), checkInventoryRoots, signal);
+      },
+      verifyCopies(signal?: AbortSignal, progress?: (checked: number) => void) {
+        return verifyManaged(db, objects, checkInventoryRoots, signal, progress);
+      },
       close: () => db.close(),
     };
   } catch (error) {
     db.close();
     throw error;
+  }
+}
+
+// Opt in to hashing separately from the cheap metadata inventory. Read
+// each managed digest once, sharing one buffer across all revisions.
+async function verifyManaged(
+  db: DatabaseSync,
+  objects: string,
+  checkInventoryRoots: () => void,
+  signal?: AbortSignal,
+  progress?: (checked: number) => void,
+  verifiedFiles?: Map<string, Stats>,
+) {
+  signal?.throwIfAborted();
+  const block = Buffer.alloc(256 * 1024);
+  const counts = { verified: 0, mismatched: 0, unreadable: 0 };
+  async function verify(digest: string) {
+    checkInventoryRoots();
+    try {
+      const actual = await withRegular(objects, digest, async (handle, info) => {
+        const hash = createHash("sha256");
+        let offset = 0;
+        while (offset < info.size) {
+          signal?.throwIfAborted();
+          const length = Math.min(block.length, info.size - offset);
+          const { bytesRead } = await handle.read(block, 0, length, offset);
+          if (!bytesRead) throw Error("File changed while reading.");
+          hash.update(block.subarray(0, bytesRead));
+          offset += bytesRead;
+        }
+        return { digest: hash.digest("hex"), info };
+      });
+      if (actual.digest === digest) {
+        counts.verified++;
+        verifiedFiles?.set(digest, actual.info);
+      } else counts.mismatched++;
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (storageFailure(error)) throw error;
+      counts.unreadable++;
+    }
+    signal?.throwIfAborted();
+    checkInventoryRoots();
+    if (progress)
+      ignoreObserverRejection(progress(counts.verified + counts.mismatched + counts.unreadable));
+  }
+  const report = await inspectObjects(
+    db,
+    objects,
+    () => hasCopyQueue(db),
+    checkInventoryRoots,
+    signal,
+    verify,
+  );
+  return { ...report, ...counts };
+}
+
+// Keep this digest separately from the directory. A valid SQLite file may
+// still be the wrong catalog or have silently lost a historical revision.
+async function hashCatalog(file: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const hash = createHash("sha256");
+  for await (const block of createReadStream(file, { signal })) hash.update(block);
+  return hash.digest("hex");
+}
+
+// Check a detached copy before its first open. An ordinary read-only open
+// may create WAL sidecars. Never bypass a live WAL or try to repair it.
+export async function verifyRecoverySnapshot(
+  directory: string,
+  expectedDigest: string,
+  options: { signal?: AbortSignal; onVerified?: (count: number) => void } = {},
+) {
+  const { signal, onVerified } = options;
+  signal?.throwIfAborted();
+  if (!/^[a-f0-9]{64}$/.test(expectedDigest)) throw Error("Expected the saved catalog digest.");
+  const root = await realpath(directory);
+  const catalog = join(root, "catalog.sqlite");
+  const objects = join(root, "objects");
+  const original = await lstat(catalog);
+  const objectRoot = await lstat(objects, { bigint: true });
+  if (!original.isFile() || !objectRoot.isDirectory()) throw Error("Invalid recovery folder.");
+  function checkRoots() {
+    if (
+      !sameIdentity(objectRoot, lstatSync(objects, { bigint: true })) ||
+      !sameFile(original, lstatSync(catalog))
+    )
+      throw Error("Snapshot changed.");
+  }
+  function checkDetached() {
+    checkRoots();
+    if (realpathSync.native(catalog) !== catalog || realpathSync.native(objects) !== objects)
+      throw Error("Snapshot directory changed.");
+    for (const suffix of ["-journal", "-wal", "-shm"])
+      if (lstatSync(catalog + suffix, { throwIfNoEntry: false }))
+        throw Error("Snapshot has SQLite recovery files. Preserve them and check a closed copy.");
+  }
+  checkDetached();
+  if ((await hashCatalog(catalog, signal)) !== expectedDigest)
+    throw Error("Snapshot catalog does not match the saved digest.");
+  checkDetached();
+  const db = new DatabaseSync(pathToFileURL(catalog).href + "?immutable=1", { readOnly: true });
+  try {
+    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+      throw Error("Snapshot catalog failed verification.");
+    const version = db.prepare("PRAGMA user_version").get()?.user_version;
+    if (version === 2) checkBinding(db);
+    else if (version !== 1) throw Error("Unsupported snapshot version.");
+    checkHistory(db);
+    const counts = db
+      .prepare(
+        "SELECT count(*) AS revisions, count(*) FILTER (WHERE mode='reference') AS refs FROM history",
+      )
+      .get()!;
+    const queued = hasCopyQueue(db)
+      ? Number(db.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n)
+      : 0;
+    const files = new Map<string, Stats>();
+    const report = await verifyManaged(db, objects, checkRoots, signal, onVerified, files);
+    // In-place writes do not update the directory timestamp. Recheck files
+    // seen at the start of a long scan before reporting a clean copy.
+    let checked = 0;
+    for (const [digest, info] of files) {
+      if (++checked % 256 === 0) await setImmediate(undefined, { signal });
+      if (!sameFile(info, lstatSync(join(objects, digest))))
+        throw Error("Snapshot object changed.");
+    }
+    checkDetached();
+    if (report.missing || report.mismatched || report.unreadable)
+      throw Error("Managed images are missing, unreadable or damaged.");
+    if (
+      report.other ||
+      report.staging ||
+      report.referenceOnly ||
+      report.queued ||
+      report.unreferenced
+    )
+      throw Error("Unexpected files in snapshot objects. Preserve the copy and investigate.");
+    return {
+      revisions: Number(counts.revisions),
+      references: Number(counts.refs),
+      queued,
+      objects: report.verified,
+    };
+  } finally {
+    db.close();
   }
 }
