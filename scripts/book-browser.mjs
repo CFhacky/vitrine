@@ -67,7 +67,8 @@ try {
         if (
           url.origin !== origin ||
           !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
-        ) return route.abort();
+        )
+          return route.abort();
         return route.fulfill({
           path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
         });
@@ -82,6 +83,69 @@ try {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       "base64",
     );
+    if (process.argv.includes("--native")) {
+      const { openLocalLibrary } = await import("../src/desktop/local-library.ts");
+      const { previewTransfer } = await import("../src/desktop/transfer.ts");
+      const nativeRoot = join(dir, "catalog");
+      const source = join(dir, "native-source");
+      await mkdir(nativeRoot);
+      await mkdir(join(source, "Chapter 3"), { recursive: true });
+      const names = ["10", "1", "2"].map((n) => "Chapter 3/" + n + ".png");
+      for (const name of names) await writeFile(join(source, name), bytes);
+      const db = await openLocalLibrary(nativeRoot, source);
+      try {
+        assert.equal(await db.ingest(names, "copy"), 3);
+      } finally {
+        db.close();
+      }
+      await rm(source, { recursive: true });
+      const offline = await openLocalLibrary(nativeRoot, source);
+      const transfer = join(dir, "test.vitrine");
+      try {
+        const file = await previewTransfer(offline, "Imported artwork");
+        await writeFile(transfer, new Uint8Array(await file.arrayBuffer()));
+      } finally {
+        offline.close();
+      }
+      const target = await freshPage();
+      const action = (name) => target.getByRole("button", { name, exact: true });
+      await action("Cabinet backup").click();
+      await target.locator("input[accept='.vitrine']").setInputFiles(transfer);
+      await action("Restore into empty cabinet").click();
+      await target.locator(".vt-volume").first().waitFor();
+      await target.reload();
+      await action("Start reading").click();
+      await target
+        .locator(".vr-stage img")
+        .first()
+        .evaluate((img) => img.decode());
+      const reading = await target.evaluate(async () => {
+        const c = window.cabinet;
+        const pages = c
+          .getCabinetSnapshot()
+          .pieces.slice()
+          .sort((a, b) => a.order - b.order);
+        return Promise.all(
+          pages.map(async (p) => [
+            p.notes,
+            p.sourceDigest,
+            Array.from(new Uint8Array(await c.pieceBlob(p.id).arrayBuffer())),
+          ]),
+        );
+      });
+      assert.deepEqual(
+        reading,
+        ["1", "2", "10"].map((n) => [
+          "Imported artwork/Chapter 3/" + n + ".png",
+          createHash("sha256").update(bytes).digest("hex"),
+          Array.from(bytes),
+        ]),
+      );
+      await target.close();
+      console.log(
+        "PASS native offline copy to verified browser backup, restore, three hashes, natural order and reader decode.",
+      );
+    }
     for (const item of ["10", "2", "1"]) zip.file("0001-Chapter-012.5/" + item + ".png", bytes);
     zip.file(
       "0001-Chapter-012.5/ComicInfo.xml",

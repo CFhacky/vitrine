@@ -1,6 +1,7 @@
 // Desktop evaluation only. The web app must never expose this through a route.
 // The host supplies the storage directory and the approved source root.
 import { DatabaseSync } from "node:sqlite";
+import type { Stats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { open, link, unlink, mkdir, lstat, realpath } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
@@ -20,6 +21,18 @@ const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("he
 function inside(root: string, path: string) {
   const rel = relative(root, path);
   return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+}
+
+function sameIdentity(before: Stats, after: Stats) {
+  return before.dev === after.dev && before.ino === after.ino;
+}
+function sameFile(before: Stats, after: Stats) {
+  return (
+    sameIdentity(before, after) &&
+    before.size === after.size &&
+    before.mtimeMs === after.mtimeMs &&
+    before.ctimeMs === after.ctimeMs
+  );
 }
 
 async function readRegular(root: string, name: string, signal?: AbortSignal) {
@@ -45,15 +58,8 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
       if (!bytesRead) throw Error("File changed while reading.");
       n += bytesRead;
     }
-    const after = await handle.stat();
-    if (
-      info.dev !== after.dev ||
-      info.ino !== after.ino ||
-      info.size !== after.size ||
-      info.mtimeMs !== after.mtimeMs
-    )
-      throw Error("File changed while reading.");
-    return bytes;
+    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+    return { bytes, info };
   } finally {
     await handle.close();
   }
@@ -78,7 +84,7 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-    if (sha(await readRegular(root, digest, signal)) !== digest)
+    if (sha((await readRegular(root, digest, signal)).bytes) !== digest)
       throw Error("Stored object checksum mismatch.");
   } finally {
     await unlink(temp);
@@ -89,17 +95,71 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
 // version appears at the same relative path. No automatic object deletion.
 export async function openLocalLibrary(directory: string, source: string) {
   const root = await realpath(directory);
-  const input = await realpath(source);
-  if (inside(root, input) || inside(input, root))
+  const input = await realpath(source).catch((error) => {
+    if (!["ENOENT", "ENODEV", "ENOTDIR"].includes(error.code)) throw error;
+    return undefined;
+  });
+  const sourceRoot = input ? await lstat(input) : undefined;
+  if (sourceRoot && !sourceRoot.isDirectory()) throw Error("Choose a source directory.");
+  async function connectedSource() {
+    if (!input || !sourceRoot)
+      throw Error("Source volume unavailable. Reconnect it and reopen the catalog.");
+    if (!sameIdentity(sourceRoot, await lstat(input)))
+      throw Error("Source volume changed. Reopen the catalog.");
+    return input;
+  }
+  if (input && (inside(root, input) || inside(input, root)))
     throw Error("Use separate storage and input trees.");
   const objects = join(root, "objects");
-  await mkdir(objects, { recursive: true, mode: 0o700 });
-  if ((await realpath(objects)) !== objects) throw Error("Linked object directory.");
-  const db = new DatabaseSync(join(root, "catalog.sqlite"));
+  const catalog = join(root, "catalog.sqlite");
+  // Open disconnected catalogs read-only. A missing input must never create
+  // an empty catalog in an unintended location.
+  let existing = false;
+  for (const path of [catalog, catalog + "-wal", catalog + "-shm", catalog + "-journal"]) {
+    const info = await lstat(path).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (info && !info.isFile()) throw Error("Linked or invalid catalog file.");
+    if (path === catalog) existing = !!info;
+    else if (info && !existing) throw Error("Missing desktop catalog. Keep its recovery files.");
+  }
+  if (!existing) {
+    await connectedSource();
+    // A copied object tree without its index must not appear to be a new library.
+    const orphaned = await lstat(objects).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (orphaned) throw Error("Missing desktop catalog. Recover the index before importing.");
+  }
+  const db = new DatabaseSync(catalog, { readOnly: !input });
   try {
-    db.exec("PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    db.exec("PRAGMA busy_timeout=3000;");
     const version = db.prepare("PRAGMA user_version").get()?.user_version;
     if (version !== 0 && version !== 1) throw Error("Unsupported desktop catalog version.");
+    if (version === 0 && (existing || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()))
+      throw Error("Unrecognized desktop catalog.");
+    if (version === 1) {
+      const schema = db
+        .prepare(
+          "SELECT strict FROM pragma_table_list WHERE schema='main' AND type='table' AND name='history'",
+        )
+        .get();
+      const columns = db
+        .prepare("PRAGMA table_info(history)")
+        .all()
+        .map((column) => column.name);
+      if (
+        schema?.strict !== 1 ||
+        columns.join(",") !== "revision,name,digest,mode,bytes,width,height"
+      )
+        throw Error("Unrecognized desktop catalog schema.");
+    }
+    const catalogFile = await lstat(catalog);
+    if (input) await mkdir(objects, { recursive: true, mode: 0o700 });
+    if ((await realpath(objects)) !== objects) throw Error("Linked object directory.");
+    if (input) db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
     if (version === 0)
       db.exec(`
       BEGIN IMMEDIATE;
@@ -125,10 +185,19 @@ export async function openLocalLibrary(directory: string, source: string) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
       if (names.length > 4096 || new Set(names).size !== names.length)
         throw Error("Invalid batch.");
+      async function checkCatalog() {
+        if (!sameIdentity(catalogFile, await lstat(catalog)))
+          throw Error("Catalog file changed. Reopen the catalog.");
+      }
+      await checkCatalog();
+      const source = await connectedSource();
+      const priorRevisions = new Map(names.map((name) => [name, latest.get(name)?.revision]));
       const pending: Entry[] = [];
+      const references = new Map<string, Stats>();
       for (const name of names) {
         signal?.throwIfAborted();
-        const bytes = await readRegular(input, name, signal);
+        const { bytes, info } = await readRegular(source, name, signal);
+        if (mode === "reference") references.set(name, info);
         const dimensions = imageDimensions(bytes);
         if (
           !sniffImageMime(bytes) ||
@@ -143,6 +212,14 @@ export async function openLocalLibrary(directory: string, source: string) {
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
         progress?.(pending.length);
       }
+      // Never hold a SQLite write lock across filesystem operations.
+      for (const [name, info] of references) {
+        signal?.throwIfAborted();
+        if (!sameFile(info, await lstat(join(source, name))))
+          throw Error("Source changed during import. Retry the batch.");
+      }
+      await connectedSource();
+      await checkCatalog();
       signal?.throwIfAborted();
       db.exec("BEGIN IMMEDIATE");
       try {
@@ -150,6 +227,8 @@ export async function openLocalLibrary(directory: string, source: string) {
         for (const item of pending) {
           const prior = latest.get(item.name);
           if (prior?.digest === item.digest && prior.mode === mode) continue;
+          if (prior?.revision !== priorRevisions.get(item.name))
+            throw Error("Catalog changed during import. Retry the batch.");
           add.run(item.name, item.digest, mode, item.bytes, item.width, item.height);
           saved++;
         }
@@ -171,12 +250,22 @@ export async function openLocalLibrary(directory: string, source: string) {
       const row = db.prepare("SELECT * FROM history WHERE revision=?").get(revision);
       if (!row || typeof row.digest !== "string" || !/^[a-f0-9]{64}$/.test(row.digest))
         throw Error("Unknown image.");
-      const bytes =
+      if ((row.mode !== "copy" && row.mode !== "reference") || typeof row.name !== "string")
+        throw Error("Invalid catalog entry.");
+      const { bytes } =
         row.mode === "copy"
           ? await readRegular(objects, row.digest)
-          : await readRegular(input, String(row.name));
+          : await readRegular(await connectedSource(), row.name);
       if (sha(bytes) !== row.digest)
         throw Error("Image changed or damaged. Original catalog entry retained.");
+      const size = imageDimensions(bytes);
+      if (
+        !size ||
+        size.width !== row.width ||
+        size.height !== row.height ||
+        bytes.length !== row.bytes
+      )
+        throw Error("Catalog metadata does not match the image.");
       return bytes;
     }
     return { ingest, list, read, close: () => db.close() };

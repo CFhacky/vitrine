@@ -1,8 +1,10 @@
+import { writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdtemp, mkdir, readdir, writeFile, rm, unlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rename, writeFile, rm, unlink } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { openLocalLibrary } from "./local-library.ts";
 
@@ -95,5 +97,185 @@ test("native cancellation and child process exit publish no partial batch and al
     assert.deepEqual(await db.read(2), png);
   } finally {
     db.close();
+  }
+});
+
+test("reopen managed originals with the input volume disconnected, then recover references", async (t) => {
+  const { src, out, open } = await fixture(t);
+  const source = await open();
+  try {
+    await source.ingest(["a.png"], "copy");
+    await source.ingest(["b.png"], "reference");
+  } finally {
+    source.close();
+  }
+  const offline = src + "-offline";
+  await rename(src, offline);
+  const catalog = await open();
+  try {
+    assert.equal(catalog.list().length, 2);
+    assert.deepEqual(await catalog.read(1), png);
+    await assert.rejects(catalog.read(2), /unavailable|offline/i);
+    await assert.rejects(catalog.ingest(["a.png"], "copy"), /unavailable|offline/i);
+  } finally {
+    catalog.close();
+  }
+  await rename(offline, src);
+  const connected = await open();
+  try {
+    assert.deepEqual(await connected.read(2), png);
+  } finally {
+    connected.close();
+  }
+  await rename(out, out + "-offline");
+  await assert.rejects(open(), /ENOENT/);
+});
+
+test("a source change after scanning cannot publish a stale reference batch", async (t) => {
+  const { src, open } = await fixture(t);
+  const db = await open();
+  const newer = Buffer.concat([png, Buffer.from("new")]);
+  try {
+    await assert.rejects(
+      db.ingest(["a.png", "b.png"], "reference", undefined, (n) => {
+        if (n === 2) writeFileSync(join(src, "a.png"), newer);
+      }),
+      /changed/,
+    );
+    assert.deepEqual(db.list(), []);
+    assert.equal(await db.ingest(["a.png", "b.png"], "reference"), 2);
+    assert.deepEqual(await db.read(1), newer);
+  } finally {
+    db.close();
+  }
+});
+
+test("a newer commit from a second writer cannot be eclipsed by a stale batch", async (t) => {
+  const { src, out, open } = await fixture(t);
+  const db = await open();
+  const newer = Buffer.concat([png, Buffer.from("new")]);
+  const entry = new URL("./local-library.ts", import.meta.url).href;
+  try {
+    await assert.rejects(
+      db.ingest(["a.png", "b.png"], "copy", undefined, (n) => {
+        if (n !== 2) return;
+        writeFileSync(join(src, "a.png"), newer);
+        const child = spawnSync(
+          process.execPath,
+          [
+            "--experimental-strip-types",
+            "--input-type=module",
+            "-e",
+            `
+        import {openLocalLibrary} from ${JSON.stringify(entry)};
+        const db=await openLocalLibrary(process.argv[1],process.argv[2]);
+        await db.ingest(["a.png"],"copy");
+        db.close();
+      `,
+            out,
+            src,
+          ],
+          { encoding: "utf8", timeout: 15000 },
+        );
+        assert.equal(child.status, 0, child.stderr);
+      }),
+      /catalog changed/i,
+    );
+    assert.equal(db.list().length, 1);
+    assert.deepEqual(await db.read(1), newer);
+    assert.equal(await db.ingest(["a.png", "b.png"], "copy"), 1);
+    assert.deepEqual(await db.read(2), png);
+  } finally {
+    db.close();
+  }
+});
+
+test("reject invalid storage mode or dimensions instead of returning unrelated source bytes", async (t) => {
+  const { out, open } = await fixture(t);
+  const db = await open();
+  const damage = new DatabaseSync(join(out, "catalog.sqlite"));
+  try {
+    await db.ingest(["a.png", "b.png"], "copy");
+    damage.exec(
+      "UPDATE history SET mode='unknown' WHERE revision=1; UPDATE history SET width=99 WHERE revision=2",
+    );
+    await assert.rejects(db.read(1), /catalog/i);
+    await assert.rejects(db.read(2), /catalog/i);
+  } finally {
+    damage.close();
+    db.close();
+  }
+});
+
+test("refuse newer or unrelated SQLite catalogs before changing their schema or journal mode", async (t) => {
+  const { out, open } = await fixture(t);
+  const path = join(out, "catalog.sqlite");
+  for (const sql of [
+    "PRAGMA user_version=99",
+    "CREATE TABLE unrelated(name TEXT)",
+    "PRAGMA user_version=1; CREATE TABLE history(data TEXT)",
+  ]) {
+    const other = new DatabaseSync(path);
+    other.exec(sql);
+    other.close();
+    const before = await readFile(path);
+    await assert.rejects(open(), /catalog/i);
+    assert.deepEqual(await readFile(path), before);
+    await unlink(path);
+  }
+});
+
+test("swapping source directories at the same path cannot silently redirect a live catalog", async (t) => {
+  const { src, open } = await fixture(t);
+  const db = await open();
+  try {
+    await db.ingest(["a.png"], "reference");
+    await rename(src, src + "-saved");
+    await mkdir(src);
+    await writeFile(join(src, "a.png"), png);
+    await assert.rejects(db.read(1), /source volume changed/i);
+    await assert.rejects(db.ingest(["a.png"], "copy"), /source volume changed/i);
+    assert.equal(db.list().length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("an unreadable catalog and an offline first open leave storage untouched", async (t) => {
+  const { src, out, open } = await fixture(t);
+  await rename(src, src + "-saved");
+  await assert.rejects(open(), /volume unavailable/i);
+  assert.deepEqual(await readdir(out), []);
+  await rename(src + "-saved", src);
+  const path = join(out, "catalog.sqlite");
+  const corrupt = Buffer.from("Invalid catalog".repeat(80));
+  await writeFile(path, corrupt);
+  await assert.rejects(open(), /database|catalog/i);
+  assert.deepEqual(await readFile(path), corrupt);
+  assert.deepEqual(await readdir(out), ["catalog.sqlite"]);
+});
+
+test("a missing or zero-length catalog does not replace an existing collection with an empty one", async (t) => {
+  const { out, open } = await fixture(t);
+  const db = await open();
+  try {
+    await db.ingest(["a.png"], "copy");
+  } finally {
+    db.close();
+  }
+  const path = join(out, "catalog.sqlite");
+  await rename(path, path + ".saved");
+  await assert.rejects(open(), /missing desktop catalog/i);
+  await assert.rejects(readFile(path), /ENOENT/);
+  await writeFile(path, "");
+  await assert.rejects(open(), /unrecognized desktop catalog/i);
+  assert.equal((await readFile(path)).length, 0);
+  await unlink(path);
+  await rename(path + ".saved", path);
+  const recovered = await open();
+  try {
+    assert.deepEqual(await recovered.read(1), png);
+  } finally {
+    recovered.close();
   }
 });
