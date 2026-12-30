@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { openAsBlob } from "node:fs";
+import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { collectPdfOriginals } from "./pdf-retention.ts";
 import {
   encodeBackup,
@@ -409,6 +413,52 @@ test("restored delta never depends on media containing the base or the delta", a
   }
 });
 
+test("file-backed full and mixed delta restores can be exported again after media loss", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "vitrine-file-backup-"));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const basePath = join(dir, "full.vitrine"),
+    editPath = join(dir, "edits.vitrine");
+  const image = Buffer.alloc(512 * 1024 + 7, 63);
+  const changed = Buffer.alloc(512 * 1024 + 9, 94);
+  const copy = structuredClone(source);
+  const original = copy.pages[0].originals![0];
+  original.blob = new Blob([image], { type: "image/png" });
+  original.bytes = image.length;
+  copy.journal.quarantine[0].input.blob = original.blob.slice(0, image.length, "image/jpeg");
+  await writeFile(basePath, new Uint8Array(await (await encodeBackup(copy)).arrayBuffer()));
+  const base = await openAsBlob(basePath);
+  copy.pages[0].blob = new Blob([changed], { type: "image/png" });
+  copy.pages[0].bytes = changed.length;
+  await writeFile(editPath, new Uint8Array(await (await encodeBackup(copy, base)).arrayBuffer()));
+  const delta = await openAsBlob(editPath);
+  assert.ok(delta.size >= changed.length && delta.size < changed.length + image.length);
+  const complete = await decodeBackup(base);
+  const mixed = await decodeBackup(delta, base);
+
+  // A Blob wrapper around a File slice can still depend on its backing file.
+  for (const [path, file] of [
+    [basePath, base],
+    [editPath, delta],
+  ] as const) {
+    const dependent = new Blob([file.slice(-1)]);
+    await truncate(path, 0);
+    await assert.rejects(dependent.arrayBuffer(), { name: "NotReadableError" });
+  }
+  for (const restored of [complete, mixed]) {
+    const roundtrip = await decodeBackup(await encodeBackup(restored));
+    const current = roundtrip.pages[0];
+    const held = roundtrip.journal.quarantine[0].input.blob;
+    assert.deepEqual(
+      Buffer.from(await current.blob.arrayBuffer()),
+      restored === mixed ? changed : Buffer.from("joined"),
+    );
+    assert.deepEqual(Buffer.from(await current.originals![0].blob.arrayBuffer()), image);
+    assert.equal(current.originals![0].blob.type, "image/png");
+    assert.deepEqual(Buffer.from(await held.arrayBuffer()), image);
+    assert.equal(held.type, "image/jpeg");
+  }
+});
+
 test("progress counts originals, held pages and reused bytes in each phase", async () => {
   const full = await encodeBackup(source);
   const events: BackupProgress[] = [];
@@ -762,5 +812,56 @@ test("a deferred stop at the last verification report wins before metadata valid
       reason,
     );
     await inspectBackup(file, base);
+  }
+});
+
+test("every binary reference is single-use even when all other parts are present", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  function duplicate(copy: CabinetCopy) {
+    const held = copy.journal.quarantine[0];
+    copy.journal.quarantine.push({ ...held, id: "second", rowKey: "unsorted\n2" });
+  }
+  const bad = await rewrite(full, duplicate);
+  await assert.rejects(decodeBackup(bad), /Invalid/);
+  await assert.rejects(encodeBackup(source, bad), /Invalid/);
+  await assert.rejects(decodeBackup(await rewrite(delta, duplicate), full), /Invalid/);
+});
+
+test("invalid part declarations fail before reading the full base or any payload", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  for (const [file, base] of [[full, undefined], [delta, full]] as const) {
+    const size = new DataView(await file.slice(0, 4).arrayBuffer()).getUint32(0);
+    const raw = await file.slice(68, 68 + size).text();
+    for (const part of [null, { size: 4, type: "image/png", hash: "invalid" }, {size: -1}, {fromBase: false}]) {
+      const manifest = JSON.parse(raw);
+      const end = manifest.images.length - 1;
+      manifest.images[end] = part === null ? null : { ...manifest.images[end], ...part };
+      const damaged = archive(Buffer.from(JSON.stringify(manifest)), file.slice(68 + size));
+      const events: BackupProgress[] = [];
+      await assert.rejects(decodeBackup(damaged, base, {onProgress: event => events.push(event)}), /Invalid/);
+      assert.deepEqual(events, []);
+    }
+  }
+});
+
+test("a missing or malformed delta base ID never reads the selected base", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  const size = new DataView(await delta.slice(0, 4).arrayBuffer()).getUint32(0);
+  const index = JSON.parse(await delta.slice(68, 68 + size).text());
+  let reads = 0;
+  class Observed extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      reads++;
+      return super.slice(start, end, type);
+    }
+  }
+  const observed = new Observed([full]);
+  for (const base of [undefined, "invalid", "z".repeat(64), null]) {
+    const invalid = archive(Buffer.from(JSON.stringify({ ...index, base })), delta.slice(68 + size));
+    await assert.rejects(decodeBackup(invalid, observed), /Invalid|different full/);
+    assert.equal(reads, 0);
   }
 });

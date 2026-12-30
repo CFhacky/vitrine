@@ -1,5 +1,6 @@
 // Run from the repository root after npm ci: node scripts/accessibility-browser.mjs
 // Chrome by default. Set VITRINE_BROWSER to chromium, firefox or webkit.
+// Add --dialog-wraps for the large-text keyboard fixture.
 // Add --pdf-retries to run only the two-page export keyboard fixture.
 import { createRequire } from "node:module";
 import { strict as assert } from "node:assert";
@@ -19,6 +20,7 @@ const origin = "https://vitrine.test";
 let browser;
 async function run() {
   const pdfOnly = process.argv.includes("--pdf-retries");
+  const wrapsOnly = process.argv.includes("--dialog-wraps");
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
     join(dir, "index.html"),
@@ -168,7 +170,7 @@ async function run() {
         screen + " has unresolved text contrast",
       );
   }
-  if (!pdfOnly) {
+  if (!pdfOnly && !wrapsOnly) {
     await audit("Empty");
     const address = p.locator("#page-url");
     await address.focus();
@@ -246,6 +248,13 @@ async function run() {
   await p.reload();
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
+
+  if (wrapsOnly) {
+    const { checkCabinetWraps } = await import("./cabinet-wraps.mjs");
+    await checkCabinetWraps(p);
+    assert.deepEqual(errors, []);
+    return;
+  }
 
   // Page width alone misses overlapping buttons and zero-width chapter labels.
   await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));

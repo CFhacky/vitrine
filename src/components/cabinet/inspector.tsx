@@ -1,3 +1,4 @@
+import { revealDialogFocus } from "./dialog-focus";
 import { useModalFocus } from "./use-modal-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Download, ExternalLink, X } from "lucide-react";
@@ -91,13 +92,13 @@ export function Inspector({
     <Dialog.Root open={piece !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content {...focus} className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-surface text-fg md:inset-6 md:m-auto md:h-fit md:max-h-stage md:max-w-5xl md:rounded-lg md:border md:border-line">
+        <Dialog.Content onFocusCapture={revealDialogFocus} {...focus} className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-surface text-fg md:inset-6 md:m-auto md:h-fit md:max-h-stage md:max-w-5xl md:rounded-lg md:border md:border-line">
           <Dialog.Title className="sr-only">{piece?.title || "Picture"}</Dialog.Title>
           <Dialog.Description className="sr-only">
             Edit the title, shelf, tags, and notes for this picture.
           </Dialog.Description>
           {piece ? (
-            <div className="grid md:grid-cols-2">
+            <div className="grid grid-cols-1 wrap-anywhere md:grid-cols-2">
               <div className="flex items-center justify-center bg-bg p-4 md:p-6">
                 {preview ? (
                   <img

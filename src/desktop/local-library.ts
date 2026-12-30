@@ -10,9 +10,11 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { open, link, mkdtemp, mkdir, lstat, realpath } from "node:fs/promises";
+import { open, link, mkdtemp, mkdir, lstat, realpath, type FileHandle } from "node:fs/promises";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
+import { setImmediate as yieldToHost } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { inspectObjects } from "./object-inventory.ts";
 import { ignoreObserverRejection } from "./observer.ts";
 import { storageFailure } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
@@ -58,7 +60,11 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
-async function readRegular(root: string, name: string, signal?: AbortSignal) {
+async function withRegular<T>(
+  root: string,
+  name: string,
+  consume: (handle: FileHandle, info: Stats) => Promise<T>,
+) {
   if (
     !name ||
     isAbsolute(name) ||
@@ -73,6 +79,16 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
     throw Error("Expected a regular image up to 32 MiB.");
   const handle = await open(file, "r");
   try {
+    const result = await consume(handle, info);
+    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+    return result;
+  } finally {
+    await handle.close();
+  }
+}
+
+function readRegular(root: string, name: string, signal?: AbortSignal) {
+  return withRegular(root, name, async (handle, info) => {
     const bytes = Buffer.alloc(info.size);
     let n = 0;
     while (n < bytes.length) {
@@ -81,11 +97,8 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
       if (!bytesRead) throw Error("File changed while reading.");
       n += bytesRead;
     }
-    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
     return { bytes, info };
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
 async function persist(
@@ -238,6 +251,7 @@ function checkBinding(db: DatabaseSync, key?: string) {
     throw Error(
       "This catalog belongs to a different source. Reopen without a source to read managed copies.",
     );
+  return binding;
 }
 
 // V1 did not store the root. Only migrate when all current files match their
@@ -351,12 +365,13 @@ export async function openLocalLibrary(
   if (!existing) {
     if (intent === "resume") throw Error("Missing desktop catalog. Reconnect before resuming.");
     await connectedSource();
-    // A copied object tree without its index must not appear to be a new library.
-    const orphaned = await lstat(objects).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-      return undefined;
-    });
-    if (orphaned) throw Error("Missing desktop catalog. Recover the index before importing.");
+    // A partial transfer can leave just the object tree or just the
+    // unpublished SQLite image. Neither directory is a new library.
+    const pending = join(root, ".pending.sqlite");
+    for (const path of [objects, pending, pending + "-wal", pending + "-shm", pending + "-journal"]) {
+      if (lstatSync(path, { throwIfNoEntry: false }))
+        throw Error("Missing desktop catalog. Recover the index before importing.");
+    }
   }
   const db = new DatabaseSync(catalog, { readOnly: !input });
   try {
@@ -374,7 +389,7 @@ export async function openLocalLibrary(
       // needs recovery. Validate before attaching a source or migrating v1.
       if (input) hasCopyQueue(db);
     }
-    if (version === 2) checkBinding(db, key);
+    const binding = version === 2 ? checkBinding(db, key) : key;
     const catalogFile = await lstat(catalog);
     let snapshot = db.prepare("PRAGMA data_version").get()?.data_version;
     const legacy = version === 1 && input ? await verifyLegacySource(db, input) : undefined;
@@ -683,7 +698,7 @@ export async function openLocalLibrary(
           throw Error("Snapshot destination changed.");
       }
       check();
-      await backup(db, stage);
+      await backup(db, stage, { progress: check });
       check();
       const staged = await lstat(stage);
       if (!staged.isFile()) throw Error("Invalid snapshot catalog.");
@@ -701,12 +716,27 @@ export async function openLocalLibrary(
       try {
         if (copied.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
           throw Error("Snapshot catalog failed verification.");
+        // Another writer may have changed the catalog since it was opened.
+        // A connected open creates or migrates to v2. Offline v1 stays v1.
+        const expectedVersion = input ? 2 : version;
+        if (copied.prepare("PRAGMA user_version").get()?.user_version !== expectedVersion)
+          throw Error("Snapshot catalog version changed. Reopen the catalog.");
+        if (expectedVersion === 2) checkBinding(copied, binding);
         checkHistory(copied);
         if (hasCopyQueue(copied))
           queued = Number(copied.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n);
-        // Walk frozen history, including superseded revisions.
-        for (const row of copied.prepare("SELECT * FROM history ORDER BY revision").iterate()) {
+        // This immutable connection belongs only to the snapshot. A long
+        // run of references or duplicate digests performs no file I/O, so
+        // yield periodically to let the host deliver a pending stop.
+        const history = copied.prepare(
+          "SELECT revision,name,mode,digest,bytes,width,height FROM history ORDER BY revision",
+        );
+        for (const row of history.iterate()) {
           signal?.throwIfAborted();
+          if (revisions && revisions % 512 === 0) {
+            await yieldToHost();
+            check();
+          }
           const { revision, mode, digest } = row;
           if (
             typeof revision !== "number" ||
@@ -763,9 +793,11 @@ export async function openLocalLibrary(
         }
       }
       await link(stage, published);
-      // A second process may have replaced the staging name while the
-      // hard link was in flight. Only retire our own link.
-      if (!sameIdentity(staged, lstatSync(published))) throw Error("Published catalog changed.");
+      // The link changes ctime. Recheck both names after the asynchronous
+      // publication so cleanup cannot sweep another writer's replacement.
+      const current = lstatSync(published, { throwIfNoEntry: false });
+      if (!current || !sameIdentity(staged, current))
+        throw Error("Published catalog changed.");
       const pending = lstatSync(stage, { throwIfNoEntry: false });
       if (pending && sameIdentity(staged, pending)) unlinkSync(stage);
       if (process.platform === "linux") {
@@ -773,6 +805,56 @@ export async function openLocalLibrary(
         await syncDirectory(base);
       }
       return { directory, revisions, references, queued, bytes, objects: saved.size };
+    }
+    function checkInventoryRoots() {
+      checkObjectRoot();
+      if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+    }
+    // Opt in to hashing separately from the cheap metadata inventory. Read
+    // each managed digest once, sharing one buffer across all revisions.
+    async function verifyCopies(signal?: AbortSignal, progress?: (checked: number) => void) {
+      signal?.throwIfAborted();
+      const block = Buffer.alloc(256 * 1024);
+      const counts = { verified: 0, mismatched: 0, unreadable: 0 };
+      async function verify(digest: string) {
+        checkObjectRoot();
+        try {
+          const actual = await withRegular(objects, digest, async (handle, info) => {
+            const hash = createHash("sha256");
+            let offset = 0;
+            while (offset < info.size) {
+              signal?.throwIfAborted();
+              const length = Math.min(block.length, info.size - offset);
+              const { bytesRead } = await handle.read(block, 0, length, offset);
+              if (!bytesRead) throw Error("File changed while reading.");
+              hash.update(block.subarray(0, bytesRead));
+              offset += bytesRead;
+            }
+            return hash.digest("hex");
+          });
+          if (actual === digest) counts.verified++;
+          else counts.mismatched++;
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (storageFailure(error)) throw error;
+          counts.unreadable++;
+        }
+        signal?.throwIfAborted();
+        checkObjectRoot();
+        if (progress)
+          ignoreObserverRejection(
+            progress(counts.verified + counts.mismatched + counts.unreadable),
+          );
+      }
+      const report = await inspectObjects(
+        db,
+        objects,
+        hasCopyQueue,
+        checkInventoryRoots,
+        signal,
+        verify,
+      );
+      return { ...report, ...counts };
     }
     return {
       snapshot: createSnapshot,
@@ -788,6 +870,10 @@ export async function openLocalLibrary(
       hasPendingCopy,
       cancelCopy,
       resumeCopy,
+      inventory(signal?: AbortSignal) {
+        return inspectObjects(db, objects, hasCopyQueue, checkInventoryRoots, signal);
+      },
+      verifyCopies,
       close: () => db.close(),
     };
   } catch (error) {

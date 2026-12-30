@@ -63,6 +63,12 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     const check = await openLocalLibrary(storage);
     try {
       assert.equal(check.list().length, interrupt ? 1 : 3);
+      const inventory = await check.inventory();
+      assert.equal(inventory.queued, interrupt ? 1 : 0);
+      assert.equal(inventory.managed, interrupt ? 0 : 2);
+      assert.equal(inventory.missing, 0);
+      assert.equal(inventory.unreferenced, 0);
+      assert.equal(inventory.staging, 0);
       assert.deepEqual(
         check.pendingCopies().map((row) => [row.id, row.pages]),
         interrupt ? [[id, 2]] : [],
@@ -72,6 +78,18 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     }
   }
   await rm(source, { recursive: true });
+  async function checkCopies(damaged) {
+    const catalog = await openLocalLibrary(storage);
+    try {
+      const report = await catalog.verifyCopies();
+      assert.equal(report.mismatched, damaged);
+      assert.equal(report.verified, 2 - damaged);
+      assert.equal(report.unreadable + report.missing, 0);
+    } finally {
+      catalog.close();
+    }
+  }
+  await checkCopies(0);
   let book = await openResumableBook(storage);
   let window;
   try {
@@ -223,6 +241,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     await inspect("fixtureShown(1); fixtureShown(2); fixtureShown(-1); true");
     const object = join(storage, "objects", createHash("sha256").update(red).digest("hex"));
     await writeFile(object, blue);
+    await checkCopies(1);
     await click("Previous page");
     await expectPage("Page unavailable", [0, 0, 0, 0]);
     await inspect("fixtureShown(1); true");
@@ -233,6 +252,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       /fixture-catalog|objects|ch2|\.png/,
     );
     await writeFile(object, red);
+    await checkCopies(0);
     await click("Retry page");
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
     await expectBookmark(1);
@@ -311,7 +331,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     assert.equal(await readFile(marker, "utf8"), "broken");
     assert.equal(denied, 0);
     console.log(
-      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and host read cancellation.",
+      "PASS Electron interrupted worker, object inventory and checksums, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and host read cancellation.",
     );
   } finally {
     ipcMain.removeHandler("readPage");

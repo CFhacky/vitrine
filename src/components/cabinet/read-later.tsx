@@ -1,3 +1,4 @@
+import { revealDialogFocus } from "./dialog-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowDown, ArrowUp, ListOrdered, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -36,7 +37,7 @@ export function ReadLater(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60" />
-        <Dialog.Content
+        <Dialog.Content onFocusCapture={revealDialogFocus}
           className="vl-dialog"
           onKeyDown={(e) => e.stopPropagation()}
           onPaste={(e) => e.stopPropagation()}
