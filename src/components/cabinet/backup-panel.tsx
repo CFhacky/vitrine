@@ -5,7 +5,7 @@ import { pageDigest } from "@/lib/page-digest";
 import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
 import { readProgress } from "@/lib/progress";
 import * as Dialog from "@radix-ui/react-dialog";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Database } from "lucide-react";
 import { Button } from "./button";
 import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
@@ -27,6 +27,14 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  const [message,setMessage] = useState("");
  const [busy,setBusy] = useState(false);
  const [storage,setStorage] = useState("");
+ const status = useRef<HTMLParagraphElement>(null);
+ const showResult = useRef(false);
+ useLayoutEffect(() => {
+   if (busy || !showResult.current) return;
+   showResult.current = false;
+   status.current?.focus();
+   status.current?.scrollIntoView({ block: "start" });
+ }, [busy, message]);
  async function run(task:()=>Promise<void>){
    setBusy(true); setMessage("Checking cabinet…");
    try {await task()} catch(e){setMessage(e instanceof Error ? e.message : "Backup operation failed.")}
@@ -36,6 +44,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  async function runBackup(task:(options:BackupOptions)=>Promise<void>){
    const controller = new AbortController();
    const {signal} = controller;
+   showResult.current = true;
    setOperation(controller);
    await run(async ()=>{
      try {
@@ -155,9 +164,14 @@ export function BackupPanel({disabled=false, held, onRepair}: {
      if (!base) setFull(file);
      setIntegrity(integrity);
      setCopy(data);
-     setMessage((integrity.mismatched ? "Backup contains source mismatches. " : base ? "Verified incremental backup. " : "Verified ") + data.pages.length + " pages and " +
-       data.journal.quarantine.length + " hidden images. " + (cabinet.pieces.length ?
-         "Restore in a fresh browser profile." : "Restoring will replace reading preferences."));
+     const pages = data.pages.length;
+     const hidden = data.journal.quarantine.length;
+     const counts = pages + (pages === 1 ? " page" : " pages") + " and " +
+       hidden + (hidden === 1 ? " hidden image" : " hidden images");
+     setMessage((integrity.mismatched ? "Backup contains source mismatches. " :
+       base ? "Verified incremental backup. " : "Verified ") + counts +
+       (integrity.unverified && !integrity.mismatched && !base ? " against the backup. " : ". ") +
+       (cabinet.pieces.length ? "Restore in a fresh browser profile." : "Restore applies the preferences saved in this backup."));
    });
  }
  async function backup(options:BackupOptions,base?: File){
@@ -182,9 +196,12 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  }
  async function restore(){
    if(!copy) return;
+   showResult.current = true;
+   status.current?.focus();
    const [before, raw]=await Promise.all([readImportArchive(),readRawCabinet()]);
    if(cabinet.pieces.length || raw.pages.length || raw.issues.length || raw.shelves.length!==1 || before.jobs.length || before.quarantine.length) throw Error("Restore requires an empty cabinet. Open a fresh browser profile.");
    const prefKeys=[...keys,...copy.shelves.map(s=>"vitrine-reader:"+s.id)];
+   setMessage("Restoring cabinet…");
    await restoreCabinetCopy(copy,prefKeys);
    location.reload();
  }
@@ -199,7 +216,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  <Dialog.Content
    onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
    onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
-   className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto rounded-lg bg-surface text-fg p-6 flex flex-col gap-4">
+   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto rounded-lg bg-surface text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
  <Dialog.Title className="font-display text-2xl">Cabinet backup</Dialog.Title>
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>
@@ -268,15 +285,16 @@ export function BackupPanel({disabled=false, held, onRepair}: {
      }}/>
    </label>
  </section>}
- {operation && <Button tone="quiet" disabled={operation.signal.aborted} onClick={()=>{
+ {operation && <Button tone="quiet" autoFocus className="scroll-mb-16" aria-disabled={operation.signal.aborted} onClick={()=>{
+   if(operation.signal.aborted) return;
    operation.abort();
    setMessage("Stopping after the current file operation…");
  }}>Stop backup</Button>}
- <p role="status">{message}</p>
+ <p ref={status} tabIndex={-1} role="status">{message}</p>
  {copy && integrity && (integrity.mismatched > 0 || integrity.unverified > 0) && (
    <div role="alert" aria-atomic="true" id="backup-integrity" className="text-sm">
      {integrity.mismatched > 0 && <p>Original checksum mismatches ({integrity.mismatched}). Restoring keeps these potentially damaged images. Keep any older backups and run Verify cabinet after recovery.</p>}
-     {integrity.unverified > 0 && <p>Images without original checksums ({integrity.unverified}). Only their backup copies could be verified.</p>}
+     {integrity.unverified > 0 && <p>Images without original checksums ({integrity.unverified}). Changes made before backup cannot be detected.</p>}
    </div>
  )}
  {copy && !cabinet.pieces.length && <Button aria-describedby={integrity && (integrity.mismatched || integrity.unverified) ? "backup-integrity" : undefined} disabled={busy} onClick={()=>void run(restore)}>Restore into empty cabinet</Button>}

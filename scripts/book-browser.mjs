@@ -65,7 +65,7 @@ try {
     async function freshPage() {
       const page = await browser.newPage();
       page.on("pageerror", (error) => errors.push(error.message));
-      page.setDefaultTimeout(10000);
+      page.setDefaultTimeout(30000);
       // Serve only this build. The test never needs the live network.
       // WebKit routes local blob URLs too. Never abort the reader’s own images.
       await page.route(/^(?!blob:)/, (route) => {

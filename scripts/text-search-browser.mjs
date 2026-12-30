@@ -255,11 +255,20 @@ try {
   p.context().off("request", observe);
   assert.deepEqual(leaks, []);
   console.log("PASS 320 px keyboard model chooser, digest rejection, filename privacy and English reset.");
-  await startRecognition();
-  await button(panel, "Cancel recognition").click();
+  // Keep the model response withheld until the browser has stopped each
+  // worker. A cancelled UI operation alone does not prove it was retired.
+  async function cancelWhileLoading(cancel) {
+    await startRecognition();
+    const workers = p.workers().filter((worker) => worker.url().includes("worker.min"));
+    assert.equal(workers.length, 1);
+    const before = performance.now();
+    await Promise.all([workers[0].waitForEvent("close", { timeout: 5000 }), cancel()]);
+    assert.ok(!p.workers().includes(workers[0]));
+    console.log("PASS OCR worker closed before model delivery, ms", Math.round(performance.now() - before));
+  }
+  await cancelWhileLoading(() => button(panel, "Cancel recognition").click());
   await panel.getByText("Recognition cancelled.").waitFor();
-  await startRecognition();
-  await p.keyboard.press("Escape");
+  await cancelWhileLoading(() => p.keyboard.press("Escape"));
   await panel.waitFor({ state: "hidden" });
   modelGate.resolve();
   await p.waitForFunction(

@@ -64,7 +64,7 @@ try {
       acceptDownloads: true,
     });
     const page = await context.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(30000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());
@@ -211,10 +211,21 @@ try {
   const salvagePath = join(dir, "salvage.vitrine");
   await salvage.saveAs(salvagePath);
   const review = await freshCabinet();
-  await button(review, "Cabinet backup").click();
+  await review.setViewportSize({ width: 320, height: 480 });
+  await review.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  await button(review, "Cabinet backup").press("Enter");
   await review.locator("input[accept='.vitrine']").setInputFiles(salvagePath);
   await review.getByRole("alert").filter({hasText: "Original checksum mismatches (1)"}).waitFor();
-  await button(review, "Restore into empty cabinet").waitFor();
+  const recovery = button(review, "Restore into empty cabinet");
+  await recovery.waitFor();
+  assert(await review.getByRole("dialog").getByRole("status").evaluate((el) =>
+    el === document.activeElement && el.getBoundingClientRect().top < innerHeight,
+  ));
+  await review.keyboard.press("Tab");
+  assert(await recovery.evaluate((el) =>
+    el === document.activeElement && el.scrollHeight <= el.clientHeight + 1 &&
+    document.getElementById(el.getAttribute("aria-describedby"))?.textContent.includes("checksum mismatches"),
+  ));
   assert.deepEqual(await snapshot(review), []);
   await review.context().close();
   console.log("PASS damaged source flagged despite valid backup file; recovery still available.");

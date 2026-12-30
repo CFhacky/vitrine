@@ -1,4 +1,5 @@
 import { pieceBlob, savePageText, type Piece } from "./cabinet-store";
+import { recognizeInWorker } from "./ocr-worker";
 import { pageDigest } from "./page-digest";
 import { addTextBox, type TextBox } from "./page-text";
 import workerUrl from "tesseract.js/dist/worker.min.js?url";
@@ -78,40 +79,33 @@ export async function recognizePage(
   } finally {
     image.close();
   }
-  signal.throwIfAborted();
-  progress("Loading local " + label + " model");
-  const { createWorker, OEM, PSM } = await import("tesseract.js");
-  signal.throwIfAborted();
   const stop = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
-  let rejectJob!: (reason: unknown) => void;
-  const failure = new Promise<never>((_, reject) => {
-    rejectJob = reject;
-  });
-  const abort = () => rejectJob(stop.reason);
-  stop.addEventListener("abort", abort, { once: true });
-  // Vite hashes the single English asset. Put the filename appended by the
-  // Tesseract language loader in a URL fragment so it fetches exactly this file.
-  // The core loader checks the last two characters, including Vite's dev query.
-  const selected = data ? URL.createObjectURL(data) : undefined;
-  const pending = createWorker(code, OEM.LSTM_ONLY, {
-    workerPath: localAsset(workerUrl),
-    corePath: localAsset(coreUrl) + "#local.js",
-    langPath: (selected ?? localAsset(modelUrl)) + "#model",
-    gzip: !selected,
-    workerBlobURL: false,
-    cacheMethod: "none",
-    errorHandler: () => rejectJob(Error("Local OCR failed.")),
-    logger: ({ status, progress: fraction }) => {
-      if (!stop.aborted && status === "recognizing text")
-        progress("Recognizing text " + Math.round(fraction * 100) + "%");
-    },
-  });
+  let selected: string | undefined;
   try {
-    const worker = await Promise.race([pending, failure]);
-    await Promise.race([worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT }), failure]);
-    const result = await Promise.race([worker.recognize(canvas, {}, { blocks: true }), failure]);
+    stop.throwIfAborted();
+    // Match Tesseract's browser adapter. No worker or model URL is needed
+    // while converting the bounded canvas to a PNG.
+    const png = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((value) => (value ? resolve(value) : reject(Error("Cannot prepare image.")))),
+    );
+    const bytes = new Uint8Array(await png.arrayBuffer());
+    stop.throwIfAborted();
+    progress("Loading local " + label + " model");
+    stop.throwIfAborted();
+    selected = data ? URL.createObjectURL(data) : undefined;
+    // Vite hashes the single English asset. Put the filename appended by
+    // Tesseract's language loader in a fragment so it fetches exactly this file.
+    // The core loader checks the last two characters, including Vite's dev query.
+    const input = {
+      code,
+      corePath: localAsset(coreUrl) + "#local.js",
+      langPath: (selected ?? localAsset(modelUrl)) + "#model",
+      gzip: !selected,
+      image: bytes,
+    };
+    const result = await recognizeInWorker(new Worker(localAsset(workerUrl)), input, stop, progress);
     const boxes: TextBox[] = [];
-    for (const block of result.data.blocks ?? [])
+    for (const block of result.blocks ?? [])
       for (const paragraph of block.paragraphs)
         for (const line of paragraph.lines)
           for (const word of line.words) {
@@ -130,8 +124,6 @@ export async function recognizePage(
     await savePageText(current, { digest: current.sourceDigest, source: "ocr", boxes }, stop);
   } finally {
     if (selected) URL.revokeObjectURL(selected);
-    stop.removeEventListener("abort", abort);
-    void pending.then((worker) => worker.terminate()).catch(() => {});
     canvas.width = canvas.height = 0;
   }
 }
