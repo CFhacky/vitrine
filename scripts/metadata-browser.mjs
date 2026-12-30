@@ -299,6 +299,62 @@ try {
     ["Chapter 2", "Chapter 4"],
   );
   const family = restored.getByRole("navigation",{name:"Other editions"});
+  const history = () => restored.evaluate(() => localStorage.getItem("vitrine-progress"));
+  const beforeComparison = await history();
+  await button(family, "Compare editions").click();
+  const pair = restored.getByRole("dialog", { name: "Compare editions" });
+  const choose = (name, value) => pair.getByLabel(name, { exact: true }).selectOption(value);
+  await pair.waitFor();
+  assert.equal(await button(pair, "Previous pair").isDisabled(), true);
+  // A gallery search filters to two chapters, but all chapters remain available here.
+  await choose("First chapter", { index: 5 });
+  await choose("Second chapter", { index: 3 });
+  await choose("Second page", "2");
+  await button(pair, "Next pair").click();
+  const pairImages = pair.getByRole("img");
+  assert.deepEqual(await pairImages.evaluateAll(images => images.map(image => image.alt)), [
+    "Ash & Iron · Colour hardcover, Chapter 6, page 2",
+    "The Blue Orchard, Chapter 4, page 4",
+  ]);
+  const colors = await pairImages.evaluateAll(async images => Promise.all(images.map(async image => {
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    context.drawImage(image, 0, 0);
+    return Array.from(context.getImageData(2, 2, 1, 1).data);
+  })));
+  assert.deepEqual(colors, [[181, 48, 29, 255], [31, 97, 130, 255]]);
+  await button(pair, "Next pair").click();
+  await button(pair, "Next pair").click();
+  assert.equal(await button(pair, "Next pair").isDisabled(), true);
+  await button(pair, "Previous pair").click();
+  await pair.getByText("First page 3 · Second page 5").waitFor();
+  for (const width of [320, 768, 1280]) {
+    await restored.setViewportSize({ width, height: 700 });
+    const positions = () => pairImages.evaluateAll(images => images.map(image => {
+      const rect = image.getBoundingClientRect();
+      return [rect.left, rect.right, rect.top, rect.bottom];
+    }));
+    const [a,b] = await positions();
+    assert.ok(a[1] <= b[0] && a[3] > a[2], "Both editions must be visible side by side.");
+    await pair.getByLabel("Overlay pages").check();
+    const slider = pair.getByRole("slider");
+    await slider.focus();
+    await slider.press("Home");
+    assert.equal(await pairImages.last().evaluate(el => el.style.opacity), "0");
+    await slider.press("ArrowRight");
+    assert.equal(await pairImages.last().evaluate(el => el.style.opacity), "0.05");
+    const [first,second] = await positions();
+    assert.deepEqual(first, second);
+    assert.equal(await pair.evaluate(el => el.scrollWidth <= el.clientWidth), true, "Overflow at " + width);
+    await pair.getByLabel("Overlay pages").uncheck();
+  }
+  await restored.keyboard.press("Escape");
+  await pair.waitFor({state:"hidden"});
+  await restored.waitForFunction(()=>document.activeElement?.textContent === "Compare editions");
+  assert.equal(await history(), beforeComparison);
+  assert.equal(await preferences(restored), expected);
+  console.log("PASS manual edition alignment, page offsets, synchronized turns, blend geometry and keyboard opacity at three widths after transfer.");
   await button(family,"The Blue Orchard").click();
   assert.equal(await restored.locator(".vt-chapter").count(),8);
   await button(restored,"Series details").click();

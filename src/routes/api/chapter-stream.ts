@@ -1,3 +1,4 @@
+import { interleaveHosts } from "@/server/host-scheduler";
 import { createFileRoute } from "@tanstack/react-router";
 import { encodeImageFrame } from "@/lib/stream-frames";
 import { downloadPublicImage } from "@/server/gather.server";
@@ -36,6 +37,7 @@ export const Route = createFileRoute("/api/chapter-stream")({
 
         const stream = new ReadableStream<Uint8Array>({
           start(streamController) {
+            const order = interleaveHosts(urls);
             let cursor = 0;
             let closed = false;
 
@@ -51,9 +53,8 @@ export const Route = createFileRoute("/api/chapter-stream")({
 
             const worker = async () => {
               while (!closed && !controller.signal.aborted) {
-                const index = cursor;
-                cursor += 1;
-                if (index >= urls.length) return;
+                if (cursor >= order.length) return;
+                const index = order[cursor++];
                 const url = urls[index];
                 if (!url) continue;
                 try {

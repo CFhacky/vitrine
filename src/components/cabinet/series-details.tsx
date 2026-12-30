@@ -19,6 +19,7 @@ import {
   type SeriesMetadata,
   type StoryArc,
 } from "@/lib/series-metadata";
+import { EditionComparison } from "./edition-comparison";
 import "./series-details.css";
 
 type Props = {
@@ -551,6 +552,11 @@ export function SeriesDetails({
                 </button>
               );
             })}
+          <EditionComparison
+            current={series}
+            alternatives={siblings.filter((book) => book.shelfId !== series.shelfId)}
+            records={metadata.records}
+          />
         </nav>
       )}
       {saved?.notes && (

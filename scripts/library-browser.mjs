@@ -697,6 +697,56 @@ try {
   await button(restored, "Save volume").click();
   assert.deepEqual((await snapshot(restored)).pages, state.pages);
   console.log("PASS spread placement, undo, save, 483px RTL CBZ seam and hashes, 13-page PDF and lossless split.");
+  await restored.setViewportSize({width:320,height:720});
+  await button(restored, arrange).click();
+  await button(restored, "Insert or replace").click();
+  assert.ok(await restored.locator(".vs-crop").evaluate(el => el.scrollWidth <= el.clientWidth));
+  await restored.getByLabel("Source page").fill("5");
+  await button(restored, "Replace selected").click();
+  await button(restored, "Page 1, replaces 1").waitFor();
+  await button(restored, "Insert or replace").click();
+  await restored.getByLabel("Source page").fill("5");
+  assert.ok(await button(restored, "Insert after").isDisabled());
+  await restored.getByLabel("Source page").fill("4");
+  await button(restored, "Insert after").click();
+  await button(restored, "Page 2, inserted").waitFor();
+  await button(restored, "Undo").click();
+  await button(restored, "Page 2, original 2").waitFor();
+  await button(restored, "Insert or replace").click();
+  await restored.getByLabel("Source page").fill("4");
+  await button(restored, "Insert after").click();
+  await button(restored, "Apply order").click();
+  await restored.getByText("2 chapters · 15 pages (including text)").waitFor();
+  assert.ok(await button(restored,"Add Chapter 3").isDisabled());
+  await button(restored, "Save volume").click();
+  await restored.setViewportSize({width:1280,height:844});
+  await restored.reload();
+  await button(restored, "Studio").click();
+  await button(restored, "Save files").click();
+  await button(restored, "Pack CBZ").click();
+  const [placementCbz] = await Promise.all([
+    restored.waitForEvent("download"),
+    restored.getByRole("link", {name:"Save CBZ"}).click(),
+  ]);
+  await button(restored, "Close save dialog").click();
+  const placementZip = await JSZip.loadAsync(await readFile(await placementCbz.path()));
+  const placed = JSON.parse(await placementZip.file(/manifest\.json$/)[0].async("string"));
+  const placedImages = placed.chapters[0].pages.slice(1);
+  const placedIds = ["1-3-5","1-3-4","1-2-2","1-2-3","1-2-4","1-2-5","1-2-6"];
+  assert.deepEqual(await Promise.all(placedImages.map(async row =>
+    createHash("sha256").update(await placementZip.file(row.file).async("nodebuffer")).digest("hex"))),
+    placedIds.map(id => Buffer.from(beforeStudio.pages.find(row => row.id === id).digest).toString("hex")));
+  await button(restored, "Studio").click();
+  await button(restored, arrange).click();
+  await button(restored, "Restore original").click();
+  await button(restored, "Page 2, inserted").click();
+  await button(restored, "Remove insert").click();
+  await button(restored, "Apply order").click();
+  await restored.getByText("2 chapters · 14 pages (including text)").waitFor();
+  assert.ok(await button(restored,"Add Chapter 3").isEnabled());
+  await button(restored, "Save volume").click();
+  assert.deepEqual((await snapshot(restored)).pages, state.pages);
+  console.log("PASS 320px insert, replace, duplicate guard, undo, reload, 7 CBZ hashes, restore original and remove insert.");
   await button(restored, "Close Studio").click();
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();

@@ -34,19 +34,6 @@ try {
     export const gatherPage = async () => { throw new Error("Offline library test"); };
   `,
   );
-  // Exercise the cancellation boundary deterministically without a language model.
-  await writeFile(
-    join(dir, "ocr.ts"),
-    `
-    export async function recognizePage(current, signal, progress) {
-      progress("Recognizing " + current.id);
-      await new Promise((_,reject)=>signal.addEventListener("abort", ()=>{
-        window.cancellations = (window.cancellations || 0) + 1;
-        reject(signal.reason);
-      }, {once:true}));
-    }
-  `,
-  );
   await build({
     root,
     build: {
@@ -58,7 +45,6 @@ try {
     plugins: [tailwind(), react()],
     resolve: {
       alias: {
-        "@/lib/local-ocr": join(dir, "ocr.ts"),
         "@/lib/gather.functions": join(dir, "source.ts"),
         "@": join(root, "src"),
       },
@@ -69,21 +55,32 @@ try {
     headless: true,
   });
   const errors = [];
+  const assets = new Set();
+  const modelGate = Promise.withResolvers();
+  let modelRequests = 0;
   async function freshCabinet(options = {}) {
-    const page = await browser.newPage({
+    const context = await browser.newContext({
+      offline: true,
+      serviceWorkers: "block",
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
       ...options,
     });
+    const page = await context.newPage();
     page.setDefaultTimeout(10000);
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.route("**/*", (route) => {
+    await context.route("**/*", async (route) => {
       const url = new URL(route.request().url());
       if (
         url.origin !== origin ||
         !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
-      )
+      ) {
+        errors.push("Unexpected URL: " + url.origin + url.pathname);
         return route.abort();
+      }
+      assets.add(url.pathname);
+      // Hold actual model delivery until both cancellation paths run.
+      if (url.pathname.endsWith(".gz") && ++modelRequests <= 2) await modelGate.promise;
       return route.fulfill({
         path: join(
           dir,
@@ -122,6 +119,14 @@ try {
           ctx.font = "18px serif";
           words.forEach((word, index) => ctx.fillText(word, 24 + 60 * index, 94));
           ctx.fillText(id, 24, 230);
+          if (id === "Ash11") {
+            ctx.fillStyle = "#fffef9";
+            ctx.fillRect(0, 0, 240, 360);
+            ctx.fillStyle = "#182835";
+            ctx.font = "bold 34px sans-serif";
+            ctx.fillText("MOON", 50, 85);
+            ctx.fillText("VALLEY", 50, 163);
+          }
           const blob = await new Promise((resolve) => canvas.toBlob(resolve));
           const digest = Array.from(
             new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())),
@@ -183,14 +188,23 @@ try {
   await query.waitFor();
   assert(await query.evaluate((el) => el === document.activeElement));
   await panel.getByText("17 pages indexed").waitFor();
-  await button(panel, "Recognize this page").click();
-  await panel.getByText(/Recognizing .*11/).waitFor();
+  async function startRecognition() {
+    const model = p
+      .context()
+      .waitForEvent("request", {
+        predicate: (request) => request.url().includes(".gz"),
+        timeout: 15000,
+      });
+    await button(panel, "Recognize this page").click();
+    await model;
+  }
+  await startRecognition();
   await button(panel, "Cancel recognition").click();
   await panel.getByText("Recognition cancelled.").waitFor();
-  await button(panel, "Recognize this page").click();
+  await startRecognition();
   await p.keyboard.press("Escape");
   await panel.waitFor({ state: "hidden" });
-  await p.waitForFunction(() => window.cancellations === 2);
+  modelGate.resolve();
   await p.waitForFunction(
     () => document.activeElement?.getAttribute("aria-label") === "Search page text",
   );
@@ -242,9 +256,78 @@ try {
     .filter({ hasText: /Ash.*Chapter 1/ })
     .waitFor();
   assert.match(await p.locator(".vr output").textContent(), /^2/);
+  // Re-reading chapter one after a later visit. Future tags, even ones
+  // deliberately marked seen, must not contribute to subject counts.
+  await p.evaluate(() => {
+    const progress = JSON.parse(localStorage.getItem("vitrine-progress"));
+    progress.seen = ["Ash11", "Ash12", "Ash24", "Orchard23"];
+    localStorage.setItem("vitrine-progress", JSON.stringify(progress));
+    const note = (id, tags, text) => ({
+      id,
+      tags,
+      text,
+      series: "Former",
+      chapter: "Old",
+      page: 1,
+      changed: "",
+    });
+    localStorage.setItem(
+      "vitrine-notebook-v1",
+      JSON.stringify([
+        note("Ash24", ["Tower", "Future"], "The ending"),
+        note("Orchard23", ["Other"], "Another series"),
+        note("Ash12", ["Tower", "Sky"], "Clouds"),
+        note("Ash11", ["tower"], "The beginning"),
+        note("missing", ["Lost"], "Unplaced"),
+      ]),
+    );
+  });
+  await p.setViewportSize({ width: 320, height: 700 });
+  await search.click();
+  await panel.getByLabel("Only pages read in this series through here").check();
+  await query.fill("blue");
+  assert.equal(await hits.count(), 1);
+  await query.fill("red fox");
+  assert.equal(await hits.count(), 0);
+  await query.clear();
+  await panel.getByText("Notebook subjects", { exact: true }).click();
+  await panel.getByText("2 subjects", { exact: true }).waitFor();
+  assert.doesNotMatch(
+    await panel.textContent(),
+    /Future|Other|ending|Another series|Lost|Unplaced/,
+  );
+  await panel.getByLabel("Find a subject").fill("tOw");
+  await panel.getByText("1 subject", { exact: true }).waitFor();
+  await panel.getByText("tower · 2 notes", { exact: true }).click();
+  assert.equal(await panel.getByText("The beginning").isVisible(), false);
+  await panel.getByText("Show note 1", { exact: true }).click();
+  await panel.getByText("The beginning").waitFor();
+  assert.equal(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
+  await button(panel, "Go to Chapter 1 · p. 1").click();
+  await panel.waitFor({ state: "hidden" });
+  assert.match(await p.locator(".vr output").textContent(), /^1/);
+  console.log(
+    "PASS scoped page search, read-through notebook subjects, hidden notes and jumps without later or unrelated tags.",
+  );
+  await search.click();
+  await button(panel, "Recognize this page").click();
+  await panel.getByText("This page · OCR").waitFor({ timeout: 30000 });
+  await query.fill("moon valley");
+  assert.equal(await hits.count(), 1);
+  assert.equal(await panel.locator("mark").textContent(), "MOON VALLEY");
+  await panel.getByRole("button", { name: /Preview highlights on Ash/ }).click();
+  assert.equal(await panel.locator(".vt-search-image span").count(), 2);
+  assert.equal(modelRequests, 3);
+  assert([...assets].some((path) => path.includes("wasm")));
+  await p.reload();
+  await button(p, "Resume").click();
+  await search.click();
+  await query.fill("moon valley");
+  assert.equal(await hits.count(), 1);
+  assert.equal(modelRequests, 3);
   assert.deepEqual(errors, []);
   console.log(
-    "PASS offline PDF/OCR search, stale exclusion, pagination, aligned highlights, keyboard focus, cross-series navigation and mocked OCR cancellation.",
+    "PASS offline PDF/OCR search, stale exclusion, pagination, aligned highlights, keyboard focus, cross-series navigation and real OCR cancellation, retry and reload.",
   );
 } finally {
   try {

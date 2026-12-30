@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
+import { partialChapterRestart } from "./queue-restart.mjs";
 
 const origin = "https://vitrine.test/";
 const entry = fileURLToPath(new URL("queue-fixture.tsx", import.meta.url)).replaceAll("\\", "/");
@@ -32,7 +33,7 @@ const [{ output }] = await build({
             return {
               pageUrl: url, host: "example.org", siteName: "Test", credit: "",
               title: "Ash Chapter " + url.split("-").pop().replace("/", ""),
-              images: [{ url: url + "page.png", alt: "Page 1", kind: "page" }],
+              images: window.inventory?.[url] ?? [{ url: url + "page.png", alt: "Page 1", kind: "page" }],
               follow,
             };
           }
@@ -46,6 +47,13 @@ const [{ output }] = await build({
     rollupOptions: { output: { exports: "named" } },
   },
 });
+
+async function submit(tab, row) {
+  await tab.locator("#page-url").fill(row.url);
+  await tab.locator("#from-chapter").fill(row.from);
+  await tab.locator("#to-chapter").fill(row.to);
+  await tab.locator("#vt-import form button[type=submit]").click();
+}
 
 const chapter = (n) => "https://example.org/comic/ash-chapter-" + n + "/";
 const job = (from, to = from) => ({ url: chapter(from), from: String(from), to: String(to) });
@@ -79,12 +87,6 @@ try {
     await tab.addScriptTag({ content: output.find((item) => item.type === "chunk").code });
     await tab.locator("#page-url").waitFor();
     return tab;
-  }
-  async function submit(tab, row) {
-    await tab.locator("#page-url").fill(row.url);
-    await tab.locator("#from-chapter").fill(row.from);
-    await tab.locator("#to-chapter").fill(row.to);
-    await tab.locator("#vt-import form button[type=submit]").click();
   }
   const rows = (tab) => tab.evaluate(() => JSON.parse(localStorage.getItem("vitrine-waiting-v1")));
   async function waitForRow(tab, row) {
@@ -220,3 +222,9 @@ try {
   gate.resolve();
   await browser.close();
 }
+
+await partialChapterRestart(
+  output.find((item) => item.type === "chunk").code,
+  [job(1), job(2)],
+  submit,
+);

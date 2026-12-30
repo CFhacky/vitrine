@@ -245,6 +245,23 @@ try {
   );
   await p.reload();
   await expand();
+  await p.setViewportSize({width:320,height:720});
+  await click("Review seams");
+  await p.getByText("Colour break",{exact:true}).waitFor();
+  await p.getByText(/119 of 255.*100% of columns/).waitFor();
+  const preview = p.getByLabel("Seam image",{exact:true}).locator("canvas");
+  assert.deepEqual(await preview.evaluate(canvas => {
+    const ctx = canvas.getContext("2d");
+    return [99,100].map(y => Array.from(ctx.getImageData(0,y,1,1).data));
+  }),[[17,51,68,255],[136,68,0,255]]);
+  await p.getByLabel("Show at actual size").check();
+  assert.equal(await preview.evaluate(canvas => canvas.getBoundingClientRect().width),500);
+  assert.ok(await p.locator(".vs-window").evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await click("Close review");
+  await p.setViewportSize({width:1280,height:844});
+  await checkOriginals();
+  assert.deepEqual(await prefs(),before);
+  console.log("PASS mobile seam comparison, 1:1 pixel preview, mismatch warning and cancellation.");
   // Abort after the replacement write succeeds but before commit. At this
   // point both original deletes have already executed in the transaction.
   await p.evaluate(() => {
@@ -273,7 +290,8 @@ try {
   console.log(
     "PASS injected stitch abort retained all four IDs, image bytes, cover, notes and progress across restart.",
   );
-  await click("Stitch 1 split pages");
+  await click("Review seams");
+  await click("Stitch this pair");
   await click("Undo");
   await thumbs.nth(3).waitFor();
   await checkOriginals();

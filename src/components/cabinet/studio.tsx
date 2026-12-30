@@ -5,7 +5,7 @@ import { pieceObjectUrl, useCabinet } from "@/lib/cabinet-store";
 import { pageIndex } from "@/lib/page-targets";
 import type { Series } from "@/lib/library";
 import {
-  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, relinkVolumeChapter, setPageOrder, STUDIO_KEY, type StudioChapter, type Volume,
+  addChapters, borrowedPages, moveChapter, newVolume, readVolumes, resolveVolume, relinkVolumeChapter, setPageOrder, STUDIO_KEY, type StudioChapter, type Volume,
 } from "@/lib/studio";
 import { Button } from "./button";
 import { ExportHistory } from "./export-history";
@@ -38,6 +38,9 @@ export function Studio({series, busy, onPdf, onSave}: {
   const { rows, pages, missing, conflicts, chapters, updated: project, changes } =
     resolveVolume(working, active, visibleId);
   const selected = new Set(project.items.map(i => i.key));
+  const reserved = borrowedPages(project);
+  const available = active?.chapters.filter(ch => !selected.has(ch.key)) ?? [];
+  const inUse = new Set(available.filter(ch => reserved.size && ch.pieces.some(p => reserved.has(p.id))).map(ch=>ch.key));
   const matching = active?.chapters.filter(ch => ch.label.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
   const front = Number(!!project.matter?.front.trim());
   const extra = front + Number(!!project.matter?.back.trim());
@@ -150,7 +153,7 @@ export function Studio({series, busy, onPdf, onSave}: {
           <section>
             <div className="vs-line">
               <h3>Chapters</h3>
-              <button type="button" disabled={!matching.some(c => !selected.has(c.key))}
+              <button type="button" disabled={!matching.some(c => !selected.has(c.key) && !inUse.has(c.key))}
                 onClick={() => edit(addChapters(project, matching))}>Add {filter.trim() ? "matches" : "all"}</button>
             </div>
             <input type="search" placeholder="Find a chapter" aria-label="Find a chapter" value={filter}
@@ -158,9 +161,9 @@ export function Studio({series, busy, onPdf, onSave}: {
             <div className="vs-list">
               {!matching.length && <p>{series.length ? "No matching chapters." : "Import a series to get started."}</p>}
               {matching.map(ch => <button className="vs-source" key={ch.key} aria-label={"Add " + ch.label}
-                disabled={selected.has(ch.key)} onClick={()=>edit(addChapters(project,[ch]))}>
+                disabled={selected.has(ch.key) || inUse.has(ch.key)} onClick={()=>edit(addChapters(project,[ch]))}>
                 {selected.has(ch.key) ? <Check size={17}/> : <Plus size={17}/>}
-                <span>{ch.label}</span><small>{ch.pieces.length} pp.</small>
+                <span>{ch.label}</span><small>{inUse.has(ch.key) ? "Pages in use" : ch.pieces.length + " pp."}</small>
               </button>)}
             </div>
           </section>
@@ -188,14 +191,15 @@ export function Studio({series, busy, onPdf, onSave}: {
                       <option value="">Keep missing</option>
                       {active.chapters.map((candidate,i) =>
                         <option key={candidate.key} value={candidate.key}
-                          disabled={candidate.key !== item.key && selected.has(candidate.key)}>
+                          disabled={inUse.has(candidate.key) || (candidate.key !== item.key && selected.has(candidate.key))}>
                           {i+1}. {candidate.label} · {candidate.pieces.length} pages
                         </option>)}
                     </select>}
-                    {chapter && item.pageOrder && <small>{item.crops || item.rotations || item.spreads ? "Edited pages" : "Custom order"}</small>}
+                    {chapter && item.pageOrder && <small>{item.crops || item.rotations || item.spreads || item.placements ? "Edited pages" : "Custom order"}</small>}
                   </div>
-                  {source && <ContactSheet source={source} chapter={chapter}
-                    apply={(ids, rotations, crops, pairs) => edit(setPageOrder(project, source, ids, rotations, crops, pairs))} />}
+                  {source && <ContactSheet source={source} chapter={chapter} available={available} project={project}
+                    apply={(ids, rotations, crops, pairs, placements, library) =>
+                      edit(setPageOrder(project, source, ids, rotations, crops, pairs, placements, library))} />}
                   <button disabled={!index} aria-label={"Move " + item.label + " up"}
                     onClick={() => edit(moveChapter(project,index,-1))}><ArrowUp size={17}/></button>
                   <button disabled={index === rows.length-1} aria-label={"Move " + item.label + " down"}

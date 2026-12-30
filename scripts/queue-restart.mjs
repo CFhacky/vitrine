@@ -1,0 +1,241 @@
+// A real local HTTP response stalls in the middle of a frame after the first
+// durable batch. Kill the owner renderer, then restart with the same test profile.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium } from "playwright";
+
+export async function partialChapterRestart(bundle, queue, submit) {
+  for (const drift of [null, "truncated", "reordered"]) await restart(bundle, queue, submit, drift);
+}
+
+async function restart(bundle, queue, submit, drift) {
+  const inventory = Object.fromEntries(
+    queue.map(({ url }, i) => [
+      url,
+      Array.from({ length: i ? 2 : 14 }, (_, j) => ({
+        url: url + "page-" + (j + 1) + ".png",
+        alt: "Page " + (j + 1),
+        kind: "page",
+      })),
+    ]),
+  );
+  const [first, second] = Object.values(inventory).map((images) => images.map(({ url }) => url));
+  const all = [...first, ...second];
+  const bytes = new Map();
+  const errors = [];
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    if (request.url === "/") {
+      response.writeHead(200, { "Content-Type": "text/html" });
+      response.end('<!doctype html><div id="root"></div>');
+      return;
+    }
+    if (request.url !== "/api/chapter-stream" || request.method !== "POST") {
+      response.writeHead(404).end();
+      return;
+    }
+    try {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const { urls } = JSON.parse(body);
+      requests.push(urls);
+      response.writeHead(200, { "Content-Type": "application/octet-stream" });
+      const frames = urls.map((url, index) => {
+        const data = bytes.get(url);
+        const header = Buffer.from(
+          JSON.stringify({ index, url, mime: "image/png", byteLength: data.length }),
+        );
+        const size = Buffer.alloc(4);
+        size.writeUInt32BE(header.length);
+        return Buffer.concat([size, header, data]);
+      });
+      if (requests.length === 1) {
+        // Non-contiguous, out of order. Half a frame must never become a saved image.
+        for (const i of delivery) response.write(frames[i]);
+        response.write(frames[3].subarray(0, frames[3].length / 2));
+      } else response.end(Buffer.concat(frames));
+    } catch (error) {
+      errors.push(error.message);
+      response.destroy();
+    }
+  });
+  const delivery = [12, 7, 2, 0, 1, 13, 5, 8, 9, 4];
+  const committed = delivery.map((i) => first[i]).sort();
+  const profile = await mkdtemp(join(tmpdir(), "vitrine-queue-"));
+  let context;
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const origin = "http://127.0.0.1:" + server.address().port;
+    async function launch() {
+      context = await chromium.launchPersistentContext(profile, {
+        channel: process.env.VITRINE_BROWSER || "chrome",
+        serviceWorkers: "block",
+      });
+      context.setDefaultTimeout(15000);
+      await context.route("**/*", (route) =>
+        new URL(route.request().url()).origin === origin ? route.continue() : route.abort(),
+      );
+      await context.addInitScript((images) => {
+        window.inventory = images;
+        window.discover = async () => Object.keys(images);
+      }, inventory);
+    }
+    async function open(reopening = false) {
+      const tab = await context.newPage();
+      tab.on("pageerror", (error) => errors.push(error.message));
+      await tab.goto(origin);
+      await tab.addScriptTag({ content: bundle });
+      if (reopening) await tab.getByRole("button", { name: "Add titles" }).click();
+      await tab.locator("#page-url").waitFor();
+      return tab;
+    }
+    const stored = (tab) =>
+      tab.evaluate(async () => {
+        const { pages, issues } = await window.vitrine.readRawCabinet();
+        const { jobs, quarantine } = await window.vitrine.readImportArchive();
+        const saved = await Promise.all(
+          pages.map(async ({ id, imageUrl, sourceDigest, blob, order }) => ({
+            id,
+            imageUrl,
+            sourceDigest,
+            order,
+            hash: [
+              ...new Uint8Array(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer())),
+            ]
+              .map((b) => b.toString(16).padStart(2, "0"))
+              .join(""),
+          })),
+        );
+        return {
+          saved: saved.sort((a, b) => a.order - b.order),
+          jobs,
+          quarantine,
+          issues,
+          rows: JSON.parse(localStorage.getItem("vitrine-waiting-v1")),
+        };
+      });
+    await launch();
+    const owner = await open();
+    const peer = await open();
+    const samples = await peer.evaluate((count) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 880;
+      canvas.height = 1300;
+      const ctx = canvas.getContext("2d");
+      return Array.from({ length: count }, (_, i) => {
+        ctx.fillStyle = "rgb(" + (20 + i * 10) + ",70,75)";
+        ctx.fillRect(0, 0, 880, 1300);
+        return canvas.toDataURL().split(",")[1];
+      });
+    }, all.length);
+    all.forEach((url, i) => bytes.set(url, Buffer.from(samples[i], "base64")));
+    await submit(owner, queue[0]);
+    // Poll in-page so a pending IDB promise cannot count as a truthy predicate.
+    await peer.evaluate(async (count) => {
+      const deadline = performance.now() + 15000;
+      while ((await window.vitrine.readRawCabinet()).pages.length !== count) {
+        if (performance.now() >= deadline) throw Error("No durable first batch");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }, committed.length);
+    await submit(peer, queue[1]);
+    await peer.waitForFunction(
+      () => JSON.parse(localStorage.getItem("vitrine-waiting-v1")).length === 2,
+    );
+    const before = await stored(peer);
+    assert.deepEqual(before.rows, queue);
+    assert.deepEqual(before.saved.map((p) => p.imageUrl).sort(), committed);
+    assert.equal(before.jobs[0].state, "pending");
+    assert.deepEqual(before.jobs[0].expected, first);
+    assert.deepEqual(requests, [first]);
+    const session = await context.newCDPSession(owner);
+    const crashed = owner.waitForEvent("crash");
+    void session.send("Page.crash").catch(() => {});
+    await crashed;
+    await context.close();
+    await launch();
+    const a = await open(true),
+      b = await open(true);
+    assert.deepEqual(await stored(a), before);
+    if (drift)
+      await Promise.all(
+        [a, b].map((tab) =>
+          tab.evaluate(
+            ({ url, drift }) => {
+              const images = window.inventory[url];
+              if (drift === "truncated") images.shift();
+              else images.reverse();
+            },
+            { url: queue[0].url, drift },
+          ),
+        ),
+      );
+    const resume = (tab) => tab.getByRole("button", { name: "Resume queue", exact: true });
+    await Promise.all([resume(a).waitFor(), resume(b).waitFor()]);
+    await Promise.all([a, b].map((tab) => resume(tab).evaluate((button) => button.click())));
+    await a.waitForFunction(() => localStorage.getItem("vitrine-waiting-v1") === "[]");
+    const gaps = first.filter((url) => !committed.includes(url));
+    if (drift) {
+      const stopped = await stored(b);
+      assert.deepEqual(requests, [first, second]);
+      assert.equal(stopped.jobs[0].state, "incomplete");
+      assert.deepEqual(stopped.jobs[0].expected, first);
+      assert.deepEqual(stopped.jobs[0].missing, gaps);
+      assert.deepEqual(
+        stopped.saved.filter((p) => first.includes(p.imageUrl)),
+        before.saved,
+      );
+      // This new tab discovers the original inventory again. Recover via the journal,
+      // with no queue recreation and no repeated downloads of committed pages.
+      const retry = await open(true);
+      const incomplete = retry.getByRole("region", { name: "Incomplete imports" });
+      await incomplete.getByText(/Source inventory or page order changed/).waitFor();
+      await incomplete.getByRole("button", { name: "Retry", exact: true }).click();
+      await retry.evaluate(async () => {
+        const deadline = performance.now() + 15000;
+        while ((await window.vitrine.readImportArchive()).jobs[0]?.state !== "complete") {
+          if (performance.now() >= deadline) throw Error("Retry did not complete");
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      });
+      await incomplete.waitFor({ state: "hidden" });
+    }
+    const after = await stored(b);
+    assert.deepEqual(requests, drift ? [first, second, gaps] : [first, gaps, second]);
+    assert.deepEqual(
+      after.saved.map((p) => p.imageUrl),
+      all,
+    );
+    assert.deepEqual(
+      after.saved.filter((p) => committed.includes(p.imageUrl)),
+      before.saved,
+    );
+    for (const { hash, sourceDigest, imageUrl } of after.saved) {
+      assert.equal(hash, sourceDigest);
+      assert.equal(hash, createHash("sha256").update(bytes.get(imageUrl)).digest("hex"));
+    }
+    assert.deepEqual(
+      after.jobs.map((j) => [j.url, j.state, j.expected, j.missing]),
+      queue.map(({ url }, i) => [url, "complete", i ? second : first, []]),
+    );
+    assert.deepEqual([...errors, ...after.issues, ...after.quarantine], []);
+    console.log(
+      drift
+        ? "PASS " +
+            drift +
+            " inventory refused with original positions and 4 gaps retained, Retry finished against the original source."
+        : "PASS renderer crash mid-frame and Chromium restart: 10 committed pages retained, competing resumes retrieved only 4 gaps and 2 queued pages, all 16 hashes and positions verified.",
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await context?.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 4 });
+  }
+}

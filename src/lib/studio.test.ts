@@ -201,3 +201,40 @@ test("spread pairs must be adjacent, directed and disjoint before restore or sav
   }
   assert.throws(() => setPageOrder(custom, original, ["a","b","c"], undefined, undefined, [["a","c","rtl"]]));
 });
+
+test("insert and replacement retain original anchors, survive restore and block missing donors", async () => {
+  const { placementLibrary } = await import("./volume-placements.ts");
+  const donor = chapter("14", 2);
+  const library = placementLibrary([donor],series.shelfId);
+  const candidate = setPageOrder(draft,original,["14-0","14-1","b","c"],undefined,undefined,undefined,
+    [["14-0","a"],["14-1",null]],library);
+  const [saved] = readVolumes(JSON.stringify([{...candidate,id:"v"}]));
+  assert.equal(saved.items[0].anchor, "a");
+  const complete = { ...series, chapters:[...withPages(original).chapters,donor] };
+  const result = resolveVolume(saved,complete);
+  assert.deepEqual(result.chapters[0].pieces.map(piece => piece.id),["14-0","14-1","b","c"]);
+  assert.deepEqual(result.rows.map(row => row.page),[1,5,8]);
+  assert.deepEqual(addChapters(saved,[donor]),saved);
+  assert.deepEqual(setPageOrder(saved,original,["a","b","c"]).items,draft.items);
+  assert.deepEqual(original.pieces.map(piece=>piece.id),["a","b","c"]);
+  assert.deepEqual(donor.pieces.map(piece=>piece.id),["14-0","14-1"]);
+  for (const altered of [[], [{...donor,shelfId:"other"}], [donor,donor], [chapter("14",1)]]) {
+    const missing = resolveVolume(saved,{...series,chapters:[...withPages(original).chapters,...altered]});
+    assert.equal(missing.conflicts,1);
+    assert.deepEqual(missing.chapters,[]);
+  }
+  const newSource = {...complete,chapters:[placed(["a","b","c","x"]), ...complete.chapters.slice(1)]};
+  assert.deepEqual(resolveVolume(saved,newSource).chapters,[]);
+});
+
+test("placement targets and borrowed IDs must be unique, disjoint and known", async () => {
+  const { validateBackupPreferences } = await import("./backup-preferences.ts");
+  for (const placements of [null, {}, [], [null], [["c"]], [["c","a"]], [["c",""]], [["c",0]],
+    [["c","x"],["a","x"]], [["a",null],["a","x"]], [["x",null]], [["a",null],["b",null],["c",null]]]) {
+    const item = { ...custom.items[0], placements };
+    const raw = JSON.stringify([{ ...custom, id:"v", items:[item] }]);
+    assert.throws(() => readVolumes(raw));
+    assert.throws(() => validateBackupPreferences({ "vitrine-studio-v1": raw }));
+  }
+  assert.throws(() => setPageOrder(custom,original,["a","b","x"],undefined,undefined,undefined,[["x","c"]]));
+});

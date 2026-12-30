@@ -8,6 +8,7 @@ import type { StudioChapter } from "@/lib/studio";
 import { renderSpread, spreadLookup } from "@/lib/volume-spreads";
 import { createMatterPage, MATTER_WIDTH, MATTER_HEIGHT, type Matter } from "@/lib/volume-matter";
 import { editedStill } from "@/lib/page-rotation";
+import { SeamReview } from "./seam-review";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
 import { ReadView } from "./reader";
@@ -200,14 +201,14 @@ function isChapterImage(image: GatheredImage): boolean {
   return !/ko-fi|cup-border|\/cropped-|favicon|gravatar/.test(text);
 }
 
-async function pullImage(remote: string, referer?: string): Promise<{ bytes: Uint8Array; mime: string }> {
+async function pullImage(remote: string, referer: string, signal: AbortSignal): Promise<{ bytes: Uint8Array; mime: string }> {
   let last = "Could not keep that picture.";
   const query = referer
     ? `/api/image?url=${encodeURIComponent(remote)}&ref=${encodeURIComponent(referer)}`
     : `/api/image?url=${encodeURIComponent(remote)}`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const response = await fetch(appPath(query));
+      const response = await fetch(appPath(query), { signal });
       if (response.ok) {
         const headerMime = (response.headers.get("content-type") || "image/jpeg").split(";")[0]?.trim() || "image/jpeg";
         const bytes = new Uint8Array(await response.arrayBuffer());
@@ -222,6 +223,7 @@ async function pullImage(remote: string, referer?: string): Promise<{ bytes: Uin
       }
       if (response.status >= 400 && response.status < 429 && response.status !== 408) break;
     } catch {
+      signal.throwIfAborted();
       last = "Network error while fetching picture.";
     }
     if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
@@ -685,9 +687,12 @@ function ReadyCabinet() {
       !dismissedRef.current.has(image.url) && !existingImageUrls.has(image.url));
     job.label = label;
     const expected = inventory.map(image => image.url);
-    // A truncated rediscovery must not erase an outstanding gap.
-    if (job.expected.some(url => !existingImageUrls.has(url) && !positions.has(url))) {
-      throw new Error("Source inventory changed. Recheck missing pages before importing this revision.");
+    // An interrupted import can have committed pages that the journal still
+    // marks as missing. Never mix them with a different source revision.
+    if (job.expected.length && (job.expected.length !== expected.length ||
+        job.expected.some((url, index) => url !== expected[index]))) {
+      job.missing = job.expected.filter(url => !existingImageUrls.has(url));
+      throw new Error("Source inventory or page order changed. Retry when the original pages are available.");
     }
     job.expected = expected;
     job.missing = expected.filter(url => !existingImageUrls.has(url));
@@ -907,7 +912,7 @@ function ReadyCabinet() {
             const image = candidates[index];
             if (!image) continue;
             try {
-              const got = await pullImage(image.url, page.pageUrl);
+              const got = await pullImage(image.url, page.pageUrl, signal);
               received += 1;
               setRowProgress(received);
               enqueueFrame(index, image, got.bytes, got.mime);
@@ -1669,10 +1674,10 @@ function ReadyCabinet() {
       for (const [topIdx, bottomIdx] of pairs) {
         const top = pieces[topIdx];
         const bottom = pieces[bottomIdx];
-        if (!top || !bottom) continue;
+        if (!top || !bottom) throw Error("Pages changed. Reopen this chapter.");
         const topBlob = pieceBlob(top.id);
         const bottomBlob = pieceBlob(bottom.id);
-        if (!topBlob || !bottomBlob) continue;
+        if (!topBlob || !bottomBlob) throw Error("An original is unavailable. Repair this chapter.");
         const stitched = await stitchPairBlob(topBlob, bottomBlob);
         undoRows.push({ piece: top, blob: topBlob }, { piece: bottom, blob: bottomBlob });
         removeIds.push(top.id, bottom.id);
@@ -2676,14 +2681,19 @@ function ReadyCabinet() {
                                     const splitPairs = detectSplitPairs(expandedPieces);
                                     if (!splitPairs.length) return null;
                                     return (
-                                      <Button
-                                        tone="quiet"
-                                        disabled={stitching}
-                                        onClick={() => void stitchChapterSplits(expandedPieces, splitPairs)}
-                                      >
-                                        <Scissors className="size-4" />
-                                        {stitching ? "Stitching…" : `Stitch ${splitPairs.length} split pages`}
-                                      </Button>
+                                      <>
+                                        <SeamReview pieces={expandedPieces} pairs={splitPairs}
+                                          disabled={stitching || importing}
+                                          stitch={pair => void stitchChapterSplits(expandedPieces, [pair])} />
+                                        <Button
+                                          tone="quiet"
+                                          disabled={stitching || importing}
+                                          onClick={() => void stitchChapterSplits(expandedPieces, splitPairs)}
+                                        >
+                                          <Scissors className="size-4" />
+                                          {stitching ? "Stitching…" : `Stitch ${splitPairs.length} split pages`}
+                                        </Button>
+                                      </>
                                     );
                                   })()}
                                   <Button

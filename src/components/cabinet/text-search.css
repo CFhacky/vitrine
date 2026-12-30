@@ -27,3 +27,33 @@
   outline: 2px solid #ffdb46;
   box-shadow: 0 0 0 3px #161115;
 }
+.vt-search-scope {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-height: 44px;
+}
+.vn-sheet .vt-search-scope input {
+  padding: 0;
+  display: inline;
+  width: 1.2rem;
+  height: 1.2rem;
+  flex: none;
+  margin: 0;
+  accent-color: var(--color-brass);
+}
+.vt-subjects {
+  border-top: 1px solid var(--color-line);
+}
+.vt-subjects summary {
+  padding-block: 0.75rem;
+  cursor: pointer;
+  color: var(--color-brass);
+}
+.vt-subjects ol {
+  padding-left: 1rem;
+}
+.vt-subjects p {
+  white-space: pre-wrap;
+  margin-bottom: 0.5rem;
+}

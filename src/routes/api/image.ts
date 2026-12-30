@@ -10,7 +10,7 @@ export const Route = createFileRoute("/api/image")({
         const ref = params.get("ref") || undefined;
         if (!raw) return Response.json({ error: "Missing picture address." }, { status: 400 });
         try {
-          const image = await downloadPublicImage(raw, ref);
+          const image = await downloadPublicImage(raw, ref, request.signal);
           return new Response(new Uint8Array(image.body), {
             status: 200,
             headers: {

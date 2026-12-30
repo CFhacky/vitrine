@@ -5,6 +5,10 @@ import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabin
 import { buildLibrary } from "@/lib/library";
 import { recognizePage } from "@/lib/local-ocr";
 import { indexPageText, pageMatcher } from "@/lib/page-text-search";
+import { readThrough } from "@/lib/notebook-subjects";
+import { readProgress } from "@/lib/progress";
+import { pageIndex } from "@/lib/page-targets";
+import { NotebookSubjects } from "./notebook-subjects";
 import "./text-search.css";
 
 type Props = { current: Piece; onJump: (id: string) => void };
@@ -15,6 +19,8 @@ function SearchPanel({ current, onJump }: Props) {
   const [query, setQuery] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
   const [limit, setLimit] = useState(batch);
+  const [throughOnly, setThroughOnly] = useState(false);
+  const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const active = useRef<AbortController | null>(null);
@@ -22,11 +28,26 @@ function SearchPanel({ current, onJump }: Props) {
 
   // Build only while the dialog is open. Use the same chapter and page
   // ordering as the notebook so opening a result lands at its citation.
+  const library = useMemo(
+    () => buildLibrary(pieces, shelves, new Set(), UNSORTED_ID),
+    [pieces, shelves],
+  );
+  const visibleId = useMemo(() => pageIndex(pieces), [pieces]);
+  const allowed = useMemo(
+    () =>
+      readThrough(
+        library.find((series) => series.shelfId === current.shelfId),
+        current.id,
+        new Set(readProgress().seen),
+      ),
+    [library, current.id, current.shelfId],
+  );
   const pages = useMemo(() => {
     const visible = new Map(pieces.map((piece) => [piece.id, piece]));
-    return buildLibrary(pieces, shelves, new Set(), UNSORTED_ID).flatMap((series) =>
+    return library.flatMap((series) =>
       series.chapters.flatMap((chapter) =>
         chapter.pieces.flatMap(({ id }, i) => {
+          if (throughOnly && !allowed.has(id)) return [];
           const piece = visible.get(id);
           const index = piece && indexPageText(piece);
           if (!index) return [];
@@ -34,7 +55,7 @@ function SearchPanel({ current, onJump }: Props) {
         }),
       ),
     );
-  }, [pieces, shelves]);
+  }, [pieces, library, throughOnly, allowed]);
   const source = pages.find((page) => page.id === current.id)?.index.source;
   const results = useMemo(() => {
     const find = pageMatcher(query);
@@ -88,6 +109,18 @@ function SearchPanel({ current, onJump }: Props) {
           }}
         />
       </label>
+      <label className="vt-search-scope">
+        <input
+          type="checkbox"
+          checked={throughOnly}
+          onChange={(event) => {
+            setThroughOnly(event.target.checked);
+            setPreview(null);
+            setLimit(batch);
+          }}
+        />
+        Only pages read in this series through here
+      </label>
       <div className="vn-row">
         <span>{source ? "This page · " + source.toUpperCase() : "No text on this page"}</span>
         {busy ? (
@@ -118,6 +151,18 @@ function SearchPanel({ current, onJump }: Props) {
           {pages.length} {pages.length === 1 ? "page" : "pages"} indexed
         </p>
       </div>
+      {!results && (
+        <details className="vt-subjects" onToggle={(e) => setShowSubjects(e.currentTarget.open)}>
+          <summary>Notebook subjects</summary>
+          <p>
+            Only tags from this page and earlier pages marked read in this series. Open notes
+            individually to see your own text.
+          </p>
+          {showSubjects && (
+            <NotebookSubjects allowed={allowed} visibleId={visibleId} onJump={onJump} />
+          )}
+        </details>
+      )}
       {results && (
         <ol aria-label="Search results">
           {results.slice(0, limit).map(({ id, label, source, hit }) => {

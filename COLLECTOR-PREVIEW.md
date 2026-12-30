@@ -103,3 +103,11 @@ In the reader choose **Search page text**. New PDF imports can supply searchable
 Recognition is approximate. Check quotations against the page. Text, including potentially hidden PDF content, stays with the private cabinet and travels in backups. OCR accepts images up to 48 megapixels, reducing them to at most 8 megapixels and 3,000 pixels per side. Search retains up to 5,000 regions per page and 512 characters per region.
 
 In Studio's contact sheet, join adjacent pages horizontally and choose reading direction. The output uses one page for the pair. Split the pair to return to separate pages. The original images stay unchanged.
+
+## Compare and review
+
+Open linked editions from series details to align two chapters manually. Compare side by side or adjust the opacity of an overlay. Turning pages here does not advance your reading progress. In **Search page text**, clear the query to browse **Notebook subjects** by tag. Read-through scope includes the current page and visited earlier pages in this series. Library-wide search may reveal later content.
+
+Use **Review seams** before stitching to inspect adjacent edges at full resolution. Uniform margins can be inconclusive. In Studio, insert or replace pages from another chapter of the same series. Keep donor pages in the library and resolve missing placements before exporting.
+
+If a source changes its page count or ordering during recovery, Vitrine keeps the recorded inventory. Choose Retry when the original returns. A busy host may temporarily pause imports. Allow time before retrying.

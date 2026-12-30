@@ -1,3 +1,5 @@
+import { checkJoin, readPanel } from "./seam-review.ts";
+
 export type SizedPage = { width: number; height: number };
 
 /**
@@ -28,11 +30,14 @@ export async function stitchPairBlob(
   topBlob: Blob,
   bottomBlob: Blob,
 ): Promise<{ blob: Blob; mime: string; width: number; height: number }> {
-  const [top, bottom] = await Promise.all([createImageBitmap(topBlob), createImageBitmap(bottomBlob)]);
+  const top = await readPanel(topBlob);
+  let bottom: ImageBitmap | undefined;
+  const canvas = document.createElement("canvas");
   try {
+    bottom = await readPanel(bottomBlob);
+    checkJoin(top,bottom);
     const width = Math.max(top.width, bottom.width);
     const height = top.height + bottom.height;
-    const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
@@ -46,6 +51,7 @@ export async function stitchPairBlob(
     return { blob: jpg, mime: "image/jpeg", width, height };
   } finally {
     top.close();
-    bottom.close();
+    bottom?.close();
+    canvas.width = canvas.height = 0;
   }
 }

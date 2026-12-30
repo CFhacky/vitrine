@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { hostScheduler } from "./host-scheduler.ts";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import http from "node:http";
 import https from "node:https";
@@ -5,6 +7,7 @@ import { lookup } from "node:dns/promises";
 import type { LookupOptions } from "node:dns";
 import { BlockList, isIP } from "node:net";
 
+const schedule = hostScheduler();
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -213,9 +216,9 @@ export async function fetchPublic(
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (options.signal?.aborted) throw new Error("Request aborted.");
       try {
-        const got = await sendOnce(url, options);
+        const got = await schedule(bareHost(url.hostname), options.signal, () => sendOnce(url, options));
         if (got.kind === "done" && (got.status === 429 || got.status >= 500) && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+          await delay(500 * (attempt + 1), undefined, { signal: options.signal });
           continue;
         }
         step = got;
@@ -226,7 +229,7 @@ export async function fetchPublic(
         if (options.signal?.aborted) throw lastError;
         const transient = /took too long|could not be reached|connection dropped/i.test(lastError.message);
         if (!transient || attempt === 2) throw lastError;
-        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+        await delay(400 * (attempt + 1), undefined, { signal: options.signal });
       }
     }
     if (!step) throw lastError ?? new Error("That site could not be reached.");
@@ -247,7 +250,7 @@ export async function fetchPublic(
 
 type Step =
   | { kind: "redirect"; location: string }
-  | { kind: "done"; status: number; contentType: string; body: Buffer | null; imageHeader: boolean };
+  | { kind: "done"; retryAfter?: string; status: number; contentType: string; body: Buffer | null; imageHeader: boolean };
 
 function sendOnce(
   url: URL,
@@ -312,6 +315,11 @@ function sendOnce(
               return;
             }
             const contentType = String(res.headers["content-type"] || "").split(";")[0]?.trim() || "";
+            if (status === 429 || status >= 500) {
+              res.destroy();
+              finish({ kind: "done", status, retryAfter: res.headers["retry-after"], contentType, body: null, imageHeader: false });
+              return;
+            }
             const asImage = options.prefer === "page" && imageHeader(contentType, url.href);
             if (asImage) {
               res.destroy();
