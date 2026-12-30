@@ -135,7 +135,12 @@ function SearchPanel({ current, onJump }: Props) {
   const problem = useRef<HTMLParagraphElement>(null);
   const focusProblem = useRef(false);
   useLayoutEffect(() => {
-    if (failure && focusProblem.current) problem.current?.focus();
+    if (failure && focusProblem.current) {
+      // A skipped-page count can make the message taller than the sheet.
+      // Keep the first line (the page that failed) visible.
+      problem.current?.focus();
+      problem.current?.scrollIntoView({ block: "start" });
+    }
     focusProblem.current = false;
   }, [failure]);
   const modelInput = useRef<HTMLInputElement>(null);
@@ -242,7 +247,7 @@ function SearchPanel({ current, onJump }: Props) {
     setChapterRun(chapter);
     setFailure("");
     setPhase("running");
-    setStatus("Starting recognition…");
+    if (!chapter) setStatus("Starting recognition…");
     const session = chapter ? chapterRecognizer() : undefined;
     if (session) task.signal.addEventListener("abort", session.close, { once: true });
     let saved = 0;
@@ -256,12 +261,12 @@ function SearchPanel({ current, onJump }: Props) {
       for (const [index, { piece, number }] of plan.entries()) {
         task.signal.throwIfAborted();
         at = number;
-        const prefix = chapter ? "Page " + number + " (" + (index + 1) + " of " + plan.length + ") · " : "";
+        // One live update per chapter page. The model can be reused and
+        // saved counts must exclude blank pages and work still in flight.
+        if (chapter) setStatus("Page " + number + " (" + (index + 1) + " of " + plan.length + ") · " + saved + " saved");
         try {
           await recognizePage(piece, task.signal, (message) => {
-            if (task.signal.aborted) return;
-            // Announce a single recognition milestone per page in chapter mode.
-            setStatus(prefix + (chapter && message.startsWith("Recognizing text") ? "Recognizing text" : message));
+            if (!chapter && !task.signal.aborted) setStatus(message);
           }, model?.file, session);
           saved++;
         } catch (error) {
@@ -375,7 +380,7 @@ function SearchPanel({ current, onJump }: Props) {
           )}
         </details>
       )}
-      {failure && <p ref={problem} role="alert" tabIndex={-1}>{failure}</p>}
+      {failure && <p ref={problem} role="alert" tabIndex={-1} data-ocr-feedback="">{failure}</p>}
       <div className="vn-row">
         <span>{source ? "This page · " + source.toUpperCase() : "No text on this page"}</span>
         {busy ? (
@@ -423,9 +428,11 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         </details>
       )}
-      <div role="status" aria-atomic="true">
-        {status && !chapterResult && <p>{status}</p>}
-        <p>
+      <div className="vt-search-status">
+        <p role="status" aria-atomic="true">{chapterResult ? "" : status}</p>
+        {/* Saving each page changes the index count. Keep matching-page
+            feedback available to readers searching during recognition. */}
+        <p role="status" aria-live={busy && chapterRun && !results ? "off" : "polite"}>
           {results
             ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
               " · "

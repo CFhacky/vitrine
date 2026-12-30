@@ -1,3 +1,4 @@
+import { clearBlobStore } from "./clear-blob-store.ts";
 import { openV1Database, storageSession } from "./import-journal.ts";
 import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, pdfSourceKey, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
@@ -789,7 +790,7 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
 export async function clearAllPieces(): Promise<void> {
   const database = await openDb();
   const tx = database.transaction(["pieces", "shelves"], "readwrite");
-  tx.objectStore("pieces").clear();
+  clearBlobStore(tx.objectStore("pieces"));
   const shelfStore = tx.objectStore("shelves");
   for (const shelf of snapshot.shelves) {
     if (shelf.id !== UNSORTED_ID) shelfStore.delete(shelf.id);

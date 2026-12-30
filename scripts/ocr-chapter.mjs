@@ -35,15 +35,38 @@ export async function checkChapterOcr(page, panel, requests) {
   await through.check();
   assert.equal(await toggle.count(), 0);
   await through.uncheck();
+  const closeSearch = process.argv.includes("--close-search");
+  if (closeSearch) {
+    // On a reread, skip an earlier unread page and a later seen page.
+    // The current page qualifies even before it enters the progress log.
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    for (const number of [2, 3, 4]) {
+      await page.getByRole("button", { name: "Next page", exact: true }).press("Enter");
+      await page.getByText(number + " of 5", { exact: true }).waitFor();
+    }
+    await page.evaluate(() => {
+      const progress = JSON.parse(localStorage.getItem("vitrine-progress"));
+      progress.seen = ["Ash11", "Ash15", "Ash21", "Orchard11"];
+      localStorage.setItem("vitrine-progress", JSON.stringify(progress));
+    });
+    await page.getByRole("button", { name: "Search page text" }).press("Enter");
+    await search.waitFor();
+    await through.press("Space");
+    await panel.getByText("0 pages indexed", { exact: true }).waitFor();
+  }
+  const expected = closeSearch
+    ? /Process 2 pages in this chapter within your reading limit using English/
+    : /Process 4 pages.*English/;
   await toggle.press("Enter");
-  await panel.getByText(/Process 4 pages/).waitFor();
+  await panel.getByText(expected).waitFor();
   const hint = await start.getAttribute("aria-describedby");
   const description = () =>
     panel
       .locator("p")
       .evaluateAll((items, id) => items.find((p) => p.id === id)?.textContent, hint);
-  assert.match(await description(), /Process 4 pages.*English.*Closing search/);
-  const closeSearch = process.argv.includes("--close-search");
+  assert.match(await description(), expected);
+  assert.match(await description(), /Closing search/);
   const picker = panel.getByLabel("Local language model");
   if (closeSearch) {
     await panel.getByText("OCR language · English").press("Enter");
@@ -65,7 +88,7 @@ export async function checkChapterOcr(page, panel, requests) {
     assert.equal(await picker.evaluate((el) => el.files.length), 0);
     assert(await picker.evaluate((el) => el === document.activeElement));
     assert(await start.isEnabled());
-    assert.match(await description(), /Process 4 pages.*English/);
+    assert.match(await description(), expected);
   } else {
     // Fail once before any model request. The failure must stay readable
     // after rotation and let the reader restart without reloading.
@@ -76,11 +99,18 @@ export async function checkChapterOcr(page, panel, requests) {
         throw new DOMException("private-fixture/page.png", "InvalidStateError");
       };
     });
+    // A short viewport can fit only part of a chapter error. Read from
+    // the page number, then verify the full message after rotation.
+    await page.setViewportSize({ width: 320, height: 180 });
     await start.press("Enter");
     const problem = panel.getByRole("alert");
     await problem.waitFor();
     assert.match(await problem.innerText(), /Stopped on page 1. 0 pages saved./);
     assert.doesNotMatch(await panel.innerText(), /private-fixture/);
+    assert(await problem.evaluate((el) => {
+      const top = el.getBoundingClientRect().top;
+      return el === document.activeElement && top >= 0 && top + 40 <= innerHeight;
+    }), "The first line of the chapter error must be readable");
     await page.setViewportSize({ width: 568, height: 320 });
     await visible(problem);
     await narrow();
@@ -88,6 +118,21 @@ export async function checkChapterOcr(page, panel, requests) {
     await toggle.press("Enter");
     assert.equal(requests(), 0);
   }
+  // Observe updates to live regions, including the index count changing
+  // underneath recognition. Actual speech still needs a screen reader.
+  await panel.evaluate((sheet) => {
+    window.liveUpdates = [];
+    new MutationObserver((records) => {
+      const changed = new Set();
+      for (const { target } of records) {
+        const node = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+        const status = node?.closest('[role="status"]');
+        if (status && status.getAttribute("aria-live") !== "off" && status.textContent)
+          changed.add(status.textContent);
+      }
+      window.liveUpdates.push(...changed);
+    }).observe(sheet, { subtree: true, characterData: true, childList: true });
+  });
   // Hold the real second result before delivery to the app. The same
   // worker must be retired on cancel, even with the model already loaded.
   await page.evaluate(() => {
@@ -108,9 +153,14 @@ export async function checkChapterOcr(page, panel, requests) {
   await start.press("Enter");
   await page.waitForFunction(() => window.heldResult, null, { timeout: 60000 });
   assert.equal(requests(), 1);
-  await panel.getByText(/Page 2 .*2 of 4/).waitFor();
+  const progress = panel.getByText(closeSearch ? /Page 4 .*2 of 2/ : /Page 2 .*2 of 4/);
+  await progress.waitFor();
+  const milestones = closeSearch
+    ? ["Page 1 (1 of 2) · 0 saved", "Page 4 (2 of 2) · 1 saved"]
+    : ["Page 1 (1 of 4) · 0 saved", "Page 2 (2 of 4) · 1 saved"];
+  assert.deepEqual(await page.evaluate(() => window.liveUpdates), milestones);
   assert.equal(await through.isDisabled(), true);
-  const progress = panel.getByText(/Page 2 .*2 of 4/);
+  assert.equal(await through.isChecked(), closeSearch);
   await visible(cancel, progress);
   await page.setViewportSize({ width: 568, height: 320 });
   await visible(cancel, progress);
@@ -131,11 +181,17 @@ export async function checkChapterOcr(page, panel, requests) {
     await panel.getByText("OCR language · English").waitFor();
     assert.equal(await picker.evaluate((el) => el.files.length), 0);
     await panel.getByText("15 pages indexed").waitFor();
+    assert.equal(await through.isChecked(), false);
+    console.log("PASS reading limit processed pages 1 and 4 only, stayed locked during OCR and reset on reopen.");
   } else {
     await cancel.press("Enter");
     const cancelled = panel.getByText("Recognition cancelled. 1 page saved.");
     await cancelled.waitFor();
     await visible(search, cancelled);
+    const updates = await page.evaluate(() => window.liveUpdates);
+    assert.equal(updates.at(-1), "Recognition cancelled. 1 page saved.");
+    assert.equal(updates.filter((line) => line.includes("cancelled")).length, 1);
+    console.log("PASS chapter live updates", updates);
   }
   assert(await search.evaluate((el) => el === document.activeElement));
   const partial = await inspect(page);
