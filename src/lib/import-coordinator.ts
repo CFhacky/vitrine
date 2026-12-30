@@ -1,5 +1,5 @@
 import { storageSession } from "./import-journal";
-import { withImportAccess } from "./restore-recovery";
+import { withImportAccess, withStorageLock } from "./restore-recovery";
 import { refreshForImport } from "./cabinet-store";
 import {
   WAITING_KEY,
@@ -18,7 +18,7 @@ const HEAD = "vitrine-queue-head";
 // and database work. HEAD protects the first v1 row. Closing a tab releases
 // all three without a persisted lease or a clock to expire.
 async function serial<T>(task: () => Promise<T>) {
-  return await navigator.locks.request(EDIT, task);
+  return await withStorageLock(EDIT, {}, task);
 }
 function read() {
   return readWaiting(localStorage.getItem(WAITING_KEY));
@@ -80,11 +80,11 @@ export function watchWaiting(
   };
 }
 
-export function changeWaiting(job: WaitingImport, action: "remove" | "first") {
+export function changeWaiting(job: WaitingImport, action: "remove" | "first", key: string) {
   return withImportAccess(() =>
     serial(async () => {
       const { active, waiting } = await view();
-      const next = editWaiting(waiting, job, action);
+      const next = editWaiting(waiting, job, action, key);
       if (next !== waiting) write(active ? [active, ...next] : next);
     }),
   );
@@ -92,7 +92,7 @@ export function changeWaiting(job: WaitingImport, action: "remove" | "first") {
 
 export function runLocalImport<T>(task: () => Promise<T>) {
   return withImportAccess(() =>
-    navigator.locks.request(WORKER, { ifAvailable: true }, async (lock) => {
+    withStorageLock(WORKER, { ifAvailable: true }, async (lock) => {
       if (!lock) throw Error("Finish the active import before starting this one.");
       await refreshForImport();
       return task();
@@ -114,7 +114,7 @@ export function runWaiting(
   perform: (job: WaitingImport) => Promise<Outcome>,
 ) {
   return withImportAccess(() =>
-    navigator.locks.request(WORKER, { ifAvailable: true }, async (worker) => {
+    withStorageLock(WORKER, { ifAvailable: true }, async (worker) => {
       if (!worker) {
         if (!job) return "busy";
         return serial(async () => {
@@ -126,7 +126,7 @@ export function runWaiting(
         });
       }
       try {
-        return await navigator.locks.request(HEAD, async () => {
+        return await withStorageLock(HEAD, {}, async () => {
           let drain = !job;
           let current: WaitingImport | undefined = await serial(async () => {
             const rows = read();

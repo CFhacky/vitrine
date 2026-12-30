@@ -90,6 +90,8 @@ try {
       "base64",
     );
     if (process.argv.includes("--native")) {
+      const { checkCameraBackup } = await import("./offline-orientation.mjs");
+      await checkCameraBackup(page, freshPage);
       const { openLocalLibrary } = await import("../src/desktop/local-library.ts");
       const { previewTransfer } = await import("../src/desktop/transfer.ts");
       const nativeRoot = join(dir, "catalog");

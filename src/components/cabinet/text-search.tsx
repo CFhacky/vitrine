@@ -43,7 +43,7 @@ function recognitionMessage(error: unknown) {
     "Page changed. Verify again before editing.",
     "This browser is out of room for more pictures.",
   ].includes(error.message)) return error.message;
-  return "Recognition failed. Check the image and browser storage, then try again.";
+  return "Recognition failed. Check the image and free space.";
 }
 
 // A single Tab stop for all contributing boxes, including a phrase split
@@ -116,7 +116,10 @@ function SearchPanel({ current, onJump }: Props) {
   const problem = useRef<HTMLParagraphElement>(null);
   const focusProblem = useRef(false);
   useLayoutEffect(() => {
-    if (failure && focusProblem.current) problem.current?.focus();
+    if (failure && focusProblem.current) {
+      problem.current?.focus();
+      problem.current?.scrollIntoView({ block: "start" });
+    }
     focusProblem.current = false;
   }, [failure]);
   const modelInput = useRef<HTMLInputElement>(null);
@@ -147,12 +150,19 @@ function SearchPanel({ current, onJump }: Props) {
   // The store can remove the language chooser before recognition resolves.
   // Capture focus while the summary is still connected, before Radix moves
   // it to the dialog root. Leave anyone already searching where they are.
+  const lostChooserFocus = useRef(false);
   const attachChooser = useCallback((chooser: HTMLDetailsElement | null) => {
     if (!chooser) return;
     return () => {
-      if (chooser.contains(document.activeElement)) field.current?.focus();
+      lostChooserFocus.current = chooser.contains(document.activeElement);
     };
   }, []);
+  useLayoutEffect(() => {
+    if (!lostChooserFocus.current) return;
+    lostChooserFocus.current = false;
+    field.current?.focus();
+    field.current?.scrollIntoView({ block: "nearest" });
+  });
   const cancelButton = useRef<HTMLButtonElement>(null);
   const recognizeButton = useRef<HTMLButtonElement>(null);
   const recognitionFeedback = useRef<HTMLDivElement>(null);
@@ -220,12 +230,34 @@ function SearchPanel({ current, onJump }: Props) {
   const chapterAvailable = pending.some(({ page }) => page.id !== current.id);
   const chapterButton = useRef<HTMLButtonElement>(null);
   const chapterRun = useRef(false);
+  useLayoutEffect(() => {
+    const input = field.current;
+    const panel = input?.closest('[role="dialog"]');
+    const feedback = recognitionFeedback.current;
+    if (!input || !panel || !feedback) return;
+    // A rotation or text zoom can hide the focused field without firing
+    // focus again. Language names can wrap after the job already started.
+    const observer = new ResizeObserver(() => {
+      if (document.activeElement === input) input.scrollIntoView({ block: "nearest" });
+      revealFeedback(cancelButton.current ?? recognizeButton.current, feedback);
+      revealFeedback(chapterButton.current, feedback);
+    });
+    observer.observe(panel);
+    observer.observe(input);
+    observer.observe(feedback);
+    return () => observer.disconnect();
+  }, []);
   const restoreChapterFocus = useRef(false);
   useLayoutEffect(() => {
     if (!chapterRun.current) return;
-    if (phase === "running") cancelButton.current?.focus();
+    if (phase === "running") {
+      cancelButton.current?.focus();
+      revealFeedback(cancelButton.current, recognitionFeedback.current);
+    }
     if (phase === "idle" && restoreChapterFocus.current) {
-      (chapterButton.current ?? recognizeButton.current ?? field.current)?.focus();
+      const retry = chapterButton.current ?? recognizeButton.current;
+      (retry ?? field.current)?.focus();
+      revealFeedback(retry, recognitionFeedback.current);
       restoreChapterFocus.current = false;
     }
   }, [phase]);

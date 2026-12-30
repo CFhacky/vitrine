@@ -66,9 +66,7 @@ function publish(next: Snapshot) {
   // A transaction that was already committing can finish after versionchange.
   // Do not let its callback republish stale rows or clear the reload notice.
   if (storageSession.aborted) {
-    for (const url of objectUrls.values()) URL.revokeObjectURL(url);
-    objectUrls.clear();
-    blobs.clear();
+    resetImageCache();
     next = { ...EMPTY, ready: true, error: storageSession.reason.message };
   }
   snapshot = next;
@@ -198,7 +196,7 @@ async function load() {
   const {shelves,pages} = await readRawCabinet();
   const pieces: Piece[] = [];
   const shelfIds = new Set(shelves.map(shelf => shelf.id));
-  blobs.clear();
+  resetImageCache();
   for (const row of pages) {
     const { blob, ...piece } = row;
     blobs.set(piece.id,blob);
@@ -638,6 +636,7 @@ export async function changePageLink(expected: Piece, id: string, unlink: boolea
   try { await done; } catch (error) { throw explain(failure ?? error); }
   if (!updated) throw Error("Could not save the page link.");
   const { blob, ...piece } = updated;
+  releaseBlob(piece.id);
   blobs.set(piece.id, blob);
   publish({ ...snapshot, pieces: snapshot.pieces.map((p) =>
     p.id === piece.id ? displayPiece(piece, p.order) : p
@@ -719,9 +718,7 @@ export async function clearAllPieces(): Promise<void> {
     if (shelf.id !== UNSORTED_ID) shelfStore.delete(shelf.id);
   }
   await transactionDone(tx);
-  for (const url of objectUrls.values()) URL.revokeObjectURL(url);
-  objectUrls.clear();
-  blobs.clear();
+  resetImageCache();
   publish({
     ...snapshot,
     shelves: snapshot.shelves.filter((shelf) => shelf.id === UNSORTED_ID),
@@ -762,6 +759,14 @@ export async function removePiece(id: string) {
   await removePieces([id]);
 }
 
+
+// A peer can repair or remove a page without changing its ID. A fresh
+// IndexedDB snapshot must never publish object URLs from the prior rows.
+function resetImageCache() {
+  for (const url of objectUrls.values()) URL.revokeObjectURL(url);
+  objectUrls.clear();
+  blobs.clear();
+}
 
 function releaseBlob(id: string) {
   const url = objectUrls.get(id);
@@ -917,7 +922,7 @@ export async function savePageText(guard: Piece, pageText: PageText, signal?: Ab
       for (let i = row.imageHistory.length - 1; i >= 0; i--) {
         const image = row.imageHistory[i];
         if (image.sourceDigest !== prior.digest) continue;
-        image.pageText = prior;
+        image.pageText ??= prior;
         break;
       }
     }
@@ -956,6 +961,9 @@ export async function replaceDamagedImage(guard: ImageGuard, originalHash:string
       throw Error("Page changed. Verify again before replacing.");
     const previous:SavedImage = {
       revision, width:row.width, height:row.height, mime:row.mime, bytes:row.bytes, sourceDigest:row.sourceDigest,
+      // A later repair may reuse the same pixels and recognize them in a
+      // different language. Undo must restore this revision's actual text.
+      ...(row.pageText && row.pageText.digest === row.sourceDigest && {pageText:row.pageText}),
       // The archive's binary section forbids empty payloads. Retain the MIME type
       // so rolling back a zero-byte image still reproduces the exact original.
       ...(original.size ? {blob:original} : {emptyType:original.type}),

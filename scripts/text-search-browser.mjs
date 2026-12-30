@@ -16,6 +16,8 @@ const dir = await mkdtemp(join(root, ".text-search-test-"));
 const origin = "https://vitrine.test";
 let browser;
 async function run() {
+  const chapterRetry = process.argv.includes("--ocr-keyboard-chapter");
+  const keyboardSeries = chapterRetry || process.argv.includes("--ocr-keyboard-series");
   const models = process.argv.slice(2).filter((arg) => arg !== "--ocr-feedback");
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
@@ -81,7 +83,10 @@ async function run() {
       }
       assets.add(url.pathname);
       // Hold actual model delivery until both cancellation paths run.
-      if (url.pathname.endsWith(".gz") && ++modelRequests <= 2) await modelGate.promise;
+      if (url.pathname.endsWith(".gz") && ++modelRequests <= 2) {
+        if (keyboardSeries && modelRequests === 1) return route.fulfill({ status: 503 });
+        await modelGate.promise;
+      }
       return route.fulfill({
         path: join(
           dir,
@@ -96,7 +101,7 @@ async function run() {
   }
   const button = (page, name) => page.getByRole("button", { name, exact: true });
   const p = await freshCabinet();
-  await p.evaluate(async () => {
+  await p.evaluate(async (keyboardSeries) => {
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("vitrine");
       request.onsuccess = () => resolve(request.result);
@@ -120,13 +125,14 @@ async function run() {
           ctx.font = "18px serif";
           words.forEach((word, index) => ctx.fillText(word, 24 + 60 * index, 94));
           ctx.fillText(id, 24, 230);
-          if (id === "Ash11") {
+          const second = keyboardSeries && stale;
+          if (id === "Ash11" || second) {
             ctx.fillStyle = "#fffef9";
             ctx.fillRect(0, 0, 240, 360);
             ctx.fillStyle = "#182835";
             ctx.font = "bold 34px sans-serif";
-            ctx.fillText("MOON", 50, 85);
-            ctx.fillText("VALLEY", 50, 163);
+            ctx.fillText(second ? "NIGHT" : "MOON", 50, 85);
+            ctx.fillText(second ? "FALLS" : "VALLEY", 50, 163);
           }
           if (id === "Orchard24") {
             // Unspaced search across two extracted glyphs far apart on a tall page.
@@ -183,7 +189,7 @@ async function run() {
       t.onabort = () => reject(t.error);
     });
     db.close();
-  });
+  }, keyboardSeries);
   await p.reload();
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
@@ -191,7 +197,8 @@ async function run() {
   const search = button(p, "Search page text");
   const panel = p.getByRole("dialog", { name: "Search page text" });
   const query = panel.getByRole("searchbox", { name: "Find words or a phrase" });
-  await search.click();
+  if (keyboardSeries) await search.press("Enter");
+  else await search.click();
   await query.waitFor();
   assert(await query.evaluate((el) => el === document.activeElement));
   await panel.getByText("17 pages indexed").waitFor();
@@ -236,6 +243,17 @@ async function run() {
         return top >= -1 && bottom <= innerHeight + 1 && left >= -1 && right <= innerWidth + 1;
       }), "Clipped control or notice: " + text);
     }
+  }
+  if (keyboardSeries) {
+    const { checkKeyboardSeries } = await import("./ocr-keyboard-series.mjs");
+    try {
+      await checkKeyboardSeries(p, { panel, query, search, recognize, summary, modelGate, chapterRetry });
+      assert.equal(modelRequests, chapterRetry ? 4 : 3);
+      assert.deepEqual(errors, []);
+    } finally {
+      modelGate.resolve();
+    }
+    return;
   }
   // Arm native chooser interception before moving focus to the file input.
   const chooser = p.waitForEvent("filechooser", { timeout: 30000 });

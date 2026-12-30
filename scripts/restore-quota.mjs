@@ -2,6 +2,27 @@
 // calls intact, including the rollback after a failed cabinet commit.
 import assert from "node:assert/strict";
 
+// Fill this disposable origin in 64 KiB chunks up to 16 MiB. Recovery
+// needs to put back a larger value while its checkpoint is still present.
+export async function fillPreferenceStorage(page) {
+  const count = await page.evaluate(() => {
+    const block = "a".repeat(64 * 1024);
+    for (let n = 0; n < 256; n++) {
+      try {
+        localStorage.setItem("filler-" + n, block);
+      } catch (error) {
+        if (error.name !== "QuotaExceededError") throw error;
+        return n;
+      }
+    }
+    throw Error("Origin quota was larger than the test budget");
+  });
+  assert.ok(count > 0);
+  return () => page.evaluate((count) => {
+    for (let n = 0; n < count; n++) localStorage.removeItem("filler-" + n);
+  }, count);
+}
+
 export async function restoreQuota(open, context, origin) {
   const page = await open();
   const cdp = await context.newCDPSession(page);

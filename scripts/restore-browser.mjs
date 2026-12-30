@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { chromium, firefox, webkit } from "playwright";
 import { build } from "vite";
 import { restoreEditions, restoreLegacy, restoreSparsePage } from "./legacy-backup.mjs";
-import { restoreQuota } from "./restore-quota.mjs";
+import { fillPreferenceStorage, restoreQuota } from "./restore-quota.mjs";
 
 const entry = fileURLToPath(
   new URL("restore-fixture.ts", import.meta.url),
@@ -249,28 +249,12 @@ try {
       }, originalCovers);
     }
     if (boundary === "preferences" && mode === "process") {
-      // Exhaust the real origin-local quota, bounded to 16 MiB of temporary
-      // data. Reinstating the original cover entry needs more than one chunk.
-      const quota = await other.evaluate(() => {
-        const block = "a".repeat(64 * 1024);
-        for (let n = 0; n < 256; n++) {
-          try {
-            localStorage.setItem("filler-" + n, block);
-          } catch (error) {
-            if (error.name !== "QuotaExceededError") throw error;
-            return n;
-          }
-        }
-        throw Error("Origin quota was larger than the test budget");
-      });
-      assert.ok(quota > 0);
+      const freeSpace = await fillPreferenceStorage(other);
       await assert.rejects(
         other.evaluate(() => window.vitrine.recoverInterruptedRestore()),
         /quota/i,
       );
-      await other.evaluate((count) => {
-        for (let n = 0; n < count; n++) localStorage.removeItem("filler-" + n);
-      }, quota);
+      await freeSpace();
       await context.close();
       await launch();
       other = await open();
@@ -288,7 +272,7 @@ try {
           };
           return window.vitrine.recoverInterruptedRestore();
         }),
-        /Quota fixture/,
+        /Storage quota exceeded while restoring settings/,
       );
       await starved.close();
       console.log(

@@ -323,7 +323,9 @@ try {
     }
     await verify();
     const report = page.getByRole("dialog").getByRole("status");
-    await report.filter({ hasText: /\b\d+ findings\b/ }).waitFor();
+    // Wait for the post-repair checksum sweep, independently of the
+    // click deadline. Still require a completed report and no findings.
+    await report.filter({ hasText: /\b\d+ findings\b/ }).waitFor({ timeout: 30000 });
     assert.match(await report.innerText(), /\b0 findings\b/);
     assert.equal(await button("Repair missing pages").count(), 0);
     console.log(

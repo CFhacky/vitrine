@@ -24,20 +24,37 @@ export function jpegOrientation(
   onMetadata?: (start: number, end: number) => void,
 ) {
   let orientation: number | undefined;
+  let scanned = false;
+  let entropy = false;
   if (bytes[0] !== 255 || bytes[1] !== 216) throw Error("Invalid JPEG signature.");
   for (let i = 2; i < bytes.length;) {
+    if (entropy) {
+      // JPEG scan data escapes each literal FF with 00 and can include
+      // restart markers. Other markers start a segment between scans.
+      i = bytes.indexOf(255, i);
+      if (i < 0) throw Error("Missing JPEG end marker.");
+    }
     const start = i;
     if (bytes[i] !== 255) throw Error("Invalid JPEG marker.");
     while (bytes[i] === 255) i++;
     const marker = bytes[i++];
-    if (marker === 0xda || marker === 0xd9) break;
+    if (entropy && (marker === 0 || (marker >= 0xd0 && marker <= 0xd7))) continue;
+    if (marker === 0xd9) {
+      if (i < bytes.length) onMetadata?.(i, bytes.length);
+      return orientation ?? 1;
+    }
+    if (marker === 0xda && !onMetadata) return orientation ?? 1;
+    entropy = marker === 0xda;
+    scanned ||= entropy;
     const length = bytes[i] * 256 + bytes[i + 1];
     if (!(length >= 2 && i + length <= bytes.length)) throw Error("Invalid JPEG segment.");
     if (marker === 0xe1 || marker === 0xed || marker === 0xfe) {
-      if (marker === 0xe1) orientation ??= cameraOrientation(bytes.subarray(i + 2, i + length));
+      if (!scanned && marker === 0xe1)
+        orientation ??= cameraOrientation(bytes.subarray(i + 2, i + length));
       onMetadata?.(start, i + length);
     }
     i += length;
   }
+  if (onMetadata) throw Error("Missing JPEG end marker.");
   return orientation ?? 1;
 }

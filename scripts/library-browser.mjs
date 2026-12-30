@@ -639,6 +639,8 @@ try {
   ]);
   const backup = join(dir, "roundtrip.vitrine");
   await download.saveAs(backup);
+  // Only the optional PDF batch exercise needs the original profile again.
+  if (!process.argv.includes("--pdf-batches")) await p.close();
   const restored = await freshCabinet();
   // browser-fs-access detects support once at module load.
   const noFilePicker = await restored.addInitScript(() => {
@@ -650,7 +652,9 @@ try {
   assert.equal((await snapshot(restored)).pages.length, 0);
   await button(restored, "Cabinet backup").click();
   await restored.locator("input[accept='.vitrine']").setInputFiles(backup);
-  await restored.getByText(/Verified 144 pages/).waitFor();
+  // The archive check hashes all 144 images. Keep the normal short
+  // interaction deadline for the picker and restore button.
+  await restored.getByText(/Verified 144 pages/).waitFor({ timeout: 45000 });
   await button(restored, "Restore into empty cabinet").click();
   await restored.locator(".vt-volume").first().waitFor();
   assert.deepEqual(await snapshot(restored), state);
@@ -675,10 +679,28 @@ try {
     if (checkMuPDF) await pdf.saveAs(join(dir, layout + ".pdf"));
     return PDFDocument.load(await readFile(await pdf.path()));
   }
-  await button(restored, "Check pages").click();
+  await restored.setViewportSize({width: 320, height: 240});
+  await restored.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  await button(restored, "Check pages").press("Enter");
   await restored.getByLabel("Flag print resolution below").selectOption("200");
-  await button(restored, "Run review").click();
-  await restored.getByText(/12 checked · 12 flagged · 12 without checksum verification/).waitFor();
+  await button(restored, "Run review").press("Enter");
+  const summary = restored.getByText(/12 checked · 12 flagged · 12 without checksum verification/);
+  await summary.waitFor();
+  assert(await summary.evaluate(el => el === document.activeElement && el.getBoundingClientRect().top >= -1));
+  await restored.keyboard.press("Tab");
+  const findings = restored.getByRole("list", { name: "Page findings" });
+  assert(await findings.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return el === document.activeElement && rect.top >= -1 && rect.bottom <= innerHeight + 1 &&
+      rect.height >= 100 && el.scrollHeight > el.clientHeight && el.firstElementChild.innerText.startsWith("Page 2");
+  }), "Flagged artwork must be visible after the generated title page");
+  await restored.keyboard.press("PageDown");
+  await restored.waitForFunction(el => el.scrollTop > 0, await findings.elementHandle());
+  await restored.keyboard.press("Tab");
+  assert(await button(restored, "Close review").evaluate(el => el === document.activeElement));
   const [downloadedReview] = await Promise.all([
     restored.waitForEvent("download"),
     button(restored, "Download report").click(),
@@ -696,6 +718,11 @@ try {
   assert.equal(report.rows[11].width, 340);
   assert.ok(report.rows.every(row => row.issues.length === 1 && row.ppi < 200));
   await button(restored, "Close review").click();
+  await restored.evaluate(() => {
+    document.documentElement.style.removeProperty("font-size");
+    document.body.style.removeProperty("font-size");
+  });
+  await restored.setViewportSize({width: 1280, height: 844});
   assert.deepEqual((await snapshot(restored)).pages, state.pages);
   console.log("PASS volume page review, 12 resolution warnings, rotated dimensions and local report without source data.");
   assert.equal(await restored.getByLabel("PDF paper").inputValue(), "Letter");

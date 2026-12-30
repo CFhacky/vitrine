@@ -1,6 +1,7 @@
 """Check actual PDF pixels against an independent camera-orientation reader.
 
 Run from the checkout with Python 3, Pillow, PyMuPDF and Node 22.16+.
+Set VITRINE_BROWSER=chromium, firefox or webkit to exercise browser embedding.
 """
 import subprocess
 from io import BytesIO
@@ -20,11 +21,19 @@ def generate(folder):
         tags = Image.Exif()
         tags[274] = orientation
         tags[315] = "private-camera-marker"
-        photo.save(folder / f"{orientation}.jpg", exif=tags, quality=95)
+        output = folder / f"{orientation}.jpg"
+        photo.save(output, exif=tags, quality=95, progressive=orientation % 2 == 0)
+        if orientation % 2 == 0:
+            data = output.read_bytes()
+            second_scan = data.index(b"\xff\xda", data.index(b"\xff\xda") + 2)
+            note = b"private-camera-note"
+            comment = b"\xff\xfe" + (len(note) + 2).to_bytes(2, "big") + note
+            output.write_bytes(data[:second_scan] + comment + data[second_scan:] + b"private-trailer")
 
 
-def check(folder):
-    with pymupdf.open(folder / "volume.pdf") as doc:
+def check(folder, binding=None):
+    output = folder / f"{binding or 'volume'}.pdf"
+    with pymupdf.open(output) as doc:
         assert len(doc) == 8
         for index, page in enumerate(doc, 1):
             with Image.open(folder / f"{index}.jpg") as source:
@@ -34,12 +43,33 @@ def check(folder):
                 with Image.open(BytesIO(embedded)) as stored:
                     assert stored.tobytes() == source.tobytes(), "JPEG recompressed"
                 actual = page.get_pixmap()
-                assert (actual.width, actual.height) == expected.size, index
-                for x in (20, actual.width - 20):
-                    for y in (20, actual.height - 20):
-                        error = max(abs(a - b) for a, b in zip(actual.pixel(x, y), expected.getpixel((x, y))))
+                w, h = expected.size
+                if binding:
+                    sheet = (792, 612) if w > h else (612, 792)
+                    margin = 10 * 72 / 25.4
+                    gutter = 15 * 72 / 25.4
+                    scale = min((sheet[0] - 2 * margin - gutter) / w, (sheet[1] - 2 * margin) / h)
+                    shift = gutter if (binding == "left") == (index % 2 == 1) else -gutter
+                    left = (sheet[0] - scale * w + shift) / 2
+                    top = (sheet[1] - scale * h) / 2
+                else:
+                    sheet, left, top, scale = expected.size, 0, 0, 1
+                assert (actual.width, actual.height) == sheet, index
+                painted, = page.get_image_info()
+                box = (left, top, left + w * scale, top + h * scale)
+                assert all(abs(a - b) < 0.01 for a, b in zip(painted["bbox"], box)), (index, painted["bbox"], box)
+                for x in (20, w - 20):
+                    for y in (20, h - 20):
+                        pixel = actual.pixel(round(left + scale * x), round(top + scale * y))
+                        error = max(abs(a - b) for a, b in zip(pixel, expected.getpixel((x, y))))
                         assert error < 5, (index, x, y, error)
-        assert b"private-camera-marker" not in (folder / "volume.pdf").read_bytes()
+        content = output.read_bytes()
+        for marker in (b"private-camera-marker", b"private-camera-note", b"private-trailer"):
+            assert marker not in content, marker
+
+
+if not __debug__:
+    raise RuntimeError("Run without Python optimization to enable verification.")
 
 
 with TemporaryDirectory() as tmp:
@@ -53,8 +83,41 @@ with TemporaryDirectory() as tmp:
           const source = await readFile(folder + '/' + n + '.jpg');
           pages.push({ bytes: new Uint8Array(source), mime: 'image/jpeg' });
         }
-        const pdf = await chapterPdf(pages);
-        await writeFile(folder + '/volume.pdf', new Uint8Array(await pdf.arrayBuffer()));
+        let browser;
+        try {
+          let page;
+          if (process.env.VITRINE_BROWSER) {
+            const { launchFixtureBrowser } = await import('./scripts/fixture-browser.mjs');
+            const { build } = await import('vite');
+            const bundle = await build({
+              configFile: false, logLevel: 'error',
+              build: { write: false, lib: {
+                entry: 'src/lib/chapter-pdf.ts', name: 'publisher', formats: ['iife'],
+              }},
+            });
+            browser = await launchFixtureBrowser();
+            page = await browser.newPage({offline:true});
+            await page.route('**/*', route => route.abort());
+            const { output } = Array.isArray(bundle) ? bundle[0] : bundle;
+            await page.addScriptTag({content:output.find(file => file.isEntry).code});
+          }
+          for (const side of [undefined, 'left', 'right']) {
+            const print = side && {
+              paper: 'Letter', orientation: 'auto', marginMm: 10, binding: {side, extraMm: 15},
+            };
+            const bytes = page
+              ? await page.evaluate(async ({images,print}) => {
+                  const pages = images.map(data => ({bytes:Uint8Array.from(data),mime:'image/jpeg'}));
+                  const pdf = await window.publisher.chapterPdf(pages, undefined, {print});
+                  return Array.from(new Uint8Array(await pdf.arrayBuffer()));
+                }, {images: pages.map(p => Array.from(p.bytes)), print})
+              : await (await chapterPdf(pages, undefined, {print})).arrayBuffer();
+            await writeFile(folder + '/' + (side || 'volume') + '.pdf', new Uint8Array(bytes));
+          }
+        } finally {
+          await browser?.close();
+        }
     """, tmp], check=True)
-    check(Path(tmp))
-    print("PASS 8 camera orientations, 32 corner colors, unchanged JPEG pixels, removed artist marker")
+    for side in (None, "left", "right"):
+        check(Path(tmp), side)
+    print("PASS 8 camera orientations, both duplex bindings, 96 corner colors, unchanged JPEG pixels, removed artist, progressive comments and trailers")

@@ -1,3 +1,4 @@
+// node scripts/text-search-browser.mjs --chapter-ocr --chapter-race
 // Reuse the offline Reader profile seeded by text-search-browser.mjs.
 // Ash chapter one has a blank layer on page one, a stale digest on page
 // three and three current PDF pages. Other chapters must remain untouched.
@@ -47,6 +48,53 @@ export async function exerciseChapter(page, panel, query) {
   const cancel = button("Cancel recognition");
   assert(await cancel.evaluate((el) => el === document.activeElement));
   assert(await only.isDisabled());
+  if (process.argv.includes("--chapter-race")) {
+    const peer = await page.context().newPage();
+    await peer.goto(page.url());
+    await peer.waitForSelector('button[aria-label="Cabinet backup"]:enabled');
+    const layer = await peer.evaluate(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("vitrine");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      try {
+        const page = await new Promise((resolve, reject) => {
+          const req = db.transaction("pieces").objectStore("pieces").get("Ash13");
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        page.blob = new Blob([await page.blob.arrayBuffer()], { type: page.blob.type });
+        page.pageText = {
+          source: "ocr", digest: page.sourceDigest,
+          boxes: [{ text: "PEER", x: 0, y: 0, w: 1, h: 1 }],
+        };
+        const tx = db.transaction("pieces", "readwrite");
+        tx.objectStore("pieces").put(page);
+        await new Promise((resolve, reject) => {
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+        });
+        return page.pageText;
+      } finally {
+        db.close();
+      }
+    });
+    await peer.close();
+    await page.evaluate(() => window.resumeChapter());
+    const problem = panel.getByRole("alert");
+    await problem.waitFor({timeout: 90000});
+    assert.match(await problem.innerText(), /Stopped at page 3. 1 saved. Text changed during recognition/);
+    assert(await problem.evaluate((el) => el === document.activeElement));
+    await page.reload();
+    const after = await snapshot();
+    assert.equal(after.Ash11.pageText.source, "ocr");
+    assert.deepEqual(after.Ash13.pageText, layer);
+    for (const id of Object.keys(before))
+      if (id !== "Ash11" && id !== "Ash13") assert.deepEqual(after[id], before[id]);
+    console.log("PASS chapter OCR stopped at peer update, retained both results and focused recovery.");
+    return;
+  }
   await cancel.press("Enter");
   await page.evaluate(() => window.resumeChapter());
   await panel.getByText("Recognition cancelled. 1 saved.", { exact: true }).waitFor();

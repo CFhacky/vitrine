@@ -8,21 +8,43 @@ This preview opens a separate browser origin. An empty collection on first launc
 
 ## What to try
 
-1. Import a chapter or local pictures. A failed page appears in Incomplete imports. Reopen the preview and retry to request missing images. Held for review lets you inspect and restore suspected credits.
+1. Import a chapter or local pictures. Look for failed chapters in **Incomplete imports**. Choose **Retry** beside the chapter to request missing images. Held for review lets you inspect and restore suspected credits.
 2. Choose a title, open a chapter row, select one page and set a custom cover. Switch between gallery and list. Try Archive, Midnight and Monochrome.
 3. In **Reading settings**, try **Single page**, **Facing pages** and **Continuous** under **Layout**. Inspect and bookmark a page. Return to the library and resume.
 4. Open **Cabinet backup** using the database icon. Choose **Download backup**, then select the downloaded file under **Verify a trusted backup**. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
 5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. For large collections use Stream ZIP64 in supported browsers, choose a folder or use smaller batches. For split PDFs, **Stream PDF ZIP64** writes one PDF at a time. Allow room for an additional temporary copy of the output. Failed selection exports keep the error in the dialog. Free space or choose another destination and retry. Check the saved archive with a ZIP64 reader before deleting anything.
 
+## Find an edition and resume reading
+
+1. In **Gallery view**, choose a **Smart collection** such as **In progress**. Open a cover with Enter. **All series** returns to that cover, or to the collection picker if the title has left the filter.
+2. Press `/` outside a text field to focus **Filter chapters**. Try `edition:hardcover`, `author:lucia` or `arc:harbour` using words from your own **Series details**. In a result, follow **Other editions** to open the linked title and clear the filter. **Clear search** returns focus to the field.
+3. Choose **Read** beside a chapter. **Library** returns to the opener when available. **Reading history** reopens a recent page. Use **Read later** to arrange chapters across series. Check entries marked **Unavailable** before relying on that order.
+
+## Read with the keyboard
+
+Press `F1` for **Keys**. Close open dialogs before using reader shortcuts. If the **Page** slider has focus, press Escape to return to the reading area.
+
+| Task | In the browser reader |
+| --- | --- |
+| Turn pages | Page Down advances and Page Up goes back. Left and Right follow **Direction**. Home and End jump to the first and last page of the chapter. |
+| Change chapters | Press `[` for the previous chapter or `]` for the next. |
+| Enlarge artwork | Use `+` or `-` to zoom from 100% to 400% in steps of 25 percentage points. Press `0` to reset. Hold Shift with an arrow key to pan. Use browser zoom for larger menus. |
+| Inspect or bookmark | Press `I` to inspect the current image or `B` to toggle its bookmark. |
+| Recover hidden controls | Press `H` to hide or show controls. Escape reveals hidden controls first. With controls visible and the reading area focused, Escape returns to the library. |
+
+In **Reading settings**, choose **Facing pages** to pair adjacent portrait pages. Select **Cover alone** to start with a single sheet. Use **Continuous** for vertical scrolling. On supported browsers, **Trim margins** hides up to 12% per edge. Choose **Done** or press Escape to return to the settings button, then press `T` to compare trimmed and full artwork.
+
 ## Check a collection
 
 Open the database icon and select **Verify cabinet**. The check reconciles visible pages, retained originals and hidden pages against recorded source inventories. It decodes stored images, compares available checksums, and flags stale bookmarks and repeated placements. Older images that predate checksums are counted separately. Verification itself makes no changes. If a previously indexed remote chapter has a missing page, choose Repair missing pages. Vitrine compares the source address and ordered image inventory before fetching missing images. A source change stops the repair. Existing corrupt files require separate recovery.
 
-## Waiting imports and reading
+For a damaged image, find its series and page in the results. Select **Choose a local replacement** and check the filename before **Replace image**. **Cancel** returns to the same file picker. To reverse a change, expand **Image replacements** and use **Undo replacement**. Run **Verify cabinet** again. Retained versions take space and travel in backups. Keep an independent copy on another drive.
+
+## Waiting imports
 
 Queue a URL or selected releases while another tab is importing in the same browser profile. Wait for the entry to appear before closing the tab. Each request keeps its range. You can move or remove waiting entries. One tab downloads at a time. Stop pauses the queue. If the owner closes during discovery, choose **Resume queue** in another tab. After an interruption check **Incomplete imports** for journaled chapters too. Use a secure context with Web Locks and allow site storage. Restore requires an empty queue and no active imports.
 
-To enlarge the page image, use **Zoom in** and **Zoom out** in **Reading settings**. With the panel closed, press `+` or `-` to change zoom by 25 percentage points at a time, from 100% to 400%. Press `0` to reset or hold Shift with the arrow keys to pan. For 200% page zoom, press `0` and then `+` four times. Use your browser’s zoom controls to enlarge the menus too.
+Choose **Stop** to interrupt discovery or an active download. Wait for the stopped status before closing the tab. Completed batches stay in the cabinet. Retry the incomplete chapter to request the missing pages. If the page list or order has changed, check the source before retrying. A waiting request stays in the queue.
 
 ## Collector tools
 
@@ -42,27 +64,43 @@ Open a series to enter alternate title, author, artist, status, tags and notes. 
 
 When opening a backup, Vitrine checks saved reading settings, notes, story arcs, volumes and import queue entries before enabling restore. A rejected backup leaves the destination unchanged.
 
-Run Verify cabinet before replacing damaged images. A replacement keeps the same page ID and retains the previous bytes for undo. Retained versions consume storage and are included in backups. Keep an independent backup on another drive. A malformed record may require manual recovery.
-
 ## Stitching and recovery
 
 After joining split pages, open **Notebook** and use **Note location** to edit the joined page, top original or bottom original independently. Each note keeps its ID. The reader bookmark button reflects all bookmarks on the displayed image. Turning it off removes those bookmarks together and keeps the notes. Undo immediately or choose **Restore split originals** after reopening. A note written for the whole join appears under **Previous join** on the top original. A cover or resume point set on the whole join also returns to that page. References to either original return to their own pages.
+
+New notes default to an original page. Choose **Joined page** for a note about the full image. To recover a missing note, open its intended page and select **Notebook**. Choose the entry marked **Link to this page** or an unavailable bookmark. Confirm only if you recognize the destination. All references to the missing ID follow that page. Choose the relinked location and **Remove manual link** to reverse this. Split joined originals first if the link belongs to an embedded page.
 
 Restore requires a secure context with Web Locks, such as the local preview in Chrome. Keep the other tabs closed. If a restore is interrupted, reopen the same origin and profile. Vitrine checks for a committed cabinet before loading preferences. It keeps a completed restore or rolls back its pending journal rows and unchanged preference writes. Run **Verify cabinet** before continuing. If recovery fails, make storage space available and reload without clearing site data. If other edits remain, retry the backup in a fresh profile.
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and eighteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+From a disposable checkout on Node 22.16, run `npm ci` and then `npm run verify`. Verification includes TypeScript, automated tests, the production build and browser suites. The browser fixtures use synthetic data and separate profiles. The privacy check starts a temporary loopback server.
+
+The default is installed Chrome. For bundled Chromium, run `npx playwright install chromium` after `npm ci`. Set `$env:VITRINE_BROWSER = "chromium"` in PowerShell or `export VITRINE_BROWSER=chromium` in a POSIX shell. Commands with variables before `node` or `npm` use POSIX syntax.
+
+### Focused keyboard checks
+
+Run these from the repository root. Check spoken announcements separately with a screen reader.
+
+| Command | What to check |
+| --- | --- |
+| `node scripts/metadata-browser.mjs` | Filter by edition, reopen the same shelf and return to its cover at 200% text. |
+| `node scripts/accessibility-browser.mjs --dialog-wraps` | Tab and Shift+Tab reveal the first and last controls in reader and Studio dialogs. |
+| `node scripts/notebook-browser.mjs --forced-colors` | In Chromium, check the zoom limit and selected note location with forced colors and reduced motion. |
+| `node scripts/audit-browser.mjs --backup-focus` | Read warnings on a short screen, cancel a replacement, verify an update and retry a failed import. |
+| `node scripts/library-browser.mjs` | Check that flagged artwork can be reached and scrolled from the Studio review summary. |
+
+### Import, recovery and performance checks
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
+
+For a slow connection test, run `VITRINE_BROWSER=chromium node scripts/queue-browser.mjs --stop-stream`. It holds the first database write, finishes the import, then interrupts a separate chapter in the middle of an image over loopback. The retry checks that ten saved pages survive and only four gaps are requested. Run `VITRINE_BROWSER=chromium node scripts/stream-frames-browser.mjs --stress` to check fragmented 12 MiB images, malformed lengths and cancellation. This second check also runs on Firefox and WebKit.
 
 The stitch suite aborts an IndexedDB write and compares original hashes, then checks immediate undo and restoration after reload. The restore suite closes a tab at three write boundaries, preserves concurrent edits, and retries an interrupted rollback.
 
 For a separate startup benchmark run `node scripts/startup-browser.mjs 1000 compact`. Choose 50, 1000 or 5000 pages, and compact (240×360 JPEGs), scan (1600×2400 synthetic pages with repeated panel patterns) or mixed (varied aspect ratios). Allow several GiB of free disk space for 5000 scans. A temporary profile restarts three times for smaller fixtures and five times at 5000 pages. The gallery and reader timings include image decoding and two frame callbacks. The reader opens automatically after the first cover is ready. Heap measures JavaScript only. Browser launch, network requests and server rendering are excluded. The OS file cache may remain warm.
 
-Set VITRINE_PAGES=5000 to run the larger benchmark with 100 titles and five browser restarts.
-
-New notes default to an original page. Choose **Joined page** for a note about the full image. To recover a missing note, open its intended page and select **Notebook**. Choose the entry marked **Link to this page** or an unavailable bookmark. Confirm only if you recognize the destination. All references to the missing ID follow that page. Choose the relinked location and **Remove manual link** to reverse this. Split joined originals first if the link belongs to an embedded page.
+For 100 synthetic titles and five restarts use `node scripts/startup-browser.mjs 5000 compact`. An explicit page count takes priority over `VITRINE_PAGES`.
 
 ## Arrange and print a volume
 
@@ -78,11 +116,11 @@ The preview has no automatic migration, native installer or background daemon. P
 
 Download a full backup and verify the .vitrine file in **Cabinet backup**. After making changes, verify that same full file and select **Download incremental backup**. Keep the original full file and the new .vitrine-delta together. The update records the current state, including deletions. It omits image bytes already in the full file. Each update needs its matching full file only. The backup index is limited to 64 MiB per file, excluding image bytes. Both files contain unencrypted private information.
 
-In a fresh profile, verify the full file, then select the update under **Verify an incremental backup**. Check the page and hidden image counts. Look for **Verified incremental backup**. If the result says **Backup contains source mismatches**, keep any older copies and read the checksum warning before deciding whether to restore. **Restore into empty cabinet** uses the older state if you have selected only the full file. Make a new full backup periodically, especially after large imports.
+In a fresh profile, verify the full file, then choose the update under **Verify an incremental backup**. Check **Selected update** against the filename you intended to use, then check the page and hidden image counts. A verified full file on its own restores the older state. Make a new full backup periodically, especially after large imports.
 
-## Reading and publishing
+The result receives focus. On a short screen, use Page Down to read a long message before tabbing to **Restore into empty cabinet**. If you see **Backup contains source mismatches**, keep any older copies and read the checksum warning before deciding whether to restore. Cancelling verification or choosing a damaged update removes the restore action. Select a valid pair again.
 
-Use **Smart collection** in the gallery to narrow the shelves. **Reading history** reopens recent pages. **Read later** orders chapters already on this device across series. A chapter without its saved page anchor needs review. **Trim margins** hides up to 12% per edge on supported browsers. Press T to compare the untrimmed page.
+## Publishing options
 
 Studio crops the original pixel margins before applying quarter turns. Cropped or rotated exports are still images, even for animated originals. Run **Check pages** to review problems before export. Archive metadata omits source addresses by default. Opting in includes web paths for that export. Check names, paths and embedded image metadata before sharing.
 
@@ -94,7 +132,7 @@ Link alternate editions in series details. Each edition keeps its own pages and 
 
 Choose a local, unencrypted PDF up to 128 MiB and 300 pages. Vitrine renders PNGs at up to twice the page dimensions, 12 megapixels and 6,000 pixels per side. Limits are 32 MiB per render and 256 MiB combined. Annotations and interactive forms are excluded. Check unusual fonts and artwork against your original. **Keep your own PDF.** Use Original PDFs in the backup panel to recover the source. Deleting a rendered page keeps the complete original while another page remains. Removing the last page can remove the attachment. Keep a separate copy.
 
-Studio can add a front and back page of text rendered as images using local fonts. Export history keeps up to 50 entries, can be cleared and is included in backups. Check the downloads folder for requested downloads.
+In **Studio**, use **Front and back** to enter a title page and closing note. Leave either field blank to omit that sheet. Check the image preview for missing characters, choose **Apply text pages**, then **Save volume**. Export history keeps up to 50 entries, can be cleared and is included in backups. Check the downloads folder for requested downloads.
 
 ## Search page text
 
@@ -110,6 +148,8 @@ Open linked editions from series details to align two chapters manually. Compare
 
 Use **Review seams** before stitching to inspect adjacent edges at full resolution. Uniform margins can be inconclusive. In Studio, insert or replace pages from another chapter of the same series. Keep donor pages in the library and resolve missing placements before exporting.
 
+If a queued address appears twice after restoring an older backup, check the selected releases and position before removing it. A stale button may no longer apply after another tab changes the queue. Review the current list before retrying.
+
 If a source changes its page count or ordering during recovery, Vitrine keeps the recorded inventory. Choose Retry when the original returns. A busy host may temporarily pause imports. Allow time before retrying.
 
 ## Large archives
@@ -118,7 +158,9 @@ Choose **Large ZIP** for a single-volume unencrypted ZIP or CBZ up to 8 GiB incl
 
 ## Print checks
 
-In Studio choose **Check pages** to review colour, transparency, low contrast and possible blank sheets. Inspect the original before changing the assembly. For duplex printing, choose the binding side and extra inner margin. Check the first two sheets in the exported PDF to confirm the alternating gutter. The browser preview has no desktop installer or automatic folder monitoring.
+In **Studio**, choose **Check pages** and **Run review**. A print preset also lets you set a resolution threshold. When the summary appears, press Tab to reach **Page findings** if any pages were flagged. Use Page Down to scroll the findings. **Download report** includes all pages, even when only the first 100 flagged rows are shown.
+
+Review counts exclude generated text sheets. Page numbers follow export order, so a front page moves the first artwork to page 2. Inspect the original before acting on a colour, transparency, contrast or possible blank-page warning. For duplex printing, check the first two exported sheets for alternating gutters.
 
 In a linked edition comparison, choose **Find similar pages** to search the second chapter for layouts resembling the first image. Review up to five suggestions. A smaller distance indicates a closer layout. Similar borders and panels can produce incorrect matches. Choose a suggestion to move the comparison without changing reading history. No match index is retained.
 
@@ -128,11 +170,11 @@ PDF progress can be cancelled during page preparation. Wait for the current oper
 
 Use current desktop Chrome for the preview. Firefox has partial fixture coverage only. **Avoid WebKit for collection work.** Automated retests passed OCR, highlights and original PDF downloads after fixes. Long-term storage and device testing are still incomplete. Do not use a private browsing window for persistent storage. This preview does not migrate your old cabinet automatically.
 
+If **Library unavailable** appears, editing has stopped. Close other Vitrine tabs and follow the warning. If a newer version is required, open that version before continuing. Otherwise check site storage and permissions, then choose **Reload Vitrine**. Keep site data intact.
+
 During folder export, cancelling may leave files already written to the new folder. Inspect it before retrying into a separate folder. A failed or cancelled job does not mark the volume as exported. ZIP64 streaming requires file picker support. Classic ZIP and CBZ still assemble a final download in memory.
 
 If a restore reports that it rolled back after running out of space, keep your backup files. Free space or use an empty browser profile and verify the same files again. For an incremental restore, select the full backup first. Avoid clearing a profile that contains your only copy.
-
-Reading settings keeps keyboard focus inside the panel. Use Done or Escape to return to the settings button. Reader shortcuts resume after closing the panel.
 
 A backup can faithfully preserve a page that was already damaged. Before restoring, check for original checksum warnings, including hidden images and pages inside a spread. Keep older backups if you see a mismatch. Pages without an original checksum can only be checked against the saved archive. Verification and restore keep the dialog open while busy.
 
@@ -186,14 +228,16 @@ If a progress save fails, the reader warns you above the page controls. After fr
 
 Moving a page out of **Held for review** can change two storage records while a backup is being prepared. If Vitrine reports a change, let edits finish in every tab and try the download again. No partial file is offered. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
 
-## Testing the offline reader
+## Browser recovery drills and the offline reader
 
-These are disposable development fixtures. They generate their own images and do not open your cabinet. The offline preview is separate from the normal web reader.
+These checks generate disposable data. The first two commands exercise browser workflows. The Electron preview is separate from the browser library.
 
-- Run `VITRINE_BROWSER=chromium npm run test:recovery` for a separate recovery drill. Repeat with `firefox` and `webkit`. The fixtures check stale tabs, interrupted restoration on startup, repeated profile restarts, repaired originals and stitch history. The regular Chromium suite also interrupts a queued chapter during a storage upgrade and verifies the missing pages after restart.
+- Run `VITRINE_BROWSER=chromium npm run test:recovery` for a separate recovery drill. Repeat with `firefox` and `webkit`. The fixtures check restored and repeated queue items, stale tabs, interrupted restoration on startup, repeated profile restarts, repaired originals and stitch history. The regular Chromium suite also interrupts a queued chapter during a storage upgrade and verifies the missing pages after restart.
 - Run `VITRINE_BROWSER=chromium VITRINE_VISUAL_PAGES=512 npm run test:reader` for the reader checks. Select `firefox` or `webkit` for the other Playwright engines. The quota case fills only an isolated browser profile. It checks the failure message, frees space and verifies the bookmark and reading position after reload.
-- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. The launcher removes the temporary directory when it exits.
+- With an existing Linux Electron executable, run `node scripts/electron-reader.mjs /absolute/path/to/electron`. The launcher builds a temporary app with its own profile. The host copies synthetic pages and records a linked page, removes the source folder and checks what the reader can still display. It corrupts a disposable managed copy to verify the error and retry path. In two more processes with separate browser profiles it verifies a moved recovery copy without the original catalog, saves an independent position and checks the next launch displays the expected chapter and pixel. The launcher removes the temporary directory when it exits.
 - To exercise the catalog and queue under the same Electron runtime, run `ELECTRON_RUN_AS_NODE=1 /absolute/path/to/electron --experimental-strip-types --test --test-concurrency=1 src/desktop/*.test.ts`.
+
+### Offline preview controls
 
 Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Direct jumps to missing references report that the source is needed. Normal page turns report how many references were skipped. A damaged managed page stops the turn and offers a retry. Escape closes the preview.
 
@@ -240,9 +284,15 @@ Check for `"verified":true` and a zero exit status. The tool checks the closed c
 
 If the check fails, retain both copies. An opened catalog may have SQLite recovery files. Leave them intact. Retry on a fresh detached snapshot with its own saved digest. This check never opens the source drive, repairs images or runs pending jobs.
 
+### Practice a recovery across two filesystems
+
+Run `node --experimental-strip-types scripts/native-recovery.mjs FIRST SECOND` with two existing scratch folders on different filesystems that support hard links. The drill creates its own temporary subdirectories and synthetic pages. It removes the simulated original, rejects an incomplete transfer, checks the intact working copy before opening it, then reconnects the input and finishes the queued job. It verifies the separate backup again and removes the temporary folders.
+
+Keep an untouched, verified snapshot on another drive. Copy its entire directory to a fresh working folder and verify that folder against the same saved digest before opening it. An ordinary SQLite open can create files beside the catalog. If the copy fails verification, use a different empty working folder and keep the backup intact.
+
 ### Publishing camera scans
 
-PDF export follows JPEG camera orientation, including mirrored scans, when fitting a page to paper. For direct JPEG embedding it removes EXIF and XMP (APP1), Photoshop (APP13) and comment segments before the first scan. The compressed picture stays intact. The original in the cabinet stays unchanged. This is not complete anonymization. Inspect titles, bookmarks, visible content and other embedded information before sharing. Original-file exports and backups can retain camera metadata.
+PDF export follows JPEG camera orientation, including mirrored scans, when fitting a page to paper. For direct JPEG embedding it removes EXIF and XMP (APP1), Photoshop (APP13) and comment segments, including between progressive scans, and discards trailing bytes after the JPEG end marker. The compressed picture stays intact. The original in the cabinet stays unchanged. This is not complete anonymization. Inspect titles, bookmarks, visible content and other embedded information before sharing. Original-file exports and backups can retain camera metadata.
 
 To reproduce the placement check run `python scripts/jpeg-publication.py` with Pillow and PyMuPDF installed and Node 22.16 on PATH. To exercise detached recovery, set `VITRINE_TEST_VOLUME` to a writable scratch folder on another filesystem than the OS temporary folder. Run `node --experimental-strip-types --test src/desktop/cross-volume.test.ts`. Use disposable storage. A failed catalog identity check requires reopening the intended library before making a fresh snapshot.
 
@@ -251,3 +301,5 @@ To reproduce the placement check run `python scripts/jpeg-publication.py` with P
 Open **Search page text** in the reader. Choose **Recognize this page** for just the current image. When other images in the chapter need text, a second button shows how many pages you can recognize together. Choose a language before starting. To exclude unread pages and later pages, check **Only pages read in this series through here** first.
 
 The chapter action uses one local worker at a time and saves each result as it finishes. It skips pages without a stored checksum and pages with current text. A blank page can be tried again. Cancel or close search to stop. Reopen search and select the remaining pages to resume. Checksum, storage or conflicting edits stop the run at the reported page. Resolve that issue first. Undoing a repair now recovers text saved for the previous image as well. This cannot reconstruct text already lost in an older version.
+
+For a development migration drill run `node scripts/profile-roundtrip.mjs ../older` from the newer checkout. Supply an earlier trusted Vitrine source checkout with its dependencies and scripts/restore-fixture.ts. The test runs both builds on disposable synthetic data, copies closed profiles and checks that editing a note with the older build leaves the newer Undo history intact. Never supply a browser profile. This checks the storage modules, not the installer.

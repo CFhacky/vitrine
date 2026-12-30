@@ -262,7 +262,8 @@ try {
     piece.sourceDigest,
   );
   // OCR on a replacement must not overwrite older searchable layers.
-  // Keep the original result above and synthesize two new indexed images.
+  // Reuse the same green image on two revisions, with different OCR.
+  // The intervening unindexed orange revision keeps dormant text.
   const layers = await page.evaluate(async (id) => {
     const { getCabinetSnapshot, replaceDamagedImage, savePageText } = window.test;
     const current = () => getCabinetSnapshot().pieces.find((row) => row.id === id);
@@ -270,29 +271,37 @@ try {
     canvas.width = canvas.height = 16;
     const ctx = canvas.getContext("2d");
     const history = [current().pageText];
-    for (const color of ["blue", "green"]) {
+    for (const color of ["blue", "green", "orange", "green"]) {
       ctx.fillStyle = color;
       ctx.fillRect(0, 0, 16, 16);
       const blob = await new Promise((resolve) => canvas.toBlob(resolve));
       const file = new File([blob], "repair.png", { type: "image/png" });
       await replaceDamagedImage(current(), current().sourceDigest, file);
+      if (color === "orange") {
+        history.push(null);
+        continue;
+      }
       const next = {
         source: color === "blue" ? "pdf" : "ocr", digest: current().sourceDigest,
-        boxes: [{ text: color, x: 0, y: 0, w: 1, h: 1 }],
+        boxes: [{ text: color + history.length, x: 0, y: 0, w: 1, h: 1 }],
       };
       await savePageText(current(), next);
-      history.push(next);
+      if (history.length === 4) {
+        const retry = { ...next, boxes: [{ ...next.boxes[0], text: "retry" }] };
+        await savePageText(current(), retry);
+        history.push(retry);
+      } else history.push(next);
     }
     return history;
   }, piece.id);
+  assert.equal(layers[2].digest, layers[4].digest, "Expected identical repeated PNGs");
   for (const layer of layers.reverse()) {
     const [row] = await load(true);
-    assert.deepEqual(row.pageText, layer);
-    assert.equal(row.sourceDigest, layer.digest);
+    assert.deepEqual(row.sourceDigest === row.pageText?.digest ? row.pageText : null, layer);
     if (row.imageRevision)
       await page.evaluate(() => window.test.undoImageReplacement(window.test.getCabinetSnapshot().pieces[0]));
   }
-  console.log("PASS prior text layers restored across two repairs and reloads.");
+  console.log("PASS prior text layers restored across four repairs and reloads.");
   if (process.env.VITRINE_OCR_PAGES) {
     const { exerciseSeries } = await import("./ocr-series.mjs");
     await exerciseSeries(page, load, Number(process.env.VITRINE_OCR_PAGES));

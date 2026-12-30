@@ -1,7 +1,7 @@
 import { degrees } from "pdf-lib";
 import { jpegOrientation } from "./jpeg-orientation.ts";
 
-// Remove EXIF/XMP, Photoshop/IPTC and comments before the first scan.
+// Remove EXIF/XMP, Photoshop/IPTC, comments and data after the end marker.
 // Keep color profiles, Adobe transforms and compressed scan bytes.
 // pdf-lib parses JPEG headers from the start of the backing buffer.
 export function publicationJpeg(bytes: Uint8Array) {

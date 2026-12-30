@@ -1,10 +1,11 @@
 // One isolated origin. Only discovery and image downloads are mocked.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { partialChapterRestart } from "./queue-restart.mjs";
+import { pressureProbe, queuePressure } from "./queue-pressure.mjs";
 
 const origin = "https://vitrine.test/";
 const entry = fileURLToPath(new URL("queue-fixture.tsx", import.meta.url)).replaceAll("\\", "/");
@@ -15,6 +16,7 @@ const [{ output }] = await build({
   resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
   plugins: [
     react(),
+    pressureProbe,
     {
       name: "queue-fixture",
       enforce: "pre",
@@ -24,7 +26,13 @@ const [{ output }] = await build({
       load(id) {
         if (id === "\0discovery")
           return `
-          export async function gatherPage({ data: { url } }) {
+          export async function gatherPage({ data: { url }, signal }) {
+            if (url === window.stallChapter) {
+              window.waitingForChapter = true;
+              signal?.addEventListener("abort", () => { window.chapterCancelled = true; });
+              // A late provider may ignore cancellation and never resolve.
+              return new Promise(() => {});
+            }
             const follow = await window.discover(url);
             if (!follow) {
               window.stalls = (window.stalls || 0) + 1;
@@ -65,9 +73,12 @@ const tail = job(9);
 const discoveries = [];
 const downloads = [];
 const errors = [];
-const browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
+// --queue-only omits the separate CDP renderer crash / restart suite.
+const queueOnly = process.argv.includes("--queue-only");
+const browser = await launchFixtureBrowser();
 const gate = Promise.withResolvers();
 try {
+  await queuePressure(browser, output.find((item) => item.type === "chunk").code, job(1), submit);
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
   context.on("page", (page) => page.on("pageerror", (err) => errors.push(err.message)));
@@ -81,10 +92,13 @@ try {
       ? route.fulfill({ body: '<!doctype html><div id="root"></div>', contentType: "text/html" })
       : route.abort(),
   );
-  async function open() {
+  async function open(reopening = false, damaged) {
     const tab = await context.newPage();
     await tab.goto(origin);
+    if (damaged)
+      await tab.evaluate((raw) => localStorage.setItem("vitrine-waiting-v1", raw), damaged);
     await tab.addScriptTag({ content: output.find((item) => item.type === "chunk").code });
+    if (reopening) await tab.getByRole("button", { name: "Add titles" }).click();
     await tab.locator("#page-url").waitFor();
     return tab;
   }
@@ -98,14 +112,70 @@ try {
       row.url,
     );
   }
+  // A damaged legacy queue must not choose the last of two different URLs.
+  const damaged =
+    '[{"url":"https://example.org/a","url":"https://example.org/private-fixture","from":"","to":""}]';
+  const blocked = await open(false, damaged);
+  await blocked.waitForFunction(() =>
+    window.vitrine.notices().includes("Saved import queue unavailable."),
+  );
+  assert.doesNotMatch(await blocked.locator("body").innerText(), /private-fixture/);
+  await submit(blocked, active);
+  await blocked.waitForFunction(() =>
+    window.vitrine.notices().includes("Could not read the saved import queue."),
+  );
+  assert.deepEqual(discoveries, []);
+  assert.equal(await blocked.evaluate(() => localStorage.getItem("vitrine-waiting-v1")), damaged);
+  await blocked.evaluate(() => localStorage.removeItem("vitrine-waiting-v1"));
+  await blocked.close();
+  console.log(
+    "PASS ambiguous local queue refused without exposing, importing or overwriting its URLs.",
+  );
+  // Older backups can contain repeated requests. An intervening selection
+  // makes removing the wrong occurrence observable after opening a new tab.
+  const seed = await open();
+  const selected = { ...active, selected: [active.url] };
+  const repeated = [active, selected, active];
+  await seed.evaluate(async (jobs) => {
+    const api = window.vitrine;
+    const key = "vitrine-waiting-v1";
+    const copy = {
+      shelves: (await api.readRawCabinet()).shelves,
+      pages: [],
+      journal: { jobs: [], quarantine: [] },
+      preferences: { [key]: JSON.stringify(jobs.slice(0, 2)) },
+    };
+    const full = await api.encodeBackup(copy);
+    copy.preferences[key] = JSON.stringify(jobs);
+    const delta = await api.encodeBackup(copy, full);
+    await api.restoreCabinetCopy(await api.decodeBackup(delta, full), [key]);
+  }, repeated);
+  await seed.close();
   const owner = await open();
+  assert.deepEqual(await rows(owner), repeated);
+  const remove = (index) =>
+    owner.getByRole("button", { name: new RegExp("^Remove item " + index + ",") });
+  await remove(3).click();
+  await remove(3).waitFor({ state: "hidden" });
+  assert.deepEqual(await rows(owner), [active, selected]);
+  await remove(2).click();
+  await remove(2).waitFor({ state: "hidden" });
+  assert.deepEqual(await rows(owner), [active]);
+  console.log(
+    "PASS restored full and incremental queue, removed just the requested occurrence after reopening.",
+  );
+
   const peer = await open();
   const rival = await open();
   const resume = (tab) => tab.getByRole("button", { name: "Resume queue", exact: true });
   await submit(owner, active);
   await owner.waitForFunction(() => window.stalls === 1);
-  await owner.getByRole("button", { name: "Stop", exact: true }).click();
+  const stop = (tab) => tab.getByRole("button", { name: "Stop", exact: true });
+  const stopped = (tab) => tab.locator('#vt-import [aria-live="polite"][aria-busy=false]');
+  await stop(owner).press("Enter");
   await resume(owner).waitFor();
+  assert.match(await stopped(owner).innerText(), /Import stopped/);
+  await stopped(owner).and(owner.locator(":focus")).waitFor();
   assert.deepEqual(await rows(owner), [active]);
   assert.deepEqual(discoveries.splice(0), [active.url]);
   await resume(owner).click();
@@ -113,7 +183,9 @@ try {
   console.log("PASS Stop interrupts stalled discovery, retains its range and releases ownership.");
   await submit(peer, next);
   await waitForRow(peer, next);
-  assert.deepEqual(await rows(peer), [active, next], "A second tab overwrote the active range");
+  await submit(peer, next);
+  await peer.waitForFunction(() => window.vitrine.notices().includes("Already queued."));
+  assert.deepEqual(await rows(peer), [active, next], "A second tab duplicated or replaced a range");
   const rejectRestore = (reason) =>
     assert.rejects(
       peer.evaluate(() =>
@@ -139,10 +211,14 @@ try {
     before.slice(2).sort((a, b) => a.from.localeCompare(b.from)),
     [removed, promoted],
   );
-  await Promise.all([
-    peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }).click(),
-    rival.getByRole("button", { name: /^Remove item .*ash-chapter-6\// }).click(),
-  ]);
+  // Both actions move the other tab's button. Dispatch to the actual
+  // elements so a pointer-up cannot land on a different row during reorder.
+  await Promise.all(
+    [
+      peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }),
+      rival.getByRole("button", { name: /^Remove item .*ash-chapter-6\// }),
+    ].map((button) => button.evaluate((element) => element.click())),
+  );
   await owner.waitForFunction(() => {
     const queue = JSON.parse(localStorage.getItem("vitrine-waiting-v1"));
     return queue.length === 3 && queue[1].from === "8";
@@ -218,13 +294,45 @@ try {
   console.log(
     "PASS closed discovery owner, competing resumes, append during streaming, six releases and six page downloads without duplicates.",
   );
+  const reopened = await open(true);
+  await submit(reopened, active);
+  await reopened.waitForFunction(
+    () =>
+      document.body.textContent.includes("Import finished") &&
+      localStorage.getItem("vitrine-waiting-v1") === "[]",
+  );
+  assert.deepEqual(downloads.slice().sort(), images);
+  assert.deepEqual(
+    await reopened.evaluate(async () =>
+      (await window.vitrine.readRawCabinet()).pages.map((page) => page.imageUrl).sort(),
+    ),
+    images,
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS resubmitted a completed range after reopening with no extra downloads or pages.",
+  );
+  await worker.evaluate((url) => {
+    window.stallChapter = url;
+  }, chapter(7));
+  await submit(worker, job(6, 7));
+  await worker.waitForFunction(() => window.waitingForChapter);
+  await stop(worker).press("Enter");
+  await stop(worker).waitFor({ state: "hidden", timeout: 5000 });
+  assert.equal(await worker.evaluate(() => window.chapterCancelled), true);
+  assert.match(await stopped(worker).innerText(), /Import stopped/);
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS Stop cancels a stalled parallel chapter request even when the provider stays pending.",
+  );
 } finally {
   gate.resolve();
   await browser.close();
 }
 
-await partialChapterRestart(
-  output.find((item) => item.type === "chunk").code,
-  [job(1), job(2)],
-  submit,
-);
+if (!queueOnly)
+  await partialChapterRestart(
+    output.find((item) => item.type === "chunk").code,
+    [job(1), job(2)],
+    submit,
+  );

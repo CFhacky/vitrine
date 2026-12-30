@@ -35,3 +35,16 @@ test("bad TIFF pointers, wrong field types and invalid orientations cannot consu
   }
   assert.throws(() => publicationJpeg(new Uint8Array([255, 216, 255, 225, 0, 20])), /segment/);
 });
+
+test("preserve stuffed bytes and restart markers while removing notes between scans and trailers", () => {
+  const first = [255, 218, 0, 2, 43, 255, 0, 254, 66, 255, 212, 12];
+  const second = [255, 218, 0, 2, 99, 255, 0, 217, 255, 217];
+  const jpeg = Uint8Array.from([
+    255, 216, ...icc, ...first, ...segment(254, 4, 1), ...segment(225, 7),
+    ...segment(237, 77), ...second, 1, 2, 3,
+  ]);
+  const expected = Uint8Array.from([255, 216, ...icc, ...first, ...second]);
+  assert.deepEqual(publicationJpeg(jpeg).data, expected);
+  assert.equal(publicationJpeg(expected).data, expected);
+  assert.throws(() => publicationJpeg(expected.subarray(0, -2)), /end marker/);
+});

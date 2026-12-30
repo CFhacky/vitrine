@@ -8,7 +8,7 @@ import { previewTransfer } from "../src/desktop/transfer.ts";
 import { decodeBackup } from "../src/lib/backup.ts";
 import { openOfflineBook } from "../src/desktop/offline-book.ts";
 
-export async function checkOfflineOrientation(page) {
+async function withCameraSnapshot(page, check) {
   const jpeg = Buffer.from(
     await page.evaluate(() => {
       const canvas = document.createElement("canvas");
@@ -56,8 +56,10 @@ export async function checkOfflineOrientation(page) {
     await rm(root, { recursive: true });
     assert.equal((await verifyRecoverySnapshot(saved.directory, saved.catalogDigest)).objects, 8);
     const offline = await openLocalLibrary(saved.directory);
+    let transfer;
     try {
-      const { pages } = await decodeBackup(await previewTransfer(offline, "Camera"));
+      transfer = await previewTransfer(offline, "Camera");
+      const { pages } = await decodeBackup(transfer);
       assert.equal(pages.length, 8);
       for (const [i, item] of pages.entries()) {
         assert.deepEqual(
@@ -70,7 +72,15 @@ export async function checkOfflineOrientation(page) {
     } finally {
       offline.close();
     }
-    const book = await openOfflineBook(saved.directory);
+    await check(saved.directory, originals, transfer);
+  } finally {
+    await rm(home, { recursive: true, force: true, maxRetries: 3 });
+  }
+}
+
+export async function checkOfflineOrientation(page) {
+  await withCameraSnapshot(page, async (directory, originals) => {
+    const book = await openOfflineBook(directory);
     const expected = ["RGBY", "GRYB", "YBGR", "BYRG", "RBGY", "BRYG", "YGBR", "GYRB"];
     try {
       for (let n = 1; n <= 8; n++) {
@@ -111,10 +121,71 @@ export async function checkOfflineOrientation(page) {
     } finally {
       book.close();
     }
-  } finally {
-    await rm(home, { recursive: true, force: true, maxRetries: 3 });
-  }
+  });
   console.log(
     "PASS disconnected JPEG recovery and native transfer, 8 camera orientations and 32 corner samples.",
+  );
+}
+
+// Use the real backup picker twice, in separate profiles. Reload before
+// sampling so a correct in-memory preview cannot hide stale IndexedDB rows.
+export async function checkCameraBackup(page, freshPage) {
+  await withCameraSnapshot(page, async (_directory, originals, transfer) => {
+    const restore = async (input) => {
+      const target = await freshPage();
+      const click = (name) => target.getByRole("button", { name, exact: true }).click();
+      await click("Cabinet backup");
+      await target.locator("input[accept='.vitrine']").setInputFiles(input);
+      await click("Restore into empty cabinet");
+      await target.locator(".vt-volume").first().waitFor();
+      await target.reload();
+      await target.locator(".vt-volume").first().waitFor();
+      const rows = await target.evaluate(async () => {
+        const c = window.cabinet;
+        const pieces = c
+          .getCabinetSnapshot()
+          .pieces.slice()
+          .sort((a, b) => a.order - b.order);
+        return Promise.all(
+          pieces.map(async (p) => {
+            const blob = c.pieceBlob(p.id);
+            const image = await createImageBitmap(blob);
+            try {
+              return {
+                declared: [p.width, p.height],
+                decoded: [image.width, image.height],
+                bytes: Array.from(new Uint8Array(await blob.arrayBuffer())),
+              };
+            } finally {
+              image.close();
+            }
+          }),
+        );
+      });
+      assert.equal(rows.length, 8);
+      for (const [i, row] of rows.entries()) {
+        assert.deepEqual(row.declared, row.decoded, "Stored camera dimensions " + (i + 1));
+        assert.deepEqual(row.decoded, i < 4 ? [120, 80] : [80, 120]);
+        assert.deepEqual(Buffer.from(row.bytes), originals[i]);
+      }
+      return target;
+    };
+    const first = await restore({
+      name: "camera.vitrine",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from(await transfer.arrayBuffer()),
+    });
+    await first.getByRole("button", { name: "Cabinet backup", exact: true }).click();
+    const [copy] = await Promise.all([
+      first.waitForEvent("download"),
+      first.getByRole("button", { name: "Download backup", exact: true }).click(),
+    ]);
+    const second = await restore(await copy.path());
+    await copy.delete();
+    await first.close();
+    await second.close();
+  });
+  console.log(
+    "PASS native camera transfer, two empty-profile restores, full backup and 8 JPEGs after both reloads.",
   );
 }

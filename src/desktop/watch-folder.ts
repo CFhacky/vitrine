@@ -1,5 +1,5 @@
 import { ignoreObserverRejection } from "./observer.ts";
-import { storageFailure } from "./storage-failure.ts";
+import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { openLocalLibrary } from "./local-library.ts";
@@ -24,21 +24,25 @@ export async function watchFolder(
   onError: (error: unknown) => void,
 ) {
   // The catalog checks identity when importing. Empty scans never call
-  // ingest, so independently verify the watched folder before reporting loss.
+  // reconcileImage, so independently verify the watched folder before reporting loss.
   // stat follows a junction back to a moved directory. Match the canonical
   // path used by the catalog binding as well as the underlying directory.
-  const approved = await realpath(source);
-  const identity = await stat(approved, { bigint: true });
+  const approved = await realpath(source).catch(throwSourceUnavailable);
+  const identity = await stat(approved, { bigint: true }).catch(throwSourceUnavailable);
   async function checkSource() {
-    const current = await stat(source, { bigint: true });
+    const current = await stat(source, { bigint: true }).catch(throwSourceUnavailable);
     if (
       current.dev !== identity.dev ||
       current.ino !== identity.ino ||
-      (await realpath(source)) !== approved
+      (await realpath(source).catch(throwSourceUnavailable)) !== approved
     )
-      throw Error("Watched source changed. Reconnect the original folder and restart the watch.");
+      throw new SourceUnavailable(
+        "Watched source changed. Reconnect the original folder and restart the watch.",
+      );
   }
-  const db = await openLocalLibrary(directory, source);
+  // Use the approved path throughout. Re-resolving a picker junction can
+  // bind the catalog to a different tree than the one checked above.
+  const db = await openLocalLibrary(directory, approved, "open", identity);
   const controller = new AbortController();
   const { signal } = controller;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -48,7 +52,7 @@ export async function watchFolder(
     do {
       pending = false;
       await checkSource();
-      const files = (await readdir(source, { withFileTypes: true }))
+      const files = (await readdir(approved, { withFileTypes: true }).catch(throwSourceUnavailable))
         .filter((file) => file.isFile() && watchedImage(file.name))
         .map((file) => file.name)
         .sort();
@@ -63,7 +67,7 @@ export async function watchFolder(
       for (const name of files) {
         signal.throwIfAborted();
         try {
-          saved += await db.ingest([name], mode, signal);
+          saved += await db.reconcileImage(name, mode, signal);
         } catch (error) {
           signal.throwIfAborted();
           // A catalog or volume failure affects the scan. Repeating it for
@@ -92,12 +96,17 @@ export async function watchFolder(
     return running;
   }
   try {
-    const watcher = watch(source, () => {
+    const watcher = watch(approved, () => {
       if (signal.aborted) return;
       clearTimeout(timer);
       timer = setTimeout(rescan, 150);
     });
-    watcher.on("error", (error) => ignoreObserverRejection(onError(error)));
+    watcher.on("error", () => {
+      if (!signal.aborted)
+        ignoreObserverRejection(
+          onError(new SourceUnavailable("Source watch unavailable. Restart the watch.")),
+        );
+    });
     let closing: Promise<void> | undefined;
     void rescan();
     return {
@@ -111,8 +120,8 @@ export async function watchFolder(
         return closing;
       },
     };
-  } catch (error) {
+  } catch {
     db.close();
-    throw error;
+    throwSourceUnavailable();
   }
 }

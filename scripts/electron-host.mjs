@@ -2,18 +2,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
 import { once } from "node:events";
-import { openLocalLibrary } from "../src/desktop/local-library.ts";
+import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 import { openResumableBook } from "../src/desktop/offline-resume.ts";
 
 const source = join(__dirname, "fixture-input");
-const storage = join(__dirname, "fixture-catalog");
+const phase = process.env.VITRINE_ELECTRON_FIXTURE;
+const storage = join(__dirname, phase === "initial" ? "fixture-catalog" : "recovered");
+const receipt = join(__dirname, "catalog-digest");
 
 // Run the same bundled catalog code off the Electron main thread. The
 // first worker exits after staging one object, before SQLite publication.
@@ -30,54 +32,65 @@ async function resumeJob() {
 }
 
 async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
-  const profile = join(__dirname, "profile");
+  const profile = join(__dirname, "profile-" + phase);
   mkdirSync(profile, { recursive: true });
   app.setPath("userData", profile);
   app.setPath("sessionData", profile);
   app.disableHardwareAcceleration();
   await app.whenReady();
-  await mkdir(source);
-  await mkdir(storage);
-  await mkdir(join(source, "ch2"));
-  await mkdir(join(source, "ch10"));
+  if (phase === "restore") {
+    const digest = await readFile(receipt, "utf8");
+    assert.deepEqual(await verifyRecoverySnapshot(storage, digest), {
+      revisions: 3,
+      references: 1,
+      queued: 0,
+      objects: 2,
+    });
+  }
   // Native Linux bitmap pixels are BGRA.
   const png = (pixel) =>
     nativeImage.createFromBitmap(Buffer.from(pixel), { width: 1, height: 1 }).toPNG();
   const red = png([0, 0, 255, 255]);
   const blue = png([255, 0, 0, 255]);
-  await writeFile(join(source, "ch2/2.png"), red);
-  await writeFile(join(source, "ch2/10.png"), blue);
-  await writeFile(join(source, "ch10/1.png"), blue);
-  let id;
-  const writer = await openLocalLibrary(storage, source);
-  try {
-    id = await writer.queueCopy(["ch10/1.png", "ch2/2.png"]);
-    await writer.ingest(["ch2/10.png"], "reference");
-  } finally {
-    writer.close();
-  }
-  for (const interrupt of [true, false]) {
-    const worker = new Worker(__filename, { workerData: { id, interrupt } });
-    const [code] = await once(worker, "exit");
-    assert.equal(code, interrupt ? 37 : 0);
-    const check = await openLocalLibrary(storage);
+  if (phase === "initial") {
+    await mkdir(source);
+    await mkdir(storage);
+    await mkdir(join(source, "ch2"));
+    await mkdir(join(source, "ch10"));
+    await writeFile(join(source, "ch2/2.png"), red);
+    await writeFile(join(source, "ch2/10.png"), blue);
+    await writeFile(join(source, "ch10/1.png"), blue);
+    let id;
+    const writer = await openLocalLibrary(storage, source);
     try {
-      assert.equal(check.list().length, interrupt ? 1 : 3);
-      const inventory = await check.inventory();
-      assert.equal(inventory.queued, interrupt ? 1 : 0);
-      assert.equal(inventory.managed, interrupt ? 0 : 2);
-      assert.equal(inventory.missing, 0);
-      assert.equal(inventory.unreferenced, 0);
-      assert.equal(inventory.staging, 0);
-      assert.deepEqual(
-        check.pendingCopies().map((row) => [row.id, row.pages]),
-        interrupt ? [[id, 2]] : [],
-      );
+      id = await writer.queueCopy(["ch10/1.png", "ch2/2.png"]);
+      await writer.ingest(["ch2/10.png"], "reference");
     } finally {
-      check.close();
+      writer.close();
     }
+    for (const interrupt of [true, false]) {
+      const worker = new Worker(__filename, { workerData: { id, interrupt } });
+      const [code] = await once(worker, "exit");
+      assert.equal(code, interrupt ? 37 : 0);
+      const check = await openLocalLibrary(storage);
+      try {
+        assert.equal(check.list().length, interrupt ? 1 : 3);
+        const inventory = await check.inventory();
+        assert.equal(inventory.queued, interrupt ? 1 : 0);
+        assert.equal(inventory.managed, interrupt ? 0 : 2);
+        assert.equal(inventory.missing, 0);
+        assert.equal(inventory.unreferenced, 0);
+        assert.equal(inventory.staging, 0);
+        assert.deepEqual(
+          check.pendingCopies().map((row) => [row.id, row.pages]),
+          interrupt ? [[id, 2]] : [],
+        );
+      } finally {
+        check.close();
+      }
+    }
+    await rm(source, { recursive: true });
   }
-  await rm(source, { recursive: true });
   async function checkCopies(damaged) {
     const catalog = await openLocalLibrary(storage);
     try {
@@ -91,6 +104,8 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
   }
   await checkCopies(0);
   let book = await openResumableBook(storage);
+  if (phase === "restore") assert.equal(book.resume().status, "none");
+  if (phase === "reopen") assert.deepEqual(book.resume(), { status: "ready", ordinal: 3 });
   let window;
   try {
     window = new BrowserWindow({
@@ -225,6 +240,15 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     const click = (name) =>
       inspect(`Array.from(document.querySelectorAll("button"))
       .find(button => button.textContent.trim() === ${JSON.stringify(name)}).click()`);
+    if (phase === "reopen") {
+      await expectPage("Chapter 2 · Page 1", [0, 0, 255, 255]);
+      assert.deepEqual(reads, [3]);
+      assert.equal(denied, 0);
+      console.log(
+        "PASS Electron new process resumed recovered copy at exact chapter and blue pixel.",
+      );
+      return;
+    }
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
     await click("Next page");
     await expectPage("Chapter 2 · Page 1 Skipped 1", [0, 0, 255, 255]);
@@ -234,6 +258,14 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       assert.deepEqual(book.resume(), { status: "ready", ordinal });
     }
     await expectBookmark(3);
+    if (phase === "restore") {
+      assert.deepEqual(reads, [1, 3]);
+      assert.equal(denied, 0);
+      console.log(
+        "PASS Electron moved snapshot verified offline, independent bookmark saved after linked gap.",
+      );
+      return;
+    }
     book.close();
     book = await openResumableBook(storage);
     await window.loadURL(entry);
@@ -329,6 +361,16 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     assert.equal(await inspect('document.querySelector("canvas") === null'), true);
     assert.deepEqual(reads, [1, 3, 3, 1, 1, 1, 3, 1, 3, 1, 3]);
     assert.equal(await readFile(marker, "utf8"), "broken");
+    // A clean host should open the detached backup without the broken
+    // progress marker, input drive or the original catalog.
+    const live = await openLocalLibrary(storage);
+    try {
+      const { directory, catalogDigest } = await live.snapshot(__dirname);
+      await writeFile(receipt, catalogDigest, { flag: "wx" });
+      await rename(directory, join(__dirname, "recovered"));
+    } finally {
+      live.close();
+    }
     assert.equal(denied, 0);
     console.log(
       "PASS Electron interrupted worker, object inventory and checksums, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and host read cancellation.",
