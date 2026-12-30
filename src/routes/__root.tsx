@@ -1,5 +1,5 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
-import { Toaster } from "sonner";
+import { CabinetNotifications } from "../components/cabinet/notifications";
 import appCss from "../styles.css?url";
 
 const APP_NAME = "Vitrine";
@@ -14,12 +14,6 @@ export const Route = createRootRoute({
       { name: "theme-color", content: "#e4e6ea" },
     ],
     links: [
-      { rel: "preconnect", href: "https://fonts.googleapis.com" },
-      { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
-      {
-        rel: "stylesheet",
-        href: "https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600&display=swap",
-      },
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
       { rel: "stylesheet", href: appCss },
     ],
@@ -31,17 +25,7 @@ export const Route = createRootRoute({
       </head>
       <body>
         <Outlet />
-        <Toaster
-          theme="light"
-          position="bottom-center"
-          toastOptions={{
-            style: {
-              background: "var(--color-surface)",
-              color: "var(--color-fg)",
-              border: "1px solid var(--color-line)",
-            },
-          }}
-        />
+        <CabinetNotifications />
         <Scripts />
       </body>
     </html>

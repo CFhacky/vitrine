@@ -165,3 +165,10 @@ test("extracts image arrays from __NEXT_DATA__ scripts", () => {
     ["https://cdn.example/p1.jpg", "https://cdn.example/p2.jpg", "https://cdn.example/p3.jpg"],
   );
 });
+
+
+test("menu extraction shares the chapter parser for decimal and special releases", () => {
+  const base = "https://example.org/comic/ash-";
+  const html = '<option value="/comic/ash-chapter-13">13</option><a href="/comic/ash-chapter-12.5">12.5</a><a href="/comic/ash-special-1">Extra</a>';
+  assert.deepEqual(listFollowLinks(html, base + "chapter-12"), [base+"chapter-12.5",base+"chapter-13",base+"special-1"]);
+});

@@ -1,0 +1,140 @@
+.ve-compare {
+  position: fixed;
+  inset: 0;
+  z-index: 51;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--color-surface);
+  color: var(--color-fg);
+  display: flex;
+  flex-direction: column;
+  padding: clamp(10px, 2vw, 24px);
+  gap: 0.6rem;
+  overflow-wrap: anywhere;
+}
+.ve-compare h2 {
+  font: 600 1.55rem var(--font-display);
+}
+.ve-compare p,
+.ve-compare legend {
+  font-size: 0.875rem;
+  color: var(--color-muted);
+}
+.ve-compare button {
+  min-height: 44px;
+  padding-inline: 0.4rem;
+  color: var(--color-brass);
+  font-weight: 600;
+}
+.ve-compare button:disabled {
+  color: var(--color-muted);
+  opacity: 0.7;
+}
+.ve-compare button:enabled:hover {
+  text-decoration: underline;
+}
+.ve-compare [aria-label="Close comparison"] {
+  margin-left: auto;
+  min-width: 44px;
+}
+.ve-bar,
+.ve-bar label {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.ve-bar label {
+  min-height: 44px;
+}
+.ve-bar input {
+  accent-color: var(--color-brass);
+}
+.ve-bar label.ve-opacity {
+  display: grid;
+  /* Reserve the value column so the track stays put from 0% to 100%. */
+  grid-template-columns: minmax(0, 1fr) 4.75ch;
+  width: min(100%, 18rem);
+}
+.ve-opacity input[type="range"] {
+  grid-area: 2 / 1 / 3 / 3;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+}
+.ve-opacity span {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ve-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+/* Stack the selectors when large text would clip both release names.
+   The images below keep their shared two-column grid. */
+.ve-pair:not(.ve-images) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.ve-compare fieldset {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+.ve-compare select,
+.ve-compare strong {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  flex: auto;
+}
+.ve-compare select {
+  padding-inline: min(0.45rem, 6px);
+  border: 1px solid var(--color-line);
+  background: var(--color-raised);
+}
+.ve-compare strong {
+  display: flex;
+  align-items: center;
+}
+.ve-images {
+  /* Keep the entire focused panel visible, even with a tall overlay. */
+  min-height: 0;
+  flex: 1 0 min(15rem, 90dvh);
+  grid-template-rows: minmax(0, 1fr);
+  background: #131416;
+}
+.ve-images:focus {
+  outline: 2px solid var(--color-brass);
+  outline-offset: 2px;
+}
+.ve-images img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  min-height: 0;
+}
+.ve-images[data-overlay="true"] img {
+  grid-area: 1/1/2/3;
+}
+@media (max-width: 620px) {
+  .ve-compare select,
+  .ve-compare strong {
+    width: 100%;
+  }
+  .ve-bar {
+    gap: 0.2rem 0.6rem;
+  }
+}
+
+.ve-lookup {
+  border-top: 1px solid var(--color-line);
+}
+.ve-lookup button[aria-pressed="true"] {
+  background: var(--color-brass);
+  color: var(--color-on-accent);
+  border-radius: 4px;
+}

@@ -1,0 +1,247 @@
+.vm-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: #15120f9c;
+}
+.vm-window {
+  position: fixed;
+  z-index: 51;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  width: min(36rem, 100% - 2rem);
+  max-height: calc(100dvh - 2rem);
+  background: var(--color-surface);
+  color: var(--color-fg);
+  border: 1px solid var(--color-line);
+  box-shadow: 0 12px 70px #0003;
+  --vm-pad: clamp(0.85rem, 3vw, 1.4rem);
+  overflow-wrap: anywhere;
+}
+.vm-window header,
+.vm-window nav,
+.vm-window footer {
+  flex: none;
+  padding-inline: var(--vm-pad);
+}
+.vm-window header {
+  padding-top: var(--vm-pad);
+  align-items: flex-start;
+}
+.vm-window header > div {
+  flex: 1;
+  min-width: 0;
+}
+.vm-window h2 {
+  font: bold 1.65rem/1.05 var(--font-display);
+  margin-bottom: 0.4rem;
+}
+.vm-window p {
+  color: var(--color-muted);
+  font-size: 0.875rem;
+}
+.vm-window nav {
+  display: flex;
+  gap: 1rem;
+  border-bottom: 1px solid var(--color-line);
+  padding-top: 0.5rem;
+}
+.vm-window nav button {
+  color: var(--color-muted);
+}
+.vm-window nav [aria-pressed="true"] {
+  color: var(--color-brass);
+  box-shadow: inset 0 -2px currentColor;
+}
+.vm-flex,
+.vm-trigger,
+.vm-window button,
+.vm-buttons,
+.vm-buttons button,
+.vm-links summary,
+.vm-byline {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+.vm-flex {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.vm-window button,
+.vm-buttons button,
+.vm-trigger {
+  min-height: 42px;
+  color: var(--color-brass);
+  font-weight: 600;
+}
+.vm-window button:disabled {
+  opacity: 0.55;
+}
+.vm-window button.vm-delete,
+.vm-window [role="alert"] {
+  color: var(--color-danger);
+}
+.vm-window button.vm-save {
+  background: var(--color-brass);
+  color: var(--color-on-accent);
+  padding: 0.5rem 1.1rem;
+}
+.vm-window footer {
+  border-top: 1px solid var(--color-line);
+  padding-block: 0.75rem;
+}
+.vm-content {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: var(--vm-pad);
+  overscroll-behavior: contain;
+}
+.vm-form,
+.vm-arc {
+  display: grid;
+  gap: 0.8rem;
+}
+.vm-form label,
+.vm-arc label {
+  min-width: 0;
+  font-weight: 500;
+  font-size: 0.925rem;
+}
+.vm-window input:not([type="checkbox"]),
+.vm-window select,
+.vm-window textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0.6rem;
+  border: 1px solid var(--color-muted);
+  color: var(--color-fg);
+  background: var(--color-raised);
+  margin-top: 0.25rem;
+  font-size: 1rem;
+  font-weight: 400;
+}
+.vm-pair,
+.vm-range {
+  display: grid;
+  gap: 0.6rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.vm-range {
+  align-items: end;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+}
+.vm-picker {
+  margin-bottom: 0.8rem;
+}
+.vm-picker select {
+  flex: 1 1 8rem;
+  margin: 0;
+}
+.vm-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr));
+  border-block: 1px solid var(--color-line);
+  max-height: 12rem;
+  overflow: auto;
+}
+.vm-choices label {
+  display: flex;
+  align-items: center;
+  min-height: 42px;
+  gap: 0.5rem;
+  padding-inline: 0.4rem;
+  cursor: pointer;
+}
+.vm-choices label:has(:checked) {
+  background: var(--color-raised);
+  color: var(--color-brass);
+}
+.vm-choices input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.vm-summary {
+  padding: 0.15rem 1rem;
+  border-bottom: 1px solid var(--color-line);
+  font-size: 0.9rem;
+}
+.vm-byline,
+.vm-buttons {
+  flex-wrap: wrap;
+}
+.vm-byline {
+  color: var(--color-muted);
+  flex: 1 1 8rem;
+}
+.vm-tag {
+  color: var(--color-brass);
+}
+.vm-note {
+  white-space: pre-wrap;
+  padding-bottom: 0.8rem;
+  max-width: 65ch;
+}
+.vm-summary summary {
+  min-height: 40px;
+  line-height: 1.3;
+  padding-block: 0.6rem;
+  cursor: pointer;
+}
+.vm-links summary {
+  font-size: 1.1rem;
+  font-family: var(--font-display);
+  font-weight: 600;
+}
+.vm-links small {
+  color: var(--color-muted);
+  font: normal 0.82rem var(--font-sans);
+}
+.vm-links details[open] summary svg {
+  transform: rotate(180deg);
+}
+.vm-buttons {
+  padding-bottom: 0.6rem;
+}
+.vm-buttons button {
+  border: 1px solid var(--color-line);
+  padding: 0.4rem 0.6rem;
+}
+@media (max-width: 799px) {
+  .vm-summary {
+    padding-inline: 0;
+  }
+}
+/* A narrow header can wrap to several lines with enlarged text. Let the
+   whole dialog scroll when its header and footer could hide the editor. */
+@media (max-width: 799px), (max-height: 700px) {
+  .vm-window { scroll-padding-block: 4px; }
+  .vm-content { flex: none; overflow: visible; }
+  .vm-window textarea { max-height: 60dvh; }
+}
+@media (max-width: 480px) {
+  .vm-window {
+    width: calc(100% - 1rem);
+    max-height: calc(100dvh - 1rem);
+  }
+  .vm-pair,
+  .vm-range {
+    grid-template-columns: 1fr;
+  }
+  .vm-summary .vm-byline:empty {
+    display: none;
+  }
+  .vm-window nav {
+    font-size: 0.9rem;
+  }
+}
+
+.vm-editions { display:flex; flex-wrap:wrap; align-items:center; gap:.25rem 1rem; margin-top:.25rem; }
+.vm-editions span { font-size:.85rem; color:var(--color-muted); }
+.vm-editions button { min-height:44px; text-align:left; color:var(--color-brass); font-weight:600; }
+.vm-editions button:hover { text-decoration:underline; text-underline-offset:.2em; }

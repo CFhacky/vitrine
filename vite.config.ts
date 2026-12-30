@@ -6,7 +6,7 @@ import { nitro } from "nitro/vite";
 
 export default defineConfig(({ command, isPreview }) => ({
   server: {
-    host: "0.0.0.0",
+    host: "127.0.0.1",
     port: 8080,
     strictPort: true,
   },
@@ -14,6 +14,17 @@ export default defineConfig(({ command, isPreview }) => ({
     host: "127.0.0.1",
     port: 8081,
     strictPort: true,
+  },
+  // The generated hydration entry imports these after the first scan.
+  // Prebundle them with the client so the first navigation keeps one
+  // dependency version while the launcher and browser start together.
+  optimizeDeps: {
+    include: [
+      "@tanstack/router-core",
+      "@tanstack/router-core/isServer",
+      "@tanstack/router-core/ssr/client",
+      "seroval",
+    ],
   },
   resolve: { tsconfigPaths: true },
   plugins: [

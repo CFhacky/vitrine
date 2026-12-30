@@ -1,3 +1,4 @@
+import { hostScheduler, requestWithRetries } from "./host-scheduler.ts";
 import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import http from "node:http";
 import https from "node:https";
@@ -5,6 +6,7 @@ import { lookup } from "node:dns/promises";
 import type { LookupOptions } from "node:dns";
 import { BlockList, isIP } from "node:net";
 
+const schedule = hostScheduler();
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -188,12 +190,18 @@ function imageHeader(contentType: string, finalUrl: string): boolean {
   return /\.(?:jpe?g|png|gif|webp|avif)(?:$|\?)/i.test(finalUrl);
 }
 
-function safeReferer(referer: string | undefined, fallbackOrigin: string): string {
-  if (!referer) return `${fallbackOrigin}/`;
+// Calculate the header again at each redirect. The destination may need
+// the chapter path on its own origin, never its query or fragment.
+function safeReferer(referer: string | undefined, destination: URL) {
+  if (!referer) return { Referer: destination.origin + "/" };
   try {
-    return parsePublicUrl(referer).href;
+    const source = parsePublicUrl(referer);
+    if (source.protocol === "https:" && destination.protocol === "http:") return {};
+    return {
+      Referer: source.origin + (source.origin === destination.origin ? source.pathname : "/"),
+    };
   } catch {
-    return `${fallbackOrigin}/`;
+    return {};
   }
 }
 
@@ -208,28 +216,9 @@ export async function fetchPublic(
     const url = parsePublicUrl(current);
     if (seen.has(url.href)) throw new Error("That address redirected in a loop.");
     seen.add(url.href);
-    let step: Step | null = null;
-    let lastError: Error | null = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (options.signal?.aborted) throw new Error("Request aborted.");
-      try {
-        const got = await sendOnce(url, options);
-        if (got.kind === "done" && (got.status === 429 || got.status >= 500) && attempt < 2) {
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
-          continue;
-        }
-        step = got;
-        lastError = null;
-        break;
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error("That site could not be reached.");
-        if (options.signal?.aborted) throw lastError;
-        const transient = /took too long|could not be reached|connection dropped/i.test(lastError.message);
-        if (!transient || attempt === 2) throw lastError;
-        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
-      }
-    }
-    if (!step) throw lastError ?? new Error("That site could not be reached.");
+    const step = await requestWithRetries(schedule, bareHost(url.hostname), options.signal, () =>
+      sendOnce(url, options),
+    );
     if (step.kind === "redirect") {
       current = new URL(step.location, url).href;
       continue;
@@ -247,7 +236,7 @@ export async function fetchPublic(
 
 type Step =
   | { kind: "redirect"; location: string }
-  | { kind: "done"; status: number; contentType: string; body: Buffer | null; imageHeader: boolean };
+  | { kind: "done"; retryAfter?: string; status: number; contentType: string; body: Buffer | null; imageHeader: boolean };
 
 function sendOnce(
   url: URL,
@@ -299,7 +288,7 @@ function sendOnce(
               Accept: options.accept,
               "Accept-Language": "en",
               "Accept-Encoding": options.prefer === "image" ? "identity" : "gzip, deflate, br",
-              Referer: safeReferer(options.referer, url.origin),
+              ...safeReferer(options.referer, url),
             },
             lookup: pinLookup(resolved.address, resolved.family),
           },
@@ -312,6 +301,11 @@ function sendOnce(
               return;
             }
             const contentType = String(res.headers["content-type"] || "").split(";")[0]?.trim() || "";
+            if (status === 429 || status >= 500) {
+              res.destroy();
+              finish({ kind: "done", status, retryAfter: res.headers["retry-after"], contentType, body: null, imageHeader: false });
+              return;
+            }
             const asImage = options.prefer === "page" && imageHeader(contentType, url.href);
             if (asImage) {
               res.destroy();

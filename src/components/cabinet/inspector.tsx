@@ -1,3 +1,5 @@
+import { dialogFocus } from "./dialog-focus";
+import { useModalFocus } from "./use-modal-focus";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Download, ExternalLink, X } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -57,6 +59,7 @@ export function Inspector({
   onPrev?: () => void;
   onNext?: () => void;
 }) {
+  const focus = useModalFocus();
   const [title, setTitle] = useState("");
   const [artist, setArtist] = useState("");
   const [notes, setNotes] = useState("");
@@ -89,13 +92,13 @@ export function Inspector({
     <Dialog.Root open={piece !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-surface text-fg md:inset-6 md:m-auto md:h-fit md:max-h-stage md:max-w-5xl md:rounded-lg md:border md:border-line">
+        <Dialog.Content {...dialogFocus} {...focus} className="fixed inset-0 z-50 flex flex-col overflow-y-auto bg-surface text-fg md:inset-6 md:m-auto md:h-fit md:max-h-stage md:max-w-5xl md:rounded-lg md:border md:border-line">
           <Dialog.Title className="sr-only">{piece?.title || "Picture"}</Dialog.Title>
           <Dialog.Description className="sr-only">
             Edit the title, shelf, tags, and notes for this picture.
           </Dialog.Description>
           {piece ? (
-            <div className="grid md:grid-cols-2">
+            <div className="grid grid-cols-1 wrap-anywhere md:grid-cols-2">
               <div className="flex items-center justify-center bg-bg p-4 md:p-6">
                 {preview ? (
                   <img
@@ -105,7 +108,7 @@ export function Inspector({
                   />
                 ) : null}
               </div>
-              <div className="flex flex-col gap-4 p-4 md:p-6">
+              <div className="flex min-w-0 flex-col gap-4 p-4 md:p-6">
                 <div className="flex items-start justify-between gap-3">
                   <p className="font-display text-2xl leading-tight">{title || "Untitled"}</p>
                   <Dialog.Close className="inline-flex size-11 shrink-0 items-center justify-center rounded-md border border-line text-fg hover:border-brass" aria-label="Close">
@@ -118,7 +121,7 @@ export function Inspector({
                     value={title}
                     onChange={(event) => setTitle(event.target.value)}
                     onBlur={() => void save({ title })}
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
@@ -127,7 +130,7 @@ export function Inspector({
                     value={artist}
                     onChange={(event) => setArtist(event.target.value)}
                     onBlur={() => void save({ artist })}
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
@@ -135,7 +138,7 @@ export function Inspector({
                   <select
                     value={piece.shelfId}
                     onChange={(event) => void save({ shelfId: event.target.value })}
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case"
                   >
                     {shelves.map((shelf) => (
                       <option key={shelf.id} value={shelf.id}>
@@ -151,7 +154,7 @@ export function Inspector({
                     onChange={(event) => setTags(event.target.value)}
                     onBlur={() => void save({ tags: parseTags(tags) })}
                     placeholder="study, night, reference"
-                    className="h-11 rounded-md border border-line bg-bg px-3 text-base tracking-normal text-fg normal-case placeholder:text-muted"
+                    className="h-11 rounded-md border border-muted bg-bg px-3 text-base tracking-normal text-fg normal-case placeholder:text-muted"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-sm text-muted">
@@ -161,7 +164,7 @@ export function Inspector({
                     onChange={(event) => setNotes(event.target.value)}
                     onBlur={() => void save({ notes })}
                     rows={4}
-                    className="rounded-md border border-line bg-bg px-3 py-2 text-base tracking-normal text-fg normal-case"
+                    className="rounded-md border border-muted bg-bg px-3 py-2 text-base tracking-normal text-fg normal-case"
                   />
                 </label>
                 <p className="text-sm text-muted">
@@ -183,7 +186,7 @@ export function Inspector({
                 ) : (
                   <p className="text-sm text-muted">Added from this device.</p>
                 )}
-                <div className="mt-auto flex flex-wrap gap-2">
+                <div className="mt-auto flex flex-wrap gap-2 [&_button]:max-w-full [&_a]:max-w-full">
                   {onPrev ? <Button tone="quiet" onClick={onPrev}>Previous</Button> : null}
                   {onNext ? <Button tone="quiet" onClick={onNext}>Next</Button> : null}
                   {preview ? (

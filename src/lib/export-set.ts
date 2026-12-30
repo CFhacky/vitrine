@@ -1,3 +1,5 @@
+import { ExportIssue } from "./export-issue.ts";
+import { checkedArchive, type ArchiveFiles } from "./stream-archive.ts";
 export type NamedFile = { name: string; blob: Blob };
 
 const EXT: Record<string, string> = {
@@ -26,15 +28,6 @@ export function pictureFileName(title: string, index: number, mime: string, used
   return name;
 }
 
-function crc32(bytes: Uint8Array): number {
-  let crc = ~0;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
-  return ~crc >>> 0;
-}
-
 function u16(value: number): Uint8Array {
   const bytes = new Uint8Array(2);
   new DataView(bytes.buffer).setUint16(0, value, true);
@@ -47,7 +40,7 @@ function u32(value: number): Uint8Array {
   return bytes;
 }
 
-function join(parts: Uint8Array[]): Uint8Array {
+function join(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const size = parts.reduce((sum, part) => sum + part.length, 0);
   const out = new Uint8Array(size);
   let offset = 0;
@@ -59,70 +52,105 @@ function join(parts: Uint8Array[]): Uint8Array {
 }
 
 /** A stored (uncompressed) zip. Pictures are already compressed, so deflate would not help. */
-export async function zipStored(files: NamedFile[]): Promise<Blob> {
+export async function zipStored(
+  files: ArchiveFiles,
+  signal: AbortSignal = new AbortController().signal,
+  progress?: (done: number,total: number) => void,
+): Promise<Blob> {
   const encoder = new TextEncoder();
-  const locals: Uint8Array[] = [];
-  const centrals: Uint8Array[] = [];
+  const tooLarge = () => new ExportIssue("Archive exceeds classic ZIP limits. Save a folder or export smaller batches.");
+  if (files.length >= 65535) throw tooLarge();
+  let length = 22;
+  function account(file: NamedFile) {
+    const pathLength = encoder.encode(file.name).length;
+    length += 76 + 2 * pathLength + file.blob.size;
+    if (length >= 0xffffffff || pathLength > 65535) throw tooLarge();
+  }
+  signal.throwIfAborted();
+  // Eager callers can reject oversized output before reading any image.
+  // Rendered images have no encoded size until their turn in the plan.
+  if (Array.isArray(files)) files.forEach(account);
+  // Reuse the importer’s JSZip CRC implementation. Feed it the previous
+  // checksum so a large PDF never needs a second whole-file read buffer.
+  const { default: crc32 } = await import("jszip/lib/crc32.js");
+  const chunkSize = 1024 * 1024;
+  const entries = Array.isArray(files) ? files : checkedArchive(files,signal);
+  const locals: BlobPart[] = [];
+  const centrals: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
-  for (const file of files) {
-    const data = new Uint8Array(await file.blob.arrayBuffer());
+  for await (const file of entries) {
+    signal.throwIfAborted();
+    if (!Array.isArray(files)) account(file);
+    const { size, type } = file.blob;
+    let crc = 0;
+    for (let start = 0; start < size; start += chunkSize) {
+      const end = Math.min(start + chunkSize, size);
+      const part = size <= chunkSize ? file.blob : file.blob.slice(start, end, type);
+      const bytes = new Uint8Array(await part.arrayBuffer());
+      signal.throwIfAborted();
+      if (bytes.length !== end - start) throw new ExportIssue("Incomplete file read while preparing ZIP.");
+      crc = crc32(bytes, crc);
+    }
     const name = encoder.encode(file.name);
-    const crc = crc32(data);
     const local = join([
       u32(0x04034b50),
       u16(20),
-      u16(0),
+      u16(0x800),
       u16(0),
       u16(0),
       u16(0),
       u32(crc),
-      u32(data.length),
-      u32(data.length),
+      u32(size),
+      u32(size),
       u16(name.length),
       u16(0),
       name,
-      data,
     ]);
     const central = join([
       u32(0x02014b50),
+      // Match ZIP64's Unix file attributes. Info-ZIP can recode DOS names
+      // as OEM text despite the UTF-8 flag, breaking manifest paths.
+      u16(0x0314),
       u16(20),
-      u16(20),
-      u16(0),
+      u16(0x800),
       u16(0),
       u16(0),
       u16(0),
       u32(crc),
-      u32(data.length),
-      u32(data.length),
+      u32(size),
+      u32(size),
       u16(name.length),
       u16(0),
       u16(0),
       u16(0),
       u16(0),
-      u32(0),
+      u32(0o100644 * 65536),
       u32(offset),
       name,
     ]);
-    offset += local.length;
-    locals.push(local);
+    offset += local.length + size;
+    locals.push(local, file.blob);
     centrals.push(central);
+    progress?.(centrals.length, files.length);
   }
-  const centralBytes = join(centrals);
+  signal.throwIfAborted();
+  // Pass each record to Blob directly. Joining and then copying a large
+  // directory would allocate two extra arrays as large as the directory.
+  const directory = new Blob(centrals);
   const end = join([
     u32(0x06054b50),
     u16(0),
     u16(0),
     u16(files.length),
     u16(files.length),
-    u32(centralBytes.length),
+    u32(directory.size),
     u32(offset),
     u16(0),
   ]);
-  const body = join([...locals, centralBytes, end]);
-  return new Blob([new Uint8Array(body)], { type: "application/zip" });
+  return new Blob([...locals, directory, end], { type: "application/zip" });
 }
 
-type Writable = { write(data: Blob): Promise<void>; close(): Promise<void> };
+type Writable = { write(data: Blob): Promise<void>; close(): Promise<void>; abort?(reason: unknown): Promise<void> };
 type Directory = {
   getFileHandle(name: string, options: { create: boolean }): Promise<{ createWritable(): Promise<Writable> }>;
   getDirectoryHandle?(name: string, options: { create: boolean }): Promise<Directory>;
@@ -155,14 +183,18 @@ export function cbzDownloadName(label: string): string {
   return `${cleaned}.cbz`;
 }
 
-export async function cbzStored(files: NamedFile[]): Promise<Blob> {
-  const zip = await zipStored(files);
+export async function cbzStored(
+  files: ArchiveFiles,
+  signal?: AbortSignal,
+  progress?: (done: number,total: number) => void,
+): Promise<Blob> {
+  const zip = await zipStored(files,signal,progress);
   return zip.slice(0, zip.size, "application/vnd.comicbook+zip");
 }
 
 export async function pickDirectory(): Promise<Directory> {
   const pick = directoryPicker();
-  if (!pick) throw new Error("This browser has no folder picker. Download the zip instead.");
+  if (!pick) throw new ExportIssue("This browser has no folder picker. Download the zip instead.");
   return pick({ mode: "readwrite" });
 }
 
@@ -183,26 +215,42 @@ async function placeFile(directory: Directory, name: string): Promise<{ createWr
 
 export async function writeDirectory(
   directory: Directory,
-  files: NamedFile[],
+  files: ArchiveFiles,
   onProgress?: (done: number, total: number) => void,
+  signal: AbortSignal = new AbortController().signal,
 ): Promise<void> {
-  let cursor = 0;
   let done = 0;
-  const lanes = Math.min(4, files.length);
-  const worker = async () => {
-    while (cursor < files.length) {
-      const file = files[cursor];
-      cursor += 1;
-      if (!file) continue;
-      const handle = await placeFile(directory, file.name);
-      const writable = await handle.createWritable();
+  const write = async (file: NamedFile) => {
+    signal.throwIfAborted();
+    const handle = await placeFile(directory,file.name);
+    const writable = await handle.createWritable();
+    try {
+      signal.throwIfAborted();
       await writable.write(file.blob);
+      signal.throwIfAborted();
       await writable.close();
-      done += 1;
-      onProgress?.(done, files.length);
+    } catch(error) {
+      await writable.abort?.(error).catch(()=>{});
+      throw error;
+    }
+    onProgress?.(++done,files.length);
+  };
+  if (!Array.isArray(files)) {
+    for await(const file of checkedArchive(files,signal)) await write(file);
+    return;
+  }
+  let cursor = 0;
+  let failed = false;
+  const worker = async () => {
+    try {
+      while (!failed && cursor < files.length) await write(files[cursor++]);
+    } catch (error) {
+      failed = true;
+      throw error;
     }
   };
-  await Promise.all(Array.from({ length: lanes }, () => worker()));
+  const results = await Promise.allSettled(Array.from({ length: Math.min(4,files.length) }, () => worker()));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
 export async function deliverSet(
@@ -221,4 +269,5 @@ export async function deliverSet(
   onProgress?.(files.length, files.length);
   return "zip";
 }
+
 

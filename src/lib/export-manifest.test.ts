@@ -68,3 +68,13 @@ test("buildSeriesManifest sorts chapters numerically and totals counts", () => {
   );
   assert.equal(manifest.chapters[0]?.pages[0]?.sha256, "def");
 });
+
+test("publication addresses are opt-in and omit credentials, parameters and private schemes", async () => {
+  const { publicationAddress } = await import("./export-manifest.ts");
+  const page = "https://name:password@example.org:8443/chapter-1/?token=secret#private";
+  assert.equal(publicationAddress(page), "");
+  assert.equal(publicationAddress(page, true), "https://example.org:8443/chapter-1/");
+  for (const source of ["file:///X:/secret.png", "archive://local/a/1", "data:image/png,abc", "/private", ""]) {
+    assert.equal(publicationAddress(source, true), "");
+  }
+});

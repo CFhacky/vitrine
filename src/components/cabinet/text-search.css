@@ -1,0 +1,95 @@
+.vt-search {
+  overflow-wrap: anywhere;
+}
+.vt-search li {
+  border-top: 1px solid var(--color-line);
+  padding-block: 12px;
+}
+.vt-search h3 {
+  font-weight: 600;
+}
+.vt-search mark {
+  background: #ffe09e;
+  color: #1b1812;
+}
+.vt-search-image {
+  position: relative;
+  overflow: hidden;
+}
+.vt-search-image img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.vt-search-image [role="listbox"] {
+  position: absolute;
+  inset: 0;
+  outline-offset: -3px;
+}
+.vt-search-image [role="listbox"]:focus [aria-selected="true"] {
+  outline: 4px solid white;
+  box-shadow: 0 0 0 7px black;
+  z-index: 1;
+}
+.vt-search-image span {
+  cursor: pointer;
+  position: absolute;
+  background: #ffcb005e;
+  outline: 2px solid #ffdb46;
+  box-shadow: 0 0 0 3px #161115;
+}
+.vt-search-scope {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-height: 44px;
+}
+.vn-sheet .vt-search-scope input {
+  padding: 0;
+  display: inline;
+  width: 1.2rem;
+  height: 1.2rem;
+  flex: none;
+  margin: 0;
+  accent-color: var(--color-brass);
+}
+.vt-subjects {
+  border-top: 1px solid var(--color-line);
+}
+.vt-subjects summary {
+  padding-block: 0.75rem;
+  cursor: pointer;
+  color: var(--color-brass);
+}
+.vt-subjects ol {
+  padding-left: 1rem;
+}
+.vt-subjects p {
+  white-space: pre-wrap;
+  margin-bottom: 0.5rem;
+}
+.vt-model summary {
+  cursor: pointer;
+  padding-block: 0.75rem;
+  color: var(--color-brass);
+}
+.vt-model input {
+  max-width: 100%;
+  min-width: 0;
+}
+.vt-model label {
+  display: block;
+  margin-top: 0.75rem;
+}
+.vt-model input::file-selector-button {
+  margin-inline-end: 0.5rem;
+  color: var(--color-brass);
+  cursor: pointer;
+}
+.vt-model [role="status"]:not(:empty) {
+  margin-top: 0.5rem;
+}
+
+.vt-search :is(.vt-chapter-result, [role="alert"], .vt-model [role="status"], .vn-row + [role="status"] p) {
+  line-height: 1.25;
+}

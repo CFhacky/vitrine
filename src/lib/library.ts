@@ -13,6 +13,7 @@ function extensionFor(mime: string): string {
 
 export type LibraryPiece = {
   id: string;
+  imageRevision?: string;
   shelfId: string;
   title: string;
   sourcePage: string;
@@ -45,32 +46,58 @@ export type Series = {
   addedToday: number;
 };
 
+// Keep the printed token apart from its numeric sort key: 12.1 and 12.10
+// may be distinct releases even though Number() makes them equal.
+const numbered = /(?:^|[^a-z0-9])(?:chapters?|chaps?|ch|episodes?|ep)\.?[-_\s#]*(\d{1,5}(?:\.\d+)?)(?:[-_]?([a-z])|[-_\s]+(extra|bonus|omake|special|revised)(?:[-_\s]+(\d+))?)?(?=$|[^a-z0-9])/i;
+const standalone = /(?:^|[^a-z0-9])(special|extra|omake|bonus|one[-_ ]?shot|prologue|epilogue)(?:[-_\s#]*(\d+))?(?=(?:\.html?)?\/?$|[\s,]+(?:image|page)\s+\d+| \| )/i;
+
+function tokenIn(text: string): string | null {
+  const match = numbered.exec(text);
+  if (match?.[1]) {
+    const value = match[1].replace(/^0+(?=\d)/, "");
+    return value + (match[2]?.toUpperCase() ?? "") +
+      (match[3] ? "-" + match[3].toLowerCase() + (match[4] ? "-" + match[4] : "") : "");
+  }
+  const extra = standalone.exec(text);
+  return extra?.[1] ? extra[1].toLowerCase().replace(/^one[-_ ]?shot$/, "one-shot") +
+    (extra[2] ? "-" + extra[2] : "") : null;
+}
+
+function pathOf(url: string): string {
+  try {
+    return decodeURIComponent(new URL(url).pathname);
+  } catch {
+    return url;
+  }
+}
+
+function tokenNumber(token: string): number | null {
+  const value = Number.parseFloat(token);
+  return Number.isFinite(value) ? value : null;
+}
+
+function releaseLabel(token: string): string {
+  const label = token.replace(/-/g, " ").replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+  return tokenNumber(token) === null ? label : "Chapter " + label;
+}
+
+export function chapterLabel(url: string, title = ""): string | null {
+  const token = tokenIn(pathOf(url)) ?? tokenIn(title);
+  return token ? releaseLabel(token) : null;
+}
+
 export function seriesTitle(title: string): string {
-  const cleaned = title
-    .replace(/\b(chapter|ch\.?|episode|ep\.?)\s*#?\d+[\s\S]*$/i, "")
-    .replace(/\s+[-–—|:]\s*\d+\s*$/, "")
+  const match = numbered.exec(title) ?? standalone.exec(title);
+  const cleaned = (match ? title.slice(0, match.index) : title)
+    .replace(/\s+[-|:]\s*\d+\s*$/, "")
     .replace(/[\s,.:|-]+$/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return (cleaned || title).replace(/\s+/g, " ").trim().slice(0, 40) || "Series";
 }
 
-function labeledNumber(text: string): number | null {
-  const match = text.match(/(?:^|[^\w])(?:chapters?|chaps?|ch|episodes?|ep)[-_\s]*0*(\d{1,5})(?=[^\d]|$)/i);
-  if (!match?.[1]) return null;
-  const number = Number(match[1]);
-  if (!Number.isFinite(number) || number <= 0 || number > 9999) return null;
-  return number;
-}
-
 export function chapterNumber(url: string, title = ""): number | null {
-  let path = url;
-  try {
-    path = decodeURIComponent(new URL(url).pathname);
-  } catch {
-    path = url;
-  }
-  return labeledNumber(path) ?? labeledNumber(` ${title}`);
+  return tokenNumber(tokenIn(pathOf(url)) ?? tokenIn(title) ?? "");
 }
 
 /** Scanlation inserts: a wide donation banner, or the small staff card that opens a chapter. Story pages, sliced strips, and double-page spreads stay. */
@@ -108,20 +135,14 @@ export function seriesStem(url: string): string | null {
   try {
     const parsed = new URL(url);
     const host = parsed.host.replace(/^www\./, "").toLowerCase();
-    let path = "";
-    try {
-      path = decodeURIComponent(parsed.pathname);
-    } catch {
-      path = parsed.pathname;
-    }
-    path = path
-      .toLowerCase()
-      .replace(/\/+$/, "")
-      .replace(/(?:^|[^a-z0-9])(?:chapters?|chaps?|ch|episodes?|ep)[-_\s]*\d+/g, "")
+    const raw = pathOf(url).toLowerCase().replace(/\/+$/, "");
+    const path = raw
+      .replace(numbered.test(raw) ? numbered : standalone, "")
       .replace(/[-_]{2,}/g, "-")
       .replace(/\/+$/, "")
       .replace(/[-_]+$/g, "");
-    if (!host || path.length < 2) return null;
+    if (!host) return null;
+    if (path.length < 2) return tokenIn(raw) ? host + "|" : null;
     return `${host}|${path}`;
   } catch {
     return null;
@@ -131,24 +152,36 @@ export function seriesStem(url: string): string | null {
 /** One id per series chapter, ignoring trailing slashes and page-URL variants. */
 export function chapterId(url: string, title = ""): string | null {
   const stem = seriesStem(url);
-  const number = chapterNumber(url, title);
-  if (!stem || number === null) return null;
-  return `${stem}|${number}`;
+  const token = tokenIn(pathOf(url)) ?? tokenIn(title);
+  if (!stem || !token) return null;
+  return stem + "|" + token;
 }
 
-/**
- * Which chapter a saved picture belongs to.
- * The picture's own title wins, because a crawl can stamp the wrong page address.
- */
+/** Titles repair incorrectly stamped page URLs, except where the title drops
+ * a more precise release suffix from the URL (e.g. Chapter 12 for 12.5). */
 export function storedChapterId(piece: { sourcePage: string; title: string; host: string }): string | null {
-  const stem = piece.sourcePage ? seriesStem(piece.sourcePage) : null;
-  const fromTitle = labeledNumber(` ${piece.title}`);
-  if (stem && fromTitle !== null) return `${stem}|${fromTitle}`;
-  if (piece.sourcePage) {
-    const fromPage = chapterId(piece.sourcePage);
-    if (fromPage) return fromPage;
-  }
-  if (fromTitle !== null && piece.host) return `${piece.host.replace(/^www\./, "").toLowerCase()}||${fromTitle}`;
+  return resolveChapter(piece, parseSource(piece.sourcePage));
+}
+
+function parseSource(sourcePage: string) {
+  return {
+    stem: sourcePage ? seriesStem(sourcePage) : null,
+    urlToken: tokenIn(pathOf(sourcePage)),
+  };
+}
+
+function resolveChapter(
+  piece: { title: string; host: string },
+  { stem, urlToken }: ReturnType<typeof parseSource>,
+): string | null {
+  const titleToken = tokenIn(piece.title);
+  const token = urlToken && (!titleToken || tokenNumber(urlToken) === null ||
+    (tokenNumber(urlToken) === tokenNumber(titleToken) && urlToken.length >= titleToken.length) ||
+    (urlToken.startsWith(titleToken) && !/^\d/.test(urlToken.slice(titleToken.length))))
+    ? urlToken : titleToken;
+  if (!token) return null;
+  if (stem) return stem + "|" + token;
+  if (piece.host) return piece.host.replace(/^www\./, "").toLowerCase() + "||" + token;
   return null;
 }
 
@@ -163,41 +196,67 @@ export function canonicalPage(url: string): string {
   }
 }
 
-/**
- * When a page already lists the series, return those chapter addresses in reading order.
- * Empty means there is no menu, so the caller should keep walking links.
- */
+function compareTokens(a: string, b: string): number {
+  const rank = (token: string) => /^prologue(?:-\d+)?$/.test(token) ? -1 : tokenNumber(token) ?? Infinity;
+  return rank(a) - rank(b) || a.localeCompare(b, "en", { numeric: true });
+}
+
+/** A single next link is enough. Empty means discovery was inconclusive. */
 export function chapterQueue(start: string, follow: readonly string[]): string[] {
   const stem = seriesStem(start);
-  const byKey = new Map<string, { url: string; number: number | null; index: number }>();
-  const add = (url: string) => {
-    if (stem && url !== start && seriesStem(url) !== stem) return;
-    const key = canonicalPage(url);
-    if (!key || byKey.has(key)) return;
-    byKey.set(key, { url, number: chapterNumber(key), index: byKey.size });
-  };
-  add(start);
-  for (const url of follow) add(url);
-  const items = [...byKey.values()];
-  const numbered = items.filter((item) => item.number !== null);
-  if (numbered.length < 3) return [];
-  items.sort((a, b) => {
-    if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
-    if (a.number !== null) return -1;
-    if (b.number !== null) return 1;
-    return a.index - b.index;
+  const releases = new Map<string, string>();
+  for (const url of [start, ...follow]) {
+    if (seriesStem(url) !== stem) continue;
+    const token = tokenIn(pathOf(url));
+    if (token && !releases.has(token)) releases.set(token, url);
+  }
+  if (releases.size < 2 && releases.has(tokenIn(pathOf(start)) ?? "")) return [];
+  return [...releases].sort(([a], [b]) => compareTokens(a, b)).map(([, url]) => url);
+}
+
+/** Match the complete identifier, including distinct decimal and lettered editions. */
+export function parseRelease(value: string): string | null {
+  const text = value.trim();
+  if (!text) return null;
+  if (/^\d{1,5}(?:\.\d+)?(?:[-_]?[a-z]|[-_ ]+(?:extra|bonus|omake|special|revised)(?:[-_ ]+\d+)?)?$/i.test(text))
+    return tokenIn("chapter-" + text);
+  if (/^(?:special|extra|omake|bonus|one[-_ ]?shot|prologue|epilogue)(?:[-_ #]*\d+)?$/i.test(text))
+    return tokenIn(text);
+  throw new Error("Use a release such as 0, 12.10, 12B, Prologue or Extra 2.");
+}
+
+export function chaptersInRange(urls: readonly string[], from: number | string | null, to: number | string | null): string[] {
+  if (from === null && to === null) return [...urls];
+  if (from !== null && to !== null && compareTokens(String(from), String(to)) > 0)
+    throw new Error("From must come before or match To.");
+  return urls.filter((url) => {
+    const token = tokenIn(pathOf(url));
+    return token !== null && (from === null || compareTokens(token, String(from)) >= 0)
+      && (to === null || compareTokens(token, String(to)) <= 0);
   });
-  return items.map((item) => item.url);
+}
+
+export function newReleases(menu: readonly string[], saved: readonly Chapter[]): string[] {
+  const ids = new Set(saved.map((chapter) => chapter.track));
+  const highest = saved.reduce((latest, chapter) => Math.max(latest, chapter.number ?? -1), -1);
+  return menu.filter((url) => {
+    const id = chapterId(url);
+    if (ids.has(id || url)) return false;
+    const token = tokenIn(pathOf(url));
+    if (!token) return false;
+    // Also discover late extras and decimal inserts below the newest whole chapter.
+    return !/^\d+$/.test(token) || Number(token) > highest;
+  });
 }
 
 export function chapterRanges(numbers: number[]): string {
-  const sorted = [...new Set(numbers.filter((number) => number > 0))].sort((a, b) => a - b);
+  const sorted = [...new Set(numbers.filter((number) => number >= 0))].sort((a, b) => a - b);
   if (sorted.length === 0) return "";
   const parts: string[] = [];
   let start = sorted[0] ?? 0;
   let prev = start;
   for (const number of sorted.slice(1)) {
-    if (number === prev + 1) {
+    if (Number.isInteger(prev) && number === prev + 1) {
       prev = number;
       continue;
     }
@@ -209,13 +268,33 @@ export function chapterRanges(numbers: number[]): string {
 }
 
 export function chapterFolder(number: number | null, label: string): string {
-  if (number !== null) return `Chapter ${String(number).padStart(3, "0")}`;
+  if (number !== null) {
+    const token = tokenIn(label);
+    const value = token && tokenNumber(token) === number ? token : String(number);
+    return "Chapter " + value.replace(/^\d+/, (whole) => whole.padStart(3, "0"));
+  }
   const cleaned = label.replace(/[^\w.-]+/g, " ").trim().replace(/\s+/g, "-").slice(0, 42);
   return cleaned || "Chapter";
 }
 
-export function safeSegment(value: string): string {
-  return value.replace(/[^\w.-]+/g, " ").trim().replace(/\s+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "item";
+export function safeSegment(value: string, reservedBytes = 4): string {
+  const characters = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-")).slice(0, 64);
+  // 64 supplementary letters can exceed a 255-byte directory entry.
+  // Reserve room for the optional .pdf suffix and keep code points intact.
+  const encoder = new TextEncoder();
+  const budget = Math.max(4, 255 - reservedBytes);
+  while (encoder.encode(characters.join("")).length > budget) characters.pop();
+  const clean = characters.join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
+  if (!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean)) return clean;
+  return encoder.encode(clean).length < budget ? "_" + clean : safeSegment("_" + clean, reservedBytes);
+}
+
+// Keep the unique part number and the chapter range when shortening a title.
+export function pdfPartName(sequence: number, title: string, ending: string) {
+  const order = String(sequence).padStart(4, "0") + "-";
+  const suffix = ending + ".pdf";
+  const reserve = new TextEncoder().encode(order + suffix).length;
+  return order + (title ? safeSegment(title, reserve) : "") + suffix;
 }
 
 export function pageFile(index: number, mime: string): string {
@@ -262,7 +341,7 @@ function startOfToday(): number {
 }
 
 export function chapterGaps(numbers: number[]): number[] {
-  const unique = [...new Set(numbers.filter((number) => number > 0))].sort((a, b) => a - b);
+  const unique = [...new Set(numbers.filter((number) => Number.isInteger(number) && number >= 0))].sort((a, b) => a - b);
   if (unique.length < 2) return [];
   const gaps: number[] = [];
   for (let index = 1; index < unique.length; index += 1) {
@@ -292,8 +371,16 @@ export function buildLibrary(
     const rows = byShelf.get(shelf.id);
     if (!rows || rows.length === 0) continue;
     const groups = new Map<string, LibraryPiece[]>();
+    // Many pages share a URL. Only reuse its parsed parts: the title may
+    // correct a mislabelled chapter and the fallback host is page-specific.
+    const sources = new Map<string, ReturnType<typeof parseSource>>();
     for (const piece of rows) {
-      const track = storedChapterId(piece) || piece.sourcePage || piece.id;
+      let source = sources.get(piece.sourcePage);
+      if (!source) {
+        source = parseSource(piece.sourcePage);
+        sources.set(piece.sourcePage, source);
+      }
+      const track = resolveChapter(piece, source) || piece.sourcePage || piece.id;
       const group = groups.get(track);
       if (group) group.push(piece);
       else groups.set(track, [piece]);
@@ -308,11 +395,8 @@ export function buildLibrary(
         return a.order - b.order || a.savedAt - b.savedAt;
       });
       const sourcePage = ordered.find((piece) => piece.sourcePage)?.sourcePage || track;
-      const idNumber = Number(track.slice(track.lastIndexOf("|") + 1));
-      const number = track.includes("|") && Number.isFinite(idNumber) && idNumber > 0
-        ? idNumber
-        : chapterNumber(sourcePage, ordered[0]?.title ?? "");
-      const resolved = typeof number === "number" ? number : null;
+      const token = track.includes("|") ? track.slice(track.lastIndexOf("|") + 1) : tokenIn(pathOf(sourcePage));
+      const resolved = token ? tokenNumber(token) : null;
       const unread = ordered.filter((piece) => !seen.has(piece.id)).length;
       return {
         key: `${shelf.id}\n${track}`,
@@ -320,18 +404,30 @@ export function buildLibrary(
         sourcePage,
         track,
         number: resolved,
-        label: chapterFolder(resolved, sourcePage),
+        label: token ? releaseLabel(token) : chapterFolder(resolved, sourcePage),
         pieces: ordered,
         unread,
       };
     });
+    // Group assembled books by import, then use their explicit reading order.
+    // Natural numbering remains the order for ordinary, non-assembled chapters.
+    const bookPosition = (ch: Chapter) => /^archive:\/\/local\/([^/]+)\/position-(\d+)\//.exec(ch.sourcePage);
+    const bookDates = new Map<string,number>();
+    for (const ch of chapters) {
+      const book = bookPosition(ch)?.[1];
+      if (book) bookDates.set(book,Math.min(bookDates.get(book) ?? Infinity,ch.pieces[0].savedAt));
+    }
     chapters.sort((a, b) => {
-      if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
-      if (a.number !== null && b.number === null) return -1;
-      if (a.number === null && b.number !== null) return 1;
-      return (a.pieces[0]?.savedAt ?? 0) - (b.pieces[0]?.savedAt ?? 0);
+      const x = bookPosition(a), y = bookPosition(b);
+      if (x && y) return bookDates.get(x[1])! - bookDates.get(y[1])! ||
+        x[1].localeCompare(y[1]) || Number(x[2]) - Number(y[2]);
+      if (x || y) return x ? 1 : -1;
+      const left = a.track.split("|").at(-1) ?? "";
+      const right = b.track.split("|").at(-1) ?? "";
+      return compareTokens(left, right) || (a.pieces[0]?.savedAt ?? 0) - (b.pieces[0]?.savedAt ?? 0);
     });
-    const numbers = chapters.flatMap((chapter) => (chapter.number === null ? [] : [chapter.number]));
+    const numbers = chapters.flatMap((chapter) =>
+      chapter.number !== null && /^\d+$/.test(chapter.track.split("|").at(-1) ?? "") ? [chapter.number] : []);
     series.push({
       shelfId: shelf.id,
       name: shelf.name,
@@ -345,3 +441,4 @@ export function buildLibrary(
   series.sort((a, b) => b.addedToday - a.addedToday || a.name.localeCompare(b.name));
   return series;
 }
+

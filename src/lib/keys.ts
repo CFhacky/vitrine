@@ -60,11 +60,11 @@ export type KeyLike = {
 };
 
 export const KEY_GUIDE: { id: Action; keys: string; label: string }[] = [
-  { id: "next", keys: "→ ↓ or D S", label: "Next picture or the next row" },
-  { id: "prev", keys: "← ↑ or A W", label: "Previous picture or the previous row" },
-  { id: "open", keys: "Enter", label: "Open the picture" },
+  { id: "next", keys: "↓ or D", label: "Next page in reader" },
+  { id: "prev", keys: "↑ or A", label: "Previous page in reader" },
+  { id: "nextChapter", keys: "]", label: "Next chapter in reader" },
   { id: "close", keys: "Esc", label: "Close what is open" },
-  { id: "mark", keys: "Space", label: "Mark the picture. Shift-click does a range." },
+  { id: "prevChapter", keys: "[", label: "Previous chapter in reader" },
   { id: "search", keys: "/", label: "Search" },
   { id: "remove", keys: "Delete", label: "Remove the marked pictures" },
   { id: "undo", keys: "Ctrl+Z", label: "Undo the last remove" },
@@ -154,7 +154,7 @@ export function matchKey(event: KeyLike): Command | null {
   return null;
 }
 
-const WHILE_TYPING = new Set<Action>(["close", "search", "find", "address", "gather", "help"]);
+const WHILE_TYPING = new Set<Action>(["close", "find", "address", "gather"]);
 
 export function runsWhileTyping(id: Action): boolean {
   return WHILE_TYPING.has(id);

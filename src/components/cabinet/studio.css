@@ -1,0 +1,128 @@
+.vs-trigger { display:inline-flex; align-items:center; gap:.4rem; min-height:42px; font-weight:600; padding:0 .4rem; }
+.vs-window {
+  position:fixed; inset:0; margin:auto; z-index:50; width:min(94vw,980px); height:min(94dvh,820px);
+  display:flex; flex-direction:column; gap:1rem; padding:clamp(1rem,2vw,2rem); overflow:auto;
+  background:var(--color-bg); color:var(--color-fg); border-radius:4px;
+}
+.vs-window :is(header,footer,.vs-line,.vs-entry,.vs-source) { display:flex; align-items:center; gap:.5rem; }
+.vs-window :is(header,.vs-line) { justify-content:space-between; }
+.vs-window :is(p,small) { font-size:.875rem; color:var(--color-muted); }
+.vs-fields { display:grid; grid-template-columns:1fr 1fr 1.4fr; gap:.75rem; }
+.vs-fields label, .vs-work section { min-width:0; display:flex; flex-direction:column; gap:.4rem; font-size:.9rem; }
+.vs-window :is(input,select) { min-width:0; width:100%; height:42px; padding:0 .6rem; border:1px solid var(--color-muted); background:var(--color-surface); }
+.vs-work { flex:1; min-height:220px; display:grid; grid-template-columns:2fr 3fr; gap:1.5rem; }
+.vs-work section { min-height:0; border-top:1px solid var(--color-fg); padding-top:.5rem; }
+.vs-line { min-height:44px; }
+.vs-line h3 { font:600 1.4rem var(--font-display); }
+.vs-line button, .vs-window [role=alert] { color:var(--color-brass); }
+.vs-window button { min-height:42px; min-width:42px; }
+.vs-window button:disabled { opacity:.45; }
+.vs-list { overflow:auto; min-height:0; }
+.vs-source, .vs-entry { width:100%; border-bottom:1px solid var(--color-line); text-align:left; padding:.35rem 0; }
+.vs-list :is(span,div) { flex:1; overflow-wrap:anywhere; }
+.vs-list button:hover:enabled { background:var(--color-raised); color:var(--color-brass); }
+.vs-source { position:relative; padding-block:0; }
+.vs-source button { display:flex; flex:1; align-items:center; gap:.5rem; text-align:left; }
+.vs-source button::after { content:""; position:absolute; inset:0; }
+.vs-source:has(button:focus-visible) { outline:2px solid var(--color-brass); outline-offset:-2px; }
+.vs-entry img { width:36px; height:50px; object-fit:cover; }
+.vs-entry small { display:block; }
+.vs-entry button, .vs-delete, .vs-window header button { display:grid; place-items:center; }
+.vs-window footer { flex-wrap:wrap; border-top:1px solid var(--color-line); padding-top:.8rem; }
+.vs-window footer>span { flex:1; }
+@media(max-width:700px) {
+  .vs-trigger span { display:none; }
+  .vs-window { width:100%; height:100dvh; gap:.75rem; }
+  .vs-fields { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .vs-fields label:last-child { grid-column:1/-1; }
+  .vs-work { display:flex; flex-direction:column; min-height:initial; flex:none; gap:.7rem; }
+  .vs-list { max-height:32dvh; }
+  .vs-entry { gap:0; }
+  .vs-entry img, .vs-window footer>span { display:none; }
+  .vs-window footer button { padding-inline:.6rem; }
+}
+
+.vs-pages { font-weight:600; color:var(--color-brass); }
+.vs-sheet { z-index:70; gap:.65rem; overflow-wrap:anywhere; }
+.vs-sheet .vs-line button { display:grid; place-items:center; }
+.vs-grid {
+  display:grid; flex:1; min-height:220px; overflow:auto; align-content:start;
+  gap:.5rem; grid-auto-rows:max-content; grid-template-columns:repeat(auto-fill,minmax(112px,1fr)); padding:.25rem;
+}
+.vs-grid button {
+  display:grid; grid-template-columns:auto 1fr; align-items:center; gap:.25rem;
+  background:var(--color-surface); padding:.35rem; border:2px solid var(--color-line);
+}
+.vs-grid button:hover, .vs-grid button[aria-pressed=true] { border-color:var(--color-brass); }
+.vs-grid button[aria-pressed=true] strong { background:var(--color-brass); color:var(--color-on-accent); }
+.vs-grid strong { min-width:1.6rem; padding-inline:.15rem; }
+.vs-grid small { grid-column:1/-1; font-size:.78rem; overflow-wrap:anywhere; }
+.vs-grid :is(img,span,.vs-cropped) { grid-column:1/-1; width:100%; aspect-ratio:3/4; object-fit:contain; }
+.vs-tools, .vs-tools label { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
+.vs-tools label { margin-left:auto; }
+.vs-tools input { width:5.5rem; }
+.vs-sheet button:focus-visible { outline:2px solid var(--color-fg); outline-offset:2px; }
+@media(max-width:550px) {
+  .vs-sheet { gap:.4rem; }
+  .vs-tools label { margin-left:0; }
+  .vs-sheet footer, .vs-tools { justify-content:center; }
+  .vs-sheet footer button, .vs-tools button { flex:1 0 auto; white-space:nowrap; padding-inline:.5rem; }
+}
+
+.vs-print { grid-template-columns:1.4fr 1fr 1fr; }
+/* Native selects truncate long options. Keep the full choice alongside
+   narrow fields without repeating the value in the accessible label. */
+.vs-print label { container: print-field / inline-size; }
+.vs-print label > span { display:none; }
+@container print-field (width < 14rem) {
+  .vs-print label > span { display:block; overflow-wrap:anywhere; font-size:.875rem; color:var(--color-muted); }
+  .vs-print select:has(+ span) { scroll-margin-block:1.8rem 3.5rem; }
+}
+@media(max-width:700px) {
+  .vs-print { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .vs-print label:first-child { grid-column:1/-1; }
+  .vs-print label:last-child:not(:first-child) { grid-column:auto; }
+}
+
+.vs-crop { z-index:90; }
+.vs-crop-preview { flex:1; min-height:180px; background:var(--color-raised); position:relative; }
+.vs-crop-preview > svg { position:absolute; inset:0; height:100%; width:100%; }
+.vs-edges { grid-template-columns:repeat(4,minmax(0,1fr)); }
+@media(max-width:600px) {
+  .vs-edges { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .vs-edges label:last-child { grid-column:auto; }
+}
+
+.vs-addresses { display:flex; align-items:center; gap:.6rem; font-size:.875rem; }
+.vs-window .vs-addresses input { width:20px; height:20px; flex:none; }
+
+.vs-entry > div { min-width:0; }
+.vs-entry select { margin-top:.35rem; }
+.vs-matter { display:grid; grid-template-columns:1fr 1fr; gap:1rem; flex:1; min-height:0; }
+.vs-matter label { display:block; margin-bottom:1rem; }
+.vs-matter textarea { width:100%; display:block; padding:.5rem; border:1px solid var(--color-muted); background:var(--color-surface); }
+.vs-matter canvas { width:100%; max-height:100%; min-height:0; object-fit:contain; }
+@media(max-width:700px) {
+  .vs-matter { display:flex; flex-direction:column; flex:none; }
+  .vs-matter canvas { height:40dvh; }
+}
+
+.vs-tools .vs-join { margin:0; flex:1 0 155px; min-width:0; }
+.vs-tools .vs-join select { flex:1; min-width:155px; }
+.vs-crop-preview > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+
+/* Account for text scaling when the print controls share a narrow sheet. */
+.vs-window:has(.vs-print) { container: studio / inline-size; }
+@container studio (width < 22rem) {
+  .vs-fields { grid-template-columns:minmax(0,1fr); }
+  .vs-work .vs-line, .vs-entry { flex-wrap:wrap; }
+  .vs-entry > div { flex-basis:100%; }
+}
+
+/* Keep keyboard focus outlines inside the scrollable Studio panes. */
+.vs-window, .vs-grid { scroll-padding-block: 4px; }
+/* Leave room for enlarged page captions in a short contact sheet. */
+@media(max-width:700px) and (max-height:360px) {
+  .vs-grid { grid-template-columns:repeat(auto-fill,minmax(min(100%,8rem),1fr)); }
+  .vs-grid :is(img,span,.vs-cropped) { max-height:32dvh; }
+}

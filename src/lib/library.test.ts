@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
+import { pdfPartName, parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
 
 test("a chapter title becomes the series, and the number stays a number", () => {
   assert.equal(seriesTitle("Record of Ragnarok Chapter 10"), "Record of Ragnarok");
@@ -78,4 +78,94 @@ test("a chapter menu is read in chapter order, once", () => {
     ],
   );
   assert.deepEqual(chapterQueue("https://ex/gallery", ["https://ex/gallery/plate"]), []);
+});
+
+
+const url = (token: string) => "https://example.org/comic/ash-chapter-" + token + "/";
+const special = "https://example.org/comic/ash-special-2026/";
+
+test("short menus preserve next releases, while a lone chapter has no confirmed menu", () => {
+  assert.deepEqual(chapterQueue(url("12"), [url("13")]), [url("12"), url("13")]);
+  assert.deepEqual(chapterQueue(url("12"), [url("12")]), []);
+  const sequence = ["0","11","12","12.5","13"].map(url);
+  const menu = chapterQueue(url("11"), [special, ...sequence.slice().reverse()]);
+  assert.deepEqual(menu,[...sequence, special]);
+  assert.deepEqual(chaptersInRange(menu, 0, 0), [url("0")]);
+  assert.deepEqual(chaptersInRange(menu, 12.5, 13), [url("12.5"),url("13")]);
+  assert.deepEqual(chapterGaps([0, 2, 2.5, 4]), [1,3]);
+});
+
+test("preserve release spelling through import, library, updates and archive filenames", () => {
+  const urls = [...["0", "12", "12A", "12B", "12.1", "12.10", "12.5", "13"].map(url), special];
+  const pieces = urls.map((sourcePage, i) => ({
+    id:String(i), sourcePage, title:i === 6 ? "Chapter 12 page 1" : "Page 1",
+    host:"example.org", shelfId:"s", order:0, savedAt:10-i, mime:"image/png", width:1, height:1,
+  }));
+  const chapters = buildLibrary(pieces,[{id:"s",name:"Ash"}],new Set(),"unsorted")[0]!.chapters;
+  assert.deepEqual(chapters.map(ch=>ch.label),["Chapter 0","Chapter 12","Chapter 12A","Chapter 12B","Chapter 12.1","Chapter 12.10","Chapter 12.5","Chapter 13","Special 2026"]);
+  assert.equal(new Set(chapters.map(ch=>chapterFolder(ch.number, ch.label))).size, urls.length);
+  assert.equal(chapterFolder(12.1, "Chapter 12.10"), "Chapter 012.10");
+  assert.equal(chapterLabel(url("12-extra")), "Chapter 12 Extra");
+  assert.equal(seriesTitle("Ash - Special 2026"), "Ash");
+  assert.equal(chapterId(url("12-a")), chapterId(url("12A")));
+  assert.equal(storedChapterId({ sourcePage: url("12.10"), title: "Chapter 12.1 page 1", host: "example.org" }), chapterId(url("12.10")));
+  assert.deepEqual(chapterQueue("https://ex/chapter-12", ["https://ex/chapter-13","https://other/chapter-14"]),["https://ex/chapter-12","https://ex/chapter-13"]);
+  assert.deepEqual(newReleases(urls,chapters), []);
+  assert.deepEqual(newReleases(urls,chapters.filter(ch=>ch.number !== 12.5)),[url("12.5")]);
+});
+
+test("archive paths retain non-Latin titles and normalize dot and device segments", () => {
+  assert.equal(archivePath("\u82b1\u706b", "Chapter 010", "001.jpg"), "\u82b1\u706b/Chapter-010/001.jpg");
+  assert.equal(archivePath("..", "CON", "001.jpg"), "item/_CON/001.jpg");
+});
+
+test("a long series directory leaves room for a PDF extension on UTF-8 volumes", () => {
+  const name = archivePath("𠮷".repeat(64), "Chapter 010", "001.png").split("/")[0];
+  assert.equal(name, "𠮷".repeat(62));
+  assert.ok(Buffer.byteLength(name + ".pdf") <= 255);
+  assert.equal(archivePath("墨".repeat(64), "A", "1.png").split("/")[0], "墨".repeat(64));
+});
+
+test("range controls distinguish printed releases and reject malformed boundaries", () => {
+  const menu = ["prologue","chapter-12.1","chapter-12.10","chapter-12B","extra-2"].map(x=>"https://example.org/ash/"+x+"/");
+  for (const [index,value] of ["Prologue","012.1","12.10","12b","Extra 2"].entries()) {
+    const token = parseRelease(value);
+    assert.deepEqual(chaptersInRange(menu,token,token),[menu[index]]);
+  }
+  assert.equal(parseRelease("  "), null);
+  assert.throws(()=>chaptersInRange(menu, "12.10","12.1"), /before/);
+  for (const value of ["-1","2e3","13..3","1.2.3","extra words"]) assert.throws(()=>parseRelease(value));
+});
+
+test("numbered prologues precede the first regular release",()=>{
+  const urls = ["prologue-1","prologue-2","chapter-1","chapter-2"].map(x=>"https://example.org/ash/"+x+"/");
+  assert.deepEqual(chaptersInRange(chapterQueue(urls[0],urls.slice().reverse()),parseRelease("Prologue 1"),"2"),urls);
+});
+
+test("reusing parsed sources preserves each page's host and title correction", () => {
+  const row = {
+    shelfId: "s", title: "Chapter 12 image 1", sourcePage: "", host: "a.test",
+    savedAt: 1, order: 0, mime: "image/jpeg", width: 1, height: 1,
+  };
+  const sourcePage = "https://a.test/series/name-chapter-12.10/";
+  const pages = [
+    { ...row, id: "a" },
+    { ...row, id: "b", host: "b.test" },
+    { ...row, id: "c", sourcePage },
+    { ...row, id: "d", sourcePage, title: "Chapter 13 image 1" },
+  ];
+  const [series] = buildLibrary(pages, [{ id: "s", name: "Series" }], new Set(), "unsorted");
+  assert.equal(series?.chapters.length, 4);
+  for (const page of pages) {
+    const chapter = series?.chapters.find(item => item.pieces.some(p => p.id === page.id));
+    assert.equal(chapter?.track, storedChapterId(page));
+  }
+});
+
+test("mixed PDF names preserve both the ordinal and range on UTF-8 filesystems", () => {
+  const name = pdfPartName(10001, "𠮷".repeat(64), "-Chapter-012.10");
+  assert.ok(Buffer.byteLength(name) <= 255);
+  assert.match(name, /^10001-𠮷+-Chapter-012\.10\.pdf$/u);
+  assert.equal(pdfPartName(3, "", "Chapter-015"), "0003-Chapter-015.pdf");
+  assert.equal(pdfPartName(1, "The Sea", "-ch-1-10"), "0001-The-Sea-ch-1-10.pdf");
 });
