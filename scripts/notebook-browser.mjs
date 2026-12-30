@@ -19,7 +19,8 @@ const runNotes = process.argv.includes("--notes");
 const largeHistory = process.argv.includes("--progress");
 const forced = process.argv.includes("--forced-colors");
 const runContinuous = process.argv.includes("--continuous");
-const full = !runList && !runNotes && !largeHistory && !forced && !runContinuous;
+const runSlider = process.argv.includes("--page-slider");
+const full = !runList && !runNotes && !largeHistory && !forced && !runContinuous && !runSlider;
 let browser;
 try {
   await writeFile(
@@ -105,6 +106,7 @@ try {
   const seed = (page, sample = "standard") => page.evaluate(async (sample) => {
     const pairs = sample === "pairs";
     const mixed = sample === "mixed";
+    const long = sample === "long";
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
@@ -115,13 +117,14 @@ try {
       canvas.width = 240;
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
-      const names = mixed ? ["Mixed pages"] : pairs ? ["Twin panels"] :
-        ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
-      const chapterCount = pairs ? 1 : mixed ? 2 : 8;
+      const names = long ? ["Long chapter"] : mixed ? ["Mixed pages"] :
+        pairs ? ["Twin panels"] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const chapterCount = pairs || long ? 1 : mixed ? 2 : 8;
+      const pageCount = long ? 121 : pairs ? 4 : 6;
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
         for (let n = 1; n <= chapterCount; n++)
-          for (let j = 1; j <= (pairs ? 4 : 6); j++) {
+          for (let j = 1; j <= pageCount; j++) {
             if (mixed) canvas.height = j === 2 || j === 6 ? 120 : 360;
             if (pairs) { canvas.width = 480; canvas.height = j % 2 ? 480 : 240; }
             const id = [s, n, j].join("-");
@@ -179,6 +182,7 @@ try {
     }
   }, sample);
   const fixture = { freshCabinet, button, seed, errors };
+  if (full || runSlider) await checkPageSlider(fixture);
   if (full || runContinuous) await checkContinuous(fixture);
   if (full || forced) await checkForcedColors(fixture);
   if (largeHistory) await checkProgress(fixture);
@@ -191,6 +195,54 @@ try {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+// A three-digit spread can consume the entire footer at large text sizes
+// even when the footer itself has no horizontal overflow.
+async function checkPageSlider({ freshCabinet, button, seed, errors }) {
+  const page = await freshCabinet({ viewport: { width: 320, height: 240 } });
+  await seed(page, "long");
+  await page.reload();
+  await button(page, "Start reading").press("Enter");
+  await button(page, "Reading settings").press("Enter");
+  await page.getByLabel("Layout").selectOption("spread");
+  await button(page, "Done").press("Enter");
+  await page.locator(".vr-stage").focus();
+  await page.keyboard.press("End");
+  const last = page.getByText("120–121 of 121", { exact: true });
+  await last.waitFor();
+  const slider = page.getByRole("slider", { name: "Page", exact: true });
+  await button(page, "Previous page").focus();
+  await page.keyboard.press("Tab");
+  for (const [width, height, scale] of [
+    [320, 240, 200], [390, 700, 200], [568, 320, 200], [390, 300, 400], [320, 240, 400],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate((size) => (document.documentElement.style.fontSize = size + "%"), scale);
+    assert.ok(await slider.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      const footer = el.closest("footer");
+      return el === document.activeElement && box.width >= 80 && box.height >= 40 &&
+        footer.scrollWidth <= footer.clientWidth && footer.getBoundingClientRect().bottom <= innerHeight + 1 &&
+        parseFloat(getComputedStyle(footer.querySelector("output")).fontSize) >= 28 &&
+        document.querySelector(".vr-stage").clientHeight >= 44 &&
+        Array.from(footer.querySelectorAll("button,input")).every((control) => {
+          const rect = control.getBoundingClientRect();
+          return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        });
+    }), `Hidden reader page or controls at ${width}×${height}, ${scale}% text`);
+    if (width === 320) {
+      await page.keyboard.press("Home");
+      await page.getByText("1 of 121", { exact: true }).waitFor();
+      await page.keyboard.press("End");
+      await last.waitFor();
+    }
+  }
+  await page.keyboard.press("Escape");
+  await page.locator(".vr-stage:focus").waitFor();
+  await page.close();
+  assert.deepEqual(errors, []);
+  console.log("PASS visible reader and Page slider at 200–400% text with 121 pages, Home, End and Escape.");
 }
 
 // Landscape pages can fit entirely above or below the midpoint in a tall

@@ -15,12 +15,68 @@ type Input = {
 // against the pinned worker and the offline OCR fixture on every upgrade.
 export async function recognizeInWorker(
   worker: Worker,
-  { code, corePath, langPath, gzip, image }: Input,
+  input: Input,
   signal: AbortSignal,
   progress: (message: string) => void,
 ) {
+  try {
+    return await processImage(worker, input, signal, progress, 0);
+  } finally {
+    worker.terminate();
+  }
+}
+
+// A chapter owns its model and one serial worker. Periodically release the
+// WASM heap even when a very large page precedes many small ones.
+export function createChapterWorker(start: () => Worker) {
+  let worker: Worker | undefined;
+  let count = 0;
+  let language: string | undefined;
+  let busy = false;
+  const lifetime = new AbortController();
+  function release() {
+    worker?.terminate();
+    worker = undefined;
+    count = 0;
+  }
+  return {
+    close() {
+      lifetime.abort();
+      release();
+    },
+    async recognize(input: Input, signal: AbortSignal, progress: (message: string) => void) {
+      if (busy) throw Error("Recognition is already running.");
+      if (language && language !== input.code) throw Error("OCR language changed.");
+      const stop = AbortSignal.any([signal, lifetime.signal]);
+      stop.throwIfAborted();
+      busy = true;
+      try {
+        language = input.code;
+        worker ??= start();
+        const result = await processImage(worker, input, stop, progress, count);
+        stop.throwIfAborted();
+        if (++count === 8) release();
+        return result;
+      } catch (error) {
+        release();
+        throw error;
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}
+
+async function processImage(
+  worker: Worker,
+  { code, corePath, langPath, gzip, image }: Input,
+  signal: AbortSignal,
+  progress: (message: string) => void,
+  index: number,
+) {
   async function run(action: string, payload: object, transfer: ArrayBuffer[] = []) {
     signal.throwIfAborted();
+    const jobId = action + "-" + index;
     let abort!: () => void;
     try {
       return await new Promise<unknown>((resolve, reject) => {
@@ -34,7 +90,7 @@ export async function recognizeInWorker(
         };
         worker.onmessageerror = failed;
         worker.onmessage = ({ data: response }) => {
-          if (signal.aborted || response?.action !== action) return;
+          if (signal.aborted || response?.action !== action || response.jobId !== jobId) return;
           const { status, data } = response;
           if (status === "resolve") resolve(data);
           else if (status === "reject") failed();
@@ -42,7 +98,7 @@ export async function recognizeInWorker(
             progress("Recognizing text " + Math.round(data.progress * 100) + "%");
         };
         try {
-          worker.postMessage({ workerId: "local", jobId: action, action, payload }, transfer);
+          worker.postMessage({ workerId: "local", jobId, action, payload }, transfer);
         } catch {
           failed();
         }
@@ -53,13 +109,15 @@ export async function recognizeInWorker(
   }
 
   try {
-    await run("load", { options: { lstmOnly: true, corePath } });
-    await run("loadLanguage", {
-      langs: code,
-      options: { langPath, gzip, cacheMethod: "none", lstmOnly: true },
-    });
-    await run("initialize", { langs: code, oem: 1, config: {} }); // LSTM_ONLY
-    await run("setParameters", { params: { tessedit_pageseg_mode: "11" } }); // SPARSE_TEXT
+    if (!index) {
+      await run("load", { options: { lstmOnly: true, corePath } });
+      await run("loadLanguage", {
+        langs: code,
+        options: { langPath, gzip, cacheMethod: "none", lstmOnly: true },
+      });
+      await run("initialize", { langs: code, oem: 1, config: {} }); // LSTM_ONLY
+      await run("setParameters", { params: { tessedit_pageseg_mode: "11" } }); // SPARSE_TEXT
+    }
     // Avoid cloning a full PNG on the main thread. A partial view may have
     // unrelated bytes on either side, so copy just that range before sending.
     const buffer =
@@ -73,6 +131,5 @@ export async function recognizeInWorker(
     )) as Page;
   } finally {
     worker.onmessage = worker.onerror = worker.onmessageerror = null;
-    worker.terminate();
   }
 }

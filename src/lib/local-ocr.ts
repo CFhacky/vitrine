@@ -1,6 +1,6 @@
 import { pieceBlob, savePageText, type Piece } from "./cabinet-store";
 import { createOcrDecoder } from "./ocr-decode";
-import { recognizeInWorker } from "./ocr-worker";
+import { createChapterWorker, recognizeInWorker } from "./ocr-worker";
 import { pageDigest } from "./page-digest";
 import { addTextBox, type TextBox } from "./page-text";
 import workerUrl from "tesseract.js/dist/worker.min.js?url";
@@ -94,11 +94,20 @@ async function prepareImage(blob: Blob, signal: AbortSignal) {
 
 export class NoPageTextError extends Error {}
 
+function startWorker() {
+  return new Worker(localAsset(workerUrl));
+}
+
+export function chapterRecognizer() {
+  return createChapterWorker(startWorker);
+}
+
 export async function recognizePage(
   current: Piece,
   signal: AbortSignal,
   progress: (message: string) => void,
   model?: File,
+  chapter?: ReturnType<typeof chapterRecognizer>,
 ) {
   signal.throwIfAborted();
   const blob = pieceBlob(current.id);
@@ -133,7 +142,9 @@ export async function recognizePage(
       gzip: !selected,
       image: bytes,
     };
-    const result = await recognizeInWorker(new Worker(localAsset(workerUrl)), input, stop, progress);
+    const result = chapter
+      ? await chapter.recognize(input, stop, progress)
+      : await recognizeInWorker(startWorker(), input, stop, progress);
     const boxes: TextBox[] = [];
     for (const block of result.blocks ?? [])
       for (const paragraph of block.paragraphs)

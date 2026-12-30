@@ -4,7 +4,7 @@ import { ScanText, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
-import { identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
+import { chapterRecognizer, identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
 import { createPageTextIndexer, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
@@ -230,6 +230,8 @@ function SearchPanel({ current, onJump }: Props) {
     setFailure("");
     setPhase("running");
     setStatus("Starting recognition…");
+    const session = chapter ? chapterRecognizer() : undefined;
+    if (session) task.signal.addEventListener("abort", session.close, { once: true });
     let saved = 0;
     let empty = 0;
     let at = 0;
@@ -247,7 +249,7 @@ function SearchPanel({ current, onJump }: Props) {
             if (task.signal.aborted) return;
             // Announce a single recognition milestone per page in chapter mode.
             setStatus(prefix + (chapter && message.startsWith("Recognizing text") ? "Recognizing text" : message));
-          }, model?.file);
+          }, model?.file, session);
           saved++;
         } catch (error) {
           if (!chapter || !(error instanceof NoPageTextError)) throw error;
@@ -267,6 +269,8 @@ function SearchPanel({ current, onJump }: Props) {
         setStatus("");
       }
     } finally {
+      if (session) task.signal.removeEventListener("abort", session.close);
+      session?.close();
       if (active.current === task) {
         active.current = null;
         setPhase("idle");
