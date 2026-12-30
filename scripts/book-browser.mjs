@@ -552,6 +552,38 @@ try {
       if (process.env.VITRINE_BROWSER === "webkit") await group.selectOption(layout);
       else await page.keyboard.press(layout === "library" ? "End" : "Home");
     };
+    const draftNames = preview.getByLabel("Series name");
+    const chapterTwoLabel = preview.getByLabel("Chapter label for Stories/Chapter 2", { exact: true });
+    const draftTitle = "Stories revised";
+    const draftLabel = "Chapter 12";
+    for (const [field, value] of [[draftNames, draftTitle], [chapterTwoLabel, draftLabel]]) {
+      await field.press("ControlOrMeta+a");
+      await page.keyboard.insertText(value);
+      assert.equal(await field.inputValue(), value);
+    }
+    const checkFolderDrafts = async (layout) => {
+      assert.equal(await chapterTwoLabel.inputValue(), draftLabel);
+      const titles = await draftNames.evaluateAll((fields) => fields.map((field) => field.value));
+      if (layout === "series") assert.deepEqual(titles, [draftTitle]);
+      else assert(!titles.includes(draftTitle), "A split volume inherited the collection title");
+    };
+    // Keep Chapter 2 out of this batch. The other chapter has the same
+    // image names, so the cancellation and retry checks still run on it.
+    const chapterTwo = preview.getByRole("checkbox", { name: /Stories\/Chapter 2/ });
+    await chapterTwo.press("Space");
+    assert(!(await chapterTwo.isChecked()));
+    await group.focus();
+    await pauseRead("ComicInfo.xml");
+    await regroup("library");
+    await page.waitForFunction(() => window.pendingRead);
+    await page.evaluate(() => window.pendingRead.deny());
+    await preview.getByText(/Could not regroup these chapters/).waitFor();
+    assert.doesNotMatch(await preview.innerText(), /private-fixture/);
+    assert.equal(await group.inputValue(), "series");
+    assert(!(await chapterTwo.isChecked()));
+    await checkFolderDrafts("series");
+    await group.focus();
+    console.log("PASS denied metadata read retained drafts and exclusions for retry.");
     // Moving to Close during a slow read must cancel the planned focus return.
     await pauseRead("ComicInfo.xml");
     await regroup("library");
@@ -562,6 +594,8 @@ try {
     await preview.getByLabel("Series name").first().waitFor();
     assert.equal(await group.inputValue(), "library");
     assert(await onscreen(button("Close folder import")), "Regrouping stole focus from Close");
+    assert(!(await chapterTwo.isChecked()), "Slow regrouping reselected Chapter 2");
+    await checkFolderDrafts("library");
     await page.keyboard.press("Tab");
     assert(await onscreen(group));
     for (const [layout, count] of [["series", 1], ["library", 2], ["series", 1]]) {
@@ -569,6 +603,8 @@ try {
       await preview.getByLabel("Series name").first().waitFor();
       assert.equal(await preview.getByLabel("Series name").count(), count);
       assert(await onscreen(group), "Regrouping lost the keyboard position");
+      assert(!(await chapterTwo.isChecked()), "Regrouping reselected Chapter 2");
+      await checkFolderDrafts(layout);
     }
     console.log("PASS keyboard grouping and Close retained focus across ComicInfo reads.");
     await pauseRead("2.png");
@@ -625,6 +661,10 @@ try {
     await page.setViewportSize({ width: 1280, height: 800 });
     assert.deepEqual(await bookRows(), []);
     await selectFolder();
+    assert(await chapterTwo.isChecked(), "A fresh picker inherited an earlier exclusion");
+    assert.equal(await draftNames.inputValue(), "Stories");
+    assert.equal(await chapterTwoLabel.inputValue(), "Chapter 2");
+    console.log("PASS regrouping retained drafts and exclusions only until a fresh folder selection.");
     await pauseRead("1.png");
     await page.setViewportSize({ width: 320, height: 480 });
     await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));

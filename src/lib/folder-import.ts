@@ -53,6 +53,36 @@ export type FolderPlan = {
   ignored: number;
 };
 
+// Only explicit edits survive regrouping. Generated labels and ComicInfo
+// credits still come from the new layout. Discard this cache with the picker.
+export class FolderDrafts {
+  private readonly labels = new Map<string, string>();
+  private readonly titles = new Map<string, string>();
+
+  private groupKey(series: FolderPlan["series"][number]) {
+    // Include excluded chapters, so selecting one volume never transfers
+    // the title of the whole collection to that volume.
+    return JSON.stringify(series.chapters.map((chapter) => chapter.path).sort());
+  }
+
+  rememberTitle(series: FolderPlan["series"][number]) {
+    this.titles.set(this.groupKey(series), series.title);
+  }
+
+  rememberLabel(chapter: ChapterPlan) {
+    this.labels.set(chapter.path, chapter.label);
+  }
+
+  restore(plan: FolderPlan) {
+    for (const series of plan.series) {
+      series.title = this.titles.get(this.groupKey(series)) ?? series.title;
+      for (const chapter of series.chapters) {
+        chapter.label = this.labels.get(chapter.path) ?? chapter.label;
+      }
+    }
+  }
+}
+
 function compare(a: string, b: string) {
   return natural.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }

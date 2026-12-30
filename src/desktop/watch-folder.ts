@@ -99,7 +99,11 @@ export async function watchFolder(
       }
       await checkSource();
       await tree?.checkFolders();
-      if (!signal.aborted) ignoreObserverRejection(report({ saved, missing, failed }));
+      if (!signal.aborted) {
+        // A copy can arrive while the final folder checks are in flight.
+        db.checkWatchQueue();
+        ignoreObserverRejection(report({ saved, missing, failed }));
+      }
     } while (pending && !signal.aborted);
   }
   function rescan(): Promise<void> | undefined {

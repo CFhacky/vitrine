@@ -7,7 +7,7 @@ import fs, { mkdtemp, mkdir, writeFile, rm, rename, symlink, unlink } from "node
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { openLocalLibrary } from "./local-library.ts";
+import { openLocalLibrary, WatchQueueBusy } from "./local-library.ts";
 import { watchFolder, type ScanResult } from "./watch-folder.ts";
 
 async function fixture(t: TestContext, onReport?: () => void) {
@@ -455,5 +455,53 @@ test("a reference scan repairs a missing unchanged copy but preserves a damaged 
     assert.deepEqual(await offline.read(1), bytes);
   } finally {
     offline.close();
+  }
+});
+
+test("a queued copy during final folder validation replaces the scan report", async (t) => {
+  const { source, output, bytes, reports, errors } = await fixture(t);
+  const chapter = join(source, "Chapter");
+  await mkdir(chapter);
+  await writeFile(join(chapter, "1.png"), bytes);
+  const peer = await openLocalLibrary(output, source);
+  const folder = await fs.realpath(chapter);
+  const lstat = fs.lstat;
+  let job: string | undefined;
+  let armed = true;
+  // The final check revisits this folder after its reference is committed.
+  const hook = t.mock.method(fs, "lstat", async (...args: unknown[]) => {
+    const result = await Reflect.apply(lstat, fs, args);
+    if (armed && args[0] === folder && peer.list().length) {
+      armed = false;
+      job = await peer.queueCopy(["Chapter/1.png"]);
+    }
+    return result;
+  });
+  syncBuiltinESMExports();
+  let watcher;
+  try {
+    watcher = await watchFolder(
+      output,
+      source,
+      "reference",
+      (row) => reports.push(row),
+      (error) => errors.push(error),
+      { existingOnly: true, tree: true },
+    );
+    await watcher.rescan();
+    assert.ok(job);
+    assert.deepEqual(reports, []);
+    assert.ok(errors[0] instanceof WatchQueueBusy);
+    assert.equal(errors[0].pendingJobs, 1);
+    assert.equal(errors[0].pendingPages, 1);
+    await watcher.close();
+    assert.equal(peer.list()[0].mode, "reference");
+    assert.equal(await peer.resumeCopy(job), 1);
+    assert.equal(peer.list()[0].mode, "copy");
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    await watcher?.close();
+    peer.close();
   }
 });
