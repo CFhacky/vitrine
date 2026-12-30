@@ -21,7 +21,7 @@ import { SeriesDetails } from "./series-details";
 import { useSeriesMetadata } from "./use-series-metadata";
 import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
-import { holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
+import { readyImportJournal, storageSession, holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
 import { fileSave, supported as supportsFilePicker } from "browser-fs-access";
 import {
@@ -160,6 +160,7 @@ function readBlockedHashes(): BlockRules {
 }
 
 function writeBlockedHashes(rules: BlockRules) {
+  if (storageSession.aborted) return;
   try { localStorage.setItem(BLOCKED_HASHES_KEY, JSON.stringify(rules)); }
   catch { toast.error("Rule applies this session only. Browser storage unavailable."); }
 }
@@ -318,16 +319,41 @@ function pieceMatchesQuery(piece: Piece, needle: string, shelfName: string): boo
     .includes(needle);
 }
 
+function StorageNotice() {
+  const alert = useRef<HTMLDivElement>(null);
+  useEffect(() => { alert.current?.focus(); }, []);
+  return (
+    <main className="mx-auto max-w-xl space-y-5 p-5 wrap-anywhere">
+      <div ref={alert} role="alert" tabIndex={-1} className="space-y-3">
+        <h1 className="text-xl font-semibold">Library unavailable</h1>
+        <p>{storageSession.aborted
+          ? storageSession.reason.message
+          : "Vitrine could not open your library. Check browser storage and permissions."}</p>
+        <p>Editing is paused. Close other Vitrine tabs before reloading. Do not clear site data.</p>
+      </div>
+      <Button className="h-auto min-h-11 max-w-full py-2" onClick={() => location.reload()}>Reload Vitrine</Button>
+    </main>
+  );
+}
+
 export function CabinetApp() {
-  const [state, setState] = useState<"checking" | "ready" | "failed">("checking");
+  const cabinet = useCabinet();
+  const [state, setState] = useState<"checking" | "ready" | "failed" | "unavailable">("checking");
   const [message, setMessage] = useState("");
   useEffect(() => {
     let active = true;
-    recoverInterruptedRestore().then(result => {
+    recoverInterruptedRestore().then(async result => {
       if (!active) return;
       if (result === "rolled-back") setMessage("Interrupted restore rolled back. Verify the cabinet before retrying.");
       if (result === "committed") setMessage("Recovered a completed restore. Verify the cabinet before continuing.");
-      setState("ready");
+      try {
+        await bootCabinet();
+        if (!active || getCabinetSnapshot().error !== null) return;
+        await readyImportJournal();
+        if (active) setState("ready");
+      } catch {
+        if (active) setState("unavailable");
+      }
     }).catch(error => {
       if (!active) return;
       setMessage(errorMessage(error, "Could not check for an interrupted restore."));
@@ -335,18 +361,21 @@ export function CabinetApp() {
     });
     return () => { active = false; };
   }, []);
+  // Unmount the entire editor, including portals and window shortcuts.
+  // An inaccessible store is never an empty collection.
+  if (storageSession.aborted || cabinet.error !== null || state === "unavailable")
+    return <StorageNotice />;
   if (state === "checking") return <p role="status">Opening cabinet…</p>;
   if (state === "failed") return <div role="alert">{message} Close other tabs, check storage and reload.
     <button onClick={() => location.reload()}>Reload</button></div>;
   return <>
     {message && <div role="status">{message} <button onClick={() => setMessage("")}>Dismiss</button></div>}
-    <ReadyCabinet />
+    <ReadyCabinet cabinet={cabinet} />
   </>;
 }
 
 // Read preferences only after recovery has reconciled the stores.
-function ReadyCabinet() {
-  const cabinet = useCabinet();
+function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   const [url, setUrl] = useState(readStorageUrl);
   const [fromChapter, setFromChapter] = useState("");
   const [toChapter, setToChapter] = useState("");
@@ -462,7 +491,6 @@ function ReadyCabinet() {
   const actRef = useRef<(command: Command, target: EventTarget | null) => boolean>(() => false);
 
   useEffect(() => {
-    void bootCabinet();
     const unwatch = watchWaiting((rows, active) => {
       setWaiting(rows);
       setRemoteActive(active);
@@ -474,6 +502,8 @@ function ReadyCabinet() {
       // Ignore storage restrictions.
     }
     return () => {
+      stopImport.current = true;
+      importAbortRef.current?.abort();
       unwatch();
       if (saveListener.current) window.removeEventListener("message", saveListener.current);
     };
@@ -627,6 +657,7 @@ function ReadyCabinet() {
   }, [cursorPieceId, readingChapter, readingPieces, seen, visibleId, saveProgress]);
 
   function remember(next: Progress) {
+    if (storageSession.aborted) return;
     const saved = saveProgress(next);
     progressRef.current = saved;
     setProgress(saved);
@@ -1283,7 +1314,7 @@ function ReadyCabinet() {
         const { jobs } = await readImportArchive();
         setFailedChapters(jobs.filter(job => job.state !== "complete"));
       } catch {
-        toast.error("Could not verify the import history.");
+        if (!storageSession.aborted) toast.error("Could not verify the import history.");
       }
       importAbortRef.current = null;
       busy.current = false;

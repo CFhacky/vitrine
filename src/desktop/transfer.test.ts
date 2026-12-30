@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import { decodeBackup } from "../lib/backup.ts";
+import { decodeBackup, encodeBackup, verifyTransferBackup } from "../lib/backup.ts";
 import { openLocalLibrary } from "./local-library.ts";
 import { previewTransfer } from "./transfer.ts";
 
@@ -330,4 +330,41 @@ test("a sliced native buffer transfers only the selected image bytes", async () 
   assert.deepEqual(await images(await previewTransfer(catalog, "Shelf")), [
     ["Shelf/image.png", first],
   ]);
+});
+
+test("transfer verification distinguishes identical images by their source paths", async (t) => {
+  const { db, source } = await fixture(t);
+  await writeFile(join(source, "10.png"), first);
+  await db.ingest(["10.png"], "copy");
+  const full = await previewTransfer(db, "Shelf");
+  const rows = db.list();
+  const expected = ["2.png", "10.png"].map((name) => ({
+    notes: "Shelf/" + name,
+    sourceDigest: String(rows.find((row) => row.name === name)!.digest),
+  }));
+  assert.equal(expected[0].sourceDigest, expected[1].sourceDigest);
+  await verifyTransferBackup(full, expected);
+  const copy = await decodeBackup(full);
+  assert.deepEqual(
+    copy.pages.map((page) => page.notes),
+    expected.map((row) => row.notes),
+  );
+  // A valid manifest and contiguous order do not prove that the original
+  // filenames stayed in the same positions when both images are identical.
+  copy.pages.reverse().forEach((page, i) => {
+    page.order = i;
+  });
+  await assert.rejects(verifyTransferBackup(await encodeBackup(copy), expected), /Incomplete/);
+});
+
+test("a catalog image named ComicInfo.xml cannot silently disappear from a transfer", async (t) => {
+  const { db, source } = await fixture(t);
+  await writeFile(join(source, "ComicInfo.xml"), first);
+  await db.ingest(["ComicInfo.xml"], "copy");
+  const rows = db.list();
+  assert.equal(rows.length, 3);
+  const read = t.mock.method(db, "read");
+  await assert.rejects(previewTransfer(db, "Shelf"), /supported images/i);
+  assert.equal(read.mock.callCount(), 0);
+  assert.deepEqual(db.list(), rows);
 });

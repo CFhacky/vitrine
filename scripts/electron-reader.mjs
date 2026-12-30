@@ -48,7 +48,17 @@ try {
     join(dir, "preload.cjs"),
     `
     const {contextBridge, ipcRenderer} = require("electron");
-    contextBridge.exposeInMainWorld("fixturePages", ipcRenderer.sendSync("snapshot"));
+    const snapshot = ipcRenderer.sendSync("snapshot");
+    contextBridge.exposeInMainWorld("fixturePages", snapshot.pages);
+    contextBridge.exposeInMainWorld("fixtureStart", snapshot.start);
+    contextBridge.exposeInMainWorld("fixtureReadOnly", snapshot.readOnly);
+    contextBridge.exposeInMainWorld("fixtureShown", (...args) => {
+      if (args.length === 1 && Number.isSafeInteger(args[0])) return ipcRenderer.invoke("shown", args[0]);
+      return false;
+    });
+    contextBridge.exposeInMainWorld("cancelFixtureRead", (...args) => {
+      if (!args.length) ipcRenderer.send("cancelRead");
+    });
     contextBridge.exposeInMainWorld("readFixturePage", (...args) => args.length === 1 && Number.isSafeInteger(args[0]) ? ipcRenderer.invoke("readPage", args[0]) : null);
   `,
   );

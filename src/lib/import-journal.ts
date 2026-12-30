@@ -55,30 +55,62 @@ export function isCovered(job: ChapterJob, accounted: ReadonlySet<string>) {
   );
 }
 
+// The journal and cabinet form one editing session. Never reconnect an
+// old tab to a new or deleted store using its previous in-memory snapshot.
+const session = new AbortController();
+export const storageSession = session.signal;
+
+export function openV1Database(
+  name: "vitrine" | "vitrine-imports",
+  initialize: (db: IDBDatabase) => void,
+): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    storageSession.throwIfAborted();
+    const request = indexedDB.open(name, 1);
+    request.onupgradeneeded = () => {
+      if (storageSession.aborted) request.transaction!.abort();
+      else initialize(request.result);
+    };
+    request.onerror = () => {
+      if (request.error?.name === "VersionError")
+        session.abort(Error("This library needs a newer Vitrine. Update and reload before editing."));
+      reject(storageSession.reason ?? request.error);
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (storageSession.aborted) {
+        db.close();
+        reject(storageSession.reason);
+        return;
+      }
+      // close() allows transactions already in progress to finish.
+      storageSession.addEventListener("abort", () => db.close(), { once: true });
+      db.onversionchange = db.onclose = () => {
+        session.abort(Error("Library storage changed. Reload Vitrine before editing."));
+      };
+      resolve(db);
+    };
+  });
+}
+
 let database: Promise<IDBDatabase> | undefined;
 function openJournal(): Promise<IDBDatabase> {
+  if (storageSession.aborted) return Promise.reject(storageSession.reason);
   if (!database) {
-    database = new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("vitrine-imports", 1);
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore("jobs", { keyPath: "url" });
-        request.result.createObjectStore("quarantine", { keyPath: "id" });
-      };
-      request.onerror = () => reject(request.error);
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          database = undefined;
-        };
-        resolve(db);
-      };
+    database = openV1Database("vitrine-imports", (db) => {
+      db.createObjectStore("jobs", { keyPath: "url" });
+      db.createObjectStore("quarantine", { keyPath: "id" });
     }).catch((err) => {
       database = undefined;
       throw err;
     });
   }
   return database;
+}
+
+// Check the journal version before mounting any preference writers.
+export async function readyImportJournal() {
+  await openJournal();
 }
 
 async function writeJournal(

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
 import { once } from "node:events";
 import { openLocalLibrary } from "../src/desktop/local-library.ts";
-import { openOfflineBook } from "../src/desktop/offline-book.ts";
+import { openResumableBook } from "../src/desktop/offline-resume.ts";
 
 const source = join(__dirname, "fixture-input");
 const storage = join(__dirname, "fixture-catalog");
@@ -72,7 +72,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     }
   }
   await rm(source, { recursive: true });
-  const book = await openOfflineBook(storage);
+  let book = await openResumableBook(storage);
   let window;
   try {
     window = new BrowserWindow({
@@ -110,14 +110,50 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       event.senderFrame?.url === entry;
     let snapshots = 0;
     const reads = [];
+    let lastRead = 0;
+    let request = 0;
+    let readOnly = true;
+    ipcMain.handle("shown", (event, ...args) => {
+      if (!trusted(event) || readOnly || args.length !== 1 || !lastRead || args[0] !== lastRead)
+        return false;
+      lastRead = 0;
+      try {
+        book.remember(args[0]);
+        return true;
+      } catch {
+        return false;
+      }
+    });
     ipcMain.on("snapshot", (event, ...args) => {
       const allowed = trusted(event) && !args.length;
-      if (allowed) snapshots++;
-      event.returnValue = allowed ? book.pages : [];
+      if (!allowed) {
+        event.returnValue = { pages: [], start: 1, readOnly: true };
+        return;
+      }
+      snapshots++;
+      request++;
+      lastRead = 0;
+      const saved = book.resume();
+      readOnly = saved.status === "unavailable";
+      event.returnValue = {
+        pages: book.pages,
+        readOnly,
+        start: saved.status === "ready" ? saved.ordinal : 1,
+      };
+    });
+    // The renderer serializes page turns. Keep just one host read and
+    // let its owner cancel it without exposing storage or IPC handles.
+    let active;
+    const cancelRead = () => active?.abort();
+    web.once("destroyed", cancelRead);
+    web.on("render-process-gone", cancelRead);
+    ipcMain.on("cancelRead", (event, ...args) => {
+      if (trusted(event) && !args.length) cancelRead();
     });
     ipcMain.handle("readPage", async (event, ...args) => {
       const [ordinal] = args;
       if (
+        active ||
         !trusted(event) ||
         args.length !== 1 ||
         !Number.isSafeInteger(ordinal) ||
@@ -126,12 +162,20 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
         book.pages[ordinal - 1].requiresSource
       )
         return null;
+      const turn = ++request;
+      lastRead = 0;
       reads.push(ordinal);
+      active = new AbortController();
+      const { signal } = active;
       try {
-        const { bytes, mime } = await book.read(ordinal);
-        return trusted(event) ? { bytes: Uint8Array.from(bytes), mime } : null;
+        const { bytes, mime } = await book.read(ordinal, signal);
+        if (signal.aborted || !trusted(event) || request !== turn) return null;
+        lastRead = ordinal;
+        return { bytes: Uint8Array.from(bytes), mime };
       } catch {
         return null;
+      } finally {
+        active = undefined;
       }
     });
 
@@ -166,22 +210,114 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
     await click("Next page");
     await expectPage("Chapter 2 · Page 1 Skipped 1", [0, 0, 255, 255]);
+    async function expectBookmark(ordinal) {
+      const end = Date.now() + 2000;
+      while (Date.now() < end && book.resume().ordinal !== ordinal) await delay(20);
+      assert.deepEqual(book.resume(), { status: "ready", ordinal });
+    }
+    await expectBookmark(3);
+    book.close();
+    book = await openResumableBook(storage);
+    await window.loadURL(entry);
+    await expectPage("Chapter 2 · Page 1", [0, 0, 255, 255]);
+    await inspect("fixtureShown(1); fixtureShown(2); fixtureShown(-1); true");
     const object = join(storage, "objects", createHash("sha256").update(red).digest("hex"));
     await writeFile(object, blue);
     await click("Previous page");
     await expectPage("Page unavailable", [0, 0, 0, 0]);
+    await inspect("fixtureShown(1); true");
+    await expectBookmark(3);
+    assert.equal(await inspect("window.readFixturePage(1)"), null);
+    assert.doesNotMatch(
+      await inspect("document.body.innerText"),
+      /fixture-catalog|objects|ch2|\.png/,
+    );
     await writeFile(object, red);
     await click("Retry page");
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
-    assert.ok(snapshots > 0);
-    assert.deepEqual(reads, [1, 3, 1, 1]);
+    await expectBookmark(1);
+    const marker = join(storage, ".vitrine-resume-v1");
+    await writeFile(marker, "broken");
+    await click("Next page");
+    await expectPage("Chapter 2 · Page 1", [0, 0, 255, 255]);
+    for (let i = 0; i < 100 && !(await inspect('!!document.querySelector("[role=alert]")')); i++)
+      await delay(20);
+    assert.match(
+      await inspect('document.querySelector("[role=alert]").textContent'),
+      /could not be saved/,
+    );
+    await window.loadURL(entry);
+    await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
+    assert.match(
+      await inspect('document.querySelector("[role=alert]").textContent'),
+      /without saving/,
+    );
+    assert.equal(await inspect("fixtureShown(1)"), false);
+    assert.equal(await readFile(marker, "utf8"), "broken");
+    assert.equal(snapshots, 3);
+    // Only page locations cross the bridge. No filenames or catalog
+    // details, even when the page is damaged or the caller passes junk.
+    const exposed = await inspect(`(async () => ({
+      pages: window.fixturePages,
+      refused: await Promise.all([
+        window.readFixturePage(), window.readFixturePage(-1), window.readFixturePage(0),
+        window.readFixturePage(2), window.readFixturePage(4), window.readFixturePage(1.5),
+        window.readFixturePage("1"), window.readFixturePage(1, 2)
+      ])
+    }))()`);
+    assert.deepEqual(exposed.pages, [
+      { chapter: 1, page: 1, requiresSource: false },
+      { chapter: 1, page: 2, requiresSource: true },
+      { chapter: 2, page: 1, requiresSource: false },
+    ]);
+    assert.deepEqual(exposed.refused, Array(8).fill(null));
+    assert.deepEqual(reads, [1, 3, 3, 1, 1, 1, 3, 1]);
+    // Hold a real IPC request before touching disk. Changing direction
+    // or closing the preview must cancel the host read.
+    async function checkCancellation(action) {
+      const read = book.read;
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const settled = Promise.withResolvers();
+      book.read = async (ordinal, signal) => {
+        book.read = read;
+        started.resolve(signal);
+        await release.promise;
+        try {
+          return await read(ordinal, signal);
+        } finally {
+          settled.resolve();
+        }
+      };
+      await click("Next page");
+      const signal = await started.promise;
+      try {
+        assert.equal(await inspect("window.readFixturePage(1)"), null);
+        await inspect("window.cancelFixtureRead(1)");
+        assert.equal(signal.aborted, false);
+        await click(action);
+        for (let n = 0; n < 100 && !signal.aborted; n++) await delay(10);
+        assert.equal(signal.aborted, true, action + " left the host read active");
+      } finally {
+        release.resolve();
+        await settled.promise;
+      }
+    }
+    await checkCancellation("Previous page");
+    await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
+    await checkCancellation("Close preview");
+    assert.equal(await inspect('document.querySelector("canvas") === null'), true);
+    assert.deepEqual(reads, [1, 3, 3, 1, 1, 1, 3, 1, 3, 1, 3]);
+    assert.equal(await readFile(marker, "utf8"), "broken");
     assert.equal(denied, 0);
     console.log(
-      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, damage and retry, isolated renderer and ordinal IPC.",
+      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, exact resume after reopen, damage and retry, unreadable progress preserved, isolated renderer, ordinal IPC and host read cancellation.",
     );
   } finally {
     ipcMain.removeHandler("readPage");
+    ipcMain.removeHandler("shown");
     ipcMain.removeAllListeners("snapshot");
+    ipcMain.removeAllListeners("cancelRead");
     book.close();
     window?.destroy();
   }

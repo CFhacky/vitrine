@@ -1,6 +1,6 @@
 // Desktop evaluation only. The web app must never expose this through a route.
 // The host supplies the storage directory and the approved source root.
-import { DatabaseSync } from "node:sqlite";
+import { backup, DatabaseSync } from "node:sqlite";
 import {
   constants,
   lstatSync,
@@ -10,8 +10,9 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { open, link, mkdir, lstat, realpath } from "node:fs/promises";
+import { open, link, mkdtemp, mkdir, lstat, realpath } from "node:fs/promises";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ignoreObserverRejection } from "./observer.ts";
 import { storageFailure } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
@@ -464,7 +465,11 @@ export async function openLocalLibrary(
       const expected = new Map(
         rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
       );
-      return importBatch([...expected.keys()], "copy", signal, progress, { id, expected, pollStop });
+      return importBatch([...expected.keys()], "copy", signal, progress, {
+        id,
+        expected,
+        pollStop,
+      });
     }
     function ingest(
       names: string[],
@@ -598,9 +603,130 @@ export async function openLocalLibrary(
         throw Error("Catalog metadata does not match the image.");
       return bytes;
     }
+    // Host-only recovery copy. The browser transfer deliberately omits prior
+    // revisions and pending jobs. SQLite backup includes committed WAL frames
+    // and the source binding. References and queued inputs remain external.
+    async function createSnapshot(
+      parent: string,
+      options: {
+        signal?: AbortSignal;
+        onCopy?: (count: number) => void;
+      } = {},
+    ) {
+      const { signal, onCopy } = options;
+      signal?.throwIfAborted();
+      const base = await realpath(parent);
+      if (inside(root, base) || (input && inside(input, base)))
+        throw Error("Select a backup location outside the library and source.");
+      const directory = await mkdtemp(join(base, "vitrine-snapshot-"));
+      const target = join(directory, "objects");
+      const stage = join(directory, ".pending.sqlite");
+      await mkdir(target, { mode: 0o700 });
+      const destination = await lstat(target, { bigint: true });
+      function check() {
+        signal?.throwIfAborted();
+        if (
+          !sameIdentity(destination, lstatSync(target, { bigint: true })) ||
+          realpathSync.native(target) !== target
+        )
+          throw Error("Snapshot destination changed.");
+      }
+      check();
+      await backup(db, stage);
+      check();
+      const staged = await lstat(stage);
+      if (!staged.isFile()) throw Error("Invalid snapshot catalog.");
+      // SQLite backup is self-contained, including committed WAL frames.
+      // Verify just that image. An ordinary read-only WAL connection can
+      // create orphaned .pending.sqlite-shm and .pending.sqlite-wal files.
+      const copied = new DatabaseSync(pathToFileURL(stage).href + "?immutable=1", {
+        readOnly: true,
+      });
+      const saved = new Map<string, { info: Stats; shape: string }>();
+      let revisions = 0,
+        references = 0,
+        queued = 0,
+        bytes = 0;
+      try {
+        if (copied.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+          throw Error("Snapshot catalog failed verification.");
+        if (
+          copied
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='copy_queue'")
+            .get()
+        )
+          queued = Number(copied.prepare("SELECT COUNT(*) AS n FROM copy_queue").get()?.n);
+        // Walk frozen history, including superseded revisions.
+        for (const row of copied.prepare("SELECT * FROM history ORDER BY revision").iterate()) {
+          signal?.throwIfAborted();
+          const { revision, mode, digest } = row;
+          if (
+            typeof revision !== "number" ||
+            typeof digest !== "string" ||
+            !/^[a-f0-9]{64}$/.test(digest) ||
+            (mode !== "copy" && mode !== "reference")
+          )
+            throw Error("Invalid snapshot revision.");
+          revisions++;
+          if (mode === "reference") {
+            references++;
+            continue;
+          }
+          const shape = JSON.stringify([row.bytes, row.width, row.height]);
+          const existing = saved.get(digest);
+          if (existing) {
+            if (shape !== existing.shape) throw Error("Conflicting snapshot metadata.");
+            continue;
+          }
+          const data = await read(revision, signal);
+          const size = requireImage(data);
+          if (
+            data.length !== row.bytes ||
+            size.width !== row.width ||
+            size.height !== row.height ||
+            sha(data) !== digest
+          )
+            throw Error("Revision changed during backup.");
+          check();
+          const info = await persist(target, digest, data, check, signal);
+          saved.set(digest, { info, shape });
+          bytes += data.length;
+          ignoreObserverRejection(onCopy?.(saved.size));
+        }
+      } finally {
+        copied.close();
+      }
+      if (process.platform === "linux") await syncDirectory(target);
+      check();
+      for (const [digest, { info }] of saved)
+        if (!sameFile(info, lstatSync(join(target, digest))))
+          throw Error("Snapshot object changed.");
+      if (!sameFile(staged, lstatSync(stage))) throw Error("Staged catalog changed.");
+      // Publication is last. Never overwrite a destination or sweep a
+      // partial directory which could have changed ownership.
+      const published = join(directory, "catalog.sqlite");
+      for (const file of [stage, published]) {
+        for (const suffix of ["-journal", "-wal", "-shm"]) {
+          if (lstatSync(file + suffix, { throwIfNoEntry: false }))
+            throw Error("Snapshot recovery file already exists.");
+        }
+      }
+      await link(stage, published);
+      unlinkSync(stage);
+      if (process.platform === "linux") {
+        await syncDirectory(directory);
+        await syncDirectory(base);
+      }
+      return { directory, revisions, references, queued, bytes, objects: saved.size };
+    }
     return {
+      snapshot: createSnapshot,
       ingest,
       list,
+      isCurrentCopy(name: string, revision: number, digest: string) {
+        const row = latest.get(name);
+        return row?.revision === revision && row.mode === "copy" && row.digest === digest;
+      },
       read,
       queueCopy,
       pendingCopies,

@@ -91,7 +91,7 @@ export async function previewTransfer(
   const backup = await encodeBackup(copy, undefined, { signal });
   await verifyTransferBackup(
     backup,
-    book.pages.map((page) => expected.get(page.notes)),
+    book.pages.map(({ notes }) => ({ notes, sourceDigest: expected.get(notes) })),
     signal,
   );
   signal?.throwIfAborted();

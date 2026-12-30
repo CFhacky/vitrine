@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createOfflineReader } from "./offline-reader";
 import { createOfflineRenderer } from "./offline-renderer";
 
@@ -6,8 +6,31 @@ type Reader = ReturnType<typeof createOfflineReader>;
 type Props = {
   pages: Parameters<typeof createOfflineReader>[0]["pages"];
   read: Parameters<typeof createOfflineRenderer>[1];
+  initialOrdinal?: number;
+  progressUnavailable?: boolean;
+  onShown?: (ordinal: number) => Promise<boolean>;
   onClose: () => void;
 };
+
+// Match the host's one-based order before allowing any page read. A
+// corrupt position or source flag must never become a navigation target.
+function pageListIssue(pages: Props["pages"]) {
+  const invalid = "Invalid page list. Check the library and reopen the book.";
+  if (!Array.isArray(pages)) return invalid;
+  if (!pages.length) return "No pages in this book. Add pages and reopen the book.";
+  let chapter = 0;
+  let page = 0;
+  for (const item of pages) {
+    if (!item || typeof item.requiresSource !== "boolean") return invalid;
+    if (item.chapter === chapter + 1) {
+      chapter++;
+      page = 0;
+    }
+    page++;
+    if (!chapter || item.chapter !== chapter || item.page !== page) return invalid;
+  }
+  return "";
+}
 
 const controls = { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 } as const;
 const control = { minHeight: 44, paddingInline: 10, font: "inherit" };
@@ -16,12 +39,24 @@ const gap = (count: number) =>
 
 // The embedding caller owns the host session. The view owns the renderer
 // and receives only page positions and a cancellable blob reader.
-export function OfflineReaderView({ pages, read, onClose }: Props) {
+export function OfflineReaderView({
+  pages,
+  read,
+  initialOrdinal = 1,
+  progressUnavailable = false,
+  onShown,
+  onClose,
+}: Props) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const fitButton = useRef<HTMLButtonElement>(null);
+  const [fitWidth, setFitWidth] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
   const region = useRef<HTMLElement>(null);
   const active = useRef<Reader | null>(null);
   // Keep requested position independent of the editable page-number field.
   const cursor = useRef(1);
+  const confirmation = useRef(0);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [closed, setClosed] = useState(false);
   const [ordinal, setOrdinal] = useState("1");
   const [position, setPosition] = useState("");
@@ -29,30 +64,44 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
   const [state, setState] = useState<"shown" | "unavailable" | "offline">("offline");
   const retry = useRef<HTMLButtonElement>(null);
   const [loading, setLoading] = useState(false);
+  const issue = useMemo(() => pageListIssue(pages), [pages]);
 
-  const navigate = useCallback(async (action: number | "next" | "previous" | "retry") => {
-    const reader = active.current;
-    if (!reader) return;
-    if (typeof action === "number") cursor.current = action;
-    const result = await (typeof action === "number"
-      ? reader.goTo(action)
-      : action === "retry"
-        ? reader.retry()
-        : reader.turn(action === "next" ? 1 : -1));
-    if (active.current !== reader || result.status === "superseded") return;
-    if (result.status === "boundary") {
-      setMessage(
-        (action === "next" ? "End" : "Beginning") + " of offline pages." + gap(result.skipped),
-      );
-      return;
-    }
-    setLoading(false);
-    setOrdinal(String(result.ordinal));
-    setPosition("Chapter " + result.chapter + " · Page " + result.page);
-    if (retry.current && document.activeElement === retry.current) region.current?.focus();
-    setState(result.status);
-    setMessage(gap(result.skipped));
-  }, []);
+  const navigate = useCallback(
+    async (action: number | "next" | "previous" | "retry") => {
+      const reader = active.current;
+      if (!reader) return;
+      if (typeof action === "number") cursor.current = action;
+      const result = await (typeof action === "number"
+        ? reader.goTo(action)
+        : action === "retry"
+          ? reader.retry()
+          : reader.turn(action === "next" ? 1 : -1));
+      if (active.current !== reader || result.status === "superseded") return;
+      if (result.status === "boundary") {
+        setMessage(
+          (action === "next" ? "End" : "Beginning") + " of offline pages." + gap(result.skipped),
+        );
+        return;
+      }
+      setLoading(false);
+      setOrdinal(String(result.ordinal));
+      setPosition("Chapter " + result.chapter + " · Page " + result.page);
+      if (retry.current && document.activeElement === retry.current) region.current?.focus();
+      // Keep focus inside the preview while the fit control unmounts.
+      if (result.status !== "shown" && fitButton.current === document.activeElement)
+        viewport.current?.focus({ preventScroll: true });
+      setState(result.status);
+      if (result.status === "shown" && onShown && !progressUnavailable) {
+        const token = ++confirmation.current;
+        const report = (ok: boolean) => {
+          if (reader === active.current && token === confirmation.current) setSaveFailed(!ok);
+        };
+        void onShown(result.ordinal).then(report, () => report(false));
+      }
+      setMessage(gap(result.skipped));
+    },
+    [onShown, progressUnavailable],
+  );
 
   const notice =
     state === "offline" && position
@@ -64,12 +113,19 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
   useLayoutEffect(() => {
     // At large text sizes the page can start below the viewport. Keep
     // focused controls in view if the user moved focus while waiting.
-    if (!loading && state === "shown" && document.activeElement === region.current)
-      canvas.current?.scrollIntoView({ block: "nearest" });
-  }, [loading, state, position]);
+    const area = viewport.current;
+    if (loading || !area) return;
+    if (state !== "shown") {
+      if (document.activeElement === area) (retry.current ?? region.current)?.focus();
+      return;
+    }
+    area.scrollTop = 0;
+    if (document.activeElement === region.current || document.activeElement === area)
+      area.scrollIntoView({ block: "nearest" });
+  }, [loading, state, position, fitWidth]);
 
   useEffect(() => {
-    if (closed || !pages.length || !canvas.current) return;
+    if (closed || !canvas.current) return;
     const renderer = createOfflineRenderer(canvas.current, read);
     // Boundary turns preserve the current request. Only a real paint
     // starts loading, so another key at the edge cannot clear it early.
@@ -85,12 +141,16 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
       },
     );
     active.current = reader;
-    void navigate(1);
+    void navigate(
+      Number.isSafeInteger(initialOrdinal) && initialOrdinal >= 1 && initialOrdinal <= pages.length
+        ? initialOrdinal
+        : 1,
+    );
     return () => {
       active.current = null;
       reader.close();
     };
-  }, [closed, navigate, pages, read]);
+  }, [closed, initialOrdinal, navigate, pages, read]);
 
   function chapter(direction: -1 | 1) {
     const current = pages[cursor.current - 1];
@@ -119,13 +179,24 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
       tabIndex={0}
       style={{ overflowWrap: "anywhere", padding: 12, color: "#faf6ed", background: "#17181a" }}
       onKeyDown={(event) => {
-        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        if (event.altKey || event.metaKey || event.ctrlKey) return;
+        if (event.shiftKey) {
+          if (
+            fitWidth &&
+            !(event.target instanceof HTMLInputElement) &&
+            (event.key === "ArrowDown" || event.key === "ArrowUp")
+          ) {
+            event.preventDefault();
+            viewport.current?.scrollBy(0, event.key === "ArrowDown" ? 96 : -96);
+          }
+          return;
+        }
         if (event.key === "Escape") {
           event.preventDefault();
           close();
           return;
         }
-        if (!pages.length || event.target instanceof HTMLInputElement) return;
+        if (issue || event.target instanceof HTMLInputElement) return;
         if (event.key === "Home") void navigate(1);
         else if (event.key === "End") void navigate(pages.length);
         else if (event.key === "[") chapter(-1);
@@ -145,10 +216,19 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
           Close preview
         </button>
       </div>
-      {!pages.length ? (
-        <p role="status">No pages in this book.</p>
+      {issue ? (
+        <p role="status">{issue}</p>
       ) : (
         <>
+          {progressUnavailable ? (
+            <p role="alert">
+              Saved position unavailable. Starting at the beginning without saving progress.
+            </p>
+          ) : saveFailed ? (
+            <p role="alert">
+              Progress could not be saved. Reopen the preview to check the saved position.
+            </p>
+          ) : null}
           <p>Turn pages with the arrow keys. Use [ and ] to change chapters.</p>
           <form
             style={controls}
@@ -199,19 +279,45 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
               Retry page
             </button>
           )}
-          <canvas
-            ref={canvas}
-            role="img"
-            aria-hidden={loading || state !== "shown"}
-            aria-label={position || "Page preview"}
-            style={{
-              display: state === "shown" && !loading ? "block" : "none",
-              maxWidth: "100%",
-              maxHeight: "70vh",
-              margin: "auto",
-              objectFit: "contain",
-            }}
-          />
+          {state === "shown" && (
+            <div style={controls}>
+              <button
+                type="button"
+                ref={fitButton}
+                style={control}
+                onClick={() => {
+                  setFitWidth(!fitWidth);
+                  viewport.current?.focus({ preventScroll: true });
+                }}
+              >
+                {fitWidth ? "Fit page" : "Fit width"}
+              </button>
+              {fitWidth && <span>Scroll or use Shift + ↑ / ↓ to pan.</span>}
+            </div>
+          )}
+          <div
+            ref={viewport}
+            role="group"
+            aria-label="Page viewport"
+            tabIndex={state === "shown" ? 0 : -1}
+            style={{ maxHeight: "70vh", overflow: "auto" }}
+          >
+            <canvas
+              ref={canvas}
+              role="img"
+              aria-hidden={loading || state !== "shown"}
+              aria-label={position || "Page preview"}
+              style={{
+                display: state === "shown" && !loading ? "block" : "none",
+                width: fitWidth ? "100%" : "auto",
+                height: "auto",
+                maxWidth: "100%",
+                maxHeight: fitWidth ? "none" : "70vh",
+                margin: "auto",
+                objectFit: "contain",
+              }}
+            />
+          </div>
         </>
       )}
     </section>

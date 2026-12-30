@@ -444,7 +444,7 @@ try {
     document.documentElement.style.fontSize = "200%";
     document.body.style.fontSize = "1rem";
   });
-  for (const [width, height] of [[320, 240], [320, 480], [568, 320]]) {
+  for (const [width, height] of [[320, 240], [375, 240], [320, 480], [568, 320]]) {
     await restored.setViewportSize({ width, height });
     const close = button(pair, "Close comparison");
     const pages = pair.getByRole("group", { name: "Compared pages" });
@@ -452,13 +452,26 @@ try {
     if (height === 240) {
       const overlay = pair.getByLabel("Overlay pages");
       await overlay.press("Space");
-      await pair.getByRole("slider").press("Home");
+      const range = pair.getByRole("slider", { name: "Second opacity", exact: true });
+      await range.press("Home");
+      assert.equal(await range.getAttribute("aria-valuetext"), "0%");
+      const bounds = () => range.evaluate(el => el.getBoundingClientRect().toJSON());
+      const start = await bounds();
+      assert(start.width >= 128 && start.height >= 44 && start.top >= 0 && start.bottom <= height);
+      await restored.keyboard.press("End");
+      assert.equal(await range.getAttribute("aria-valuetext"), "100%");
+      assert.deepEqual(await bounds(), start, "Opacity changed the keyboard target");
+      assert(await focused(range));
       await checkDialogWrap(restored, close, pages);
       await overlay.press("Space");
     }
     const edition = pair.getByLabel("Second edition", { exact: true });
     await edition.focus();
     assert.ok(await focused(edition));
+    assert(await edition.evaluate(el => {
+      const title = el.closest("fieldset").querySelector("legend");
+      return title.innerText.includes(el.selectedOptions[0].text) && title.scrollWidth <= title.clientWidth;
+    }), "The complete selected edition title should wrap outside the native picker");
     assert.ok(await pair.evaluate(el => {
       const styles = getComputedStyle(el);
       const available = el.clientWidth - parseFloat(styles.paddingLeft) - parseFloat(styles.paddingRight);

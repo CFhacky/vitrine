@@ -20,7 +20,13 @@ export async function checkBoundary(page, fixture, mountPreview) {
       return read(ordinal);
     };
   });
-  await mountPreview(page, fixture.pages);
+  // Make the sole linked page a chapter of its own without changing host ordinals.
+  const pages = fixture.pages.map((entry, i) => ({
+    ...entry,
+    chapter: i < 2 ? i + 1 : 3,
+    page: i < 2 ? 1 : entry.page,
+  }));
+  await mountPreview(page, pages);
   const status = page.getByRole("status");
   const wait = (s) => status.filter({ hasText: s }).waitFor();
   const region = page.getByRole("region");
@@ -36,6 +42,35 @@ export async function checkBoundary(page, fixture, mountPreview) {
   await region.press("ArrowLeft");
   await wait("Beginning");
   assert.deepEqual(await page.evaluate(() => window.calls), [1]);
+  assert.equal(await status.getAttribute("aria-atomic"), "true");
+  // Explicit chapter selection should announce a missing chapter. Interrupt
+  // a jump to its neighbour and ensure the old paint cannot replace it.
+  const offline = "Chapter 2 · Page 1 Source required";
+  await page.keyboard.press("]");
+  await wait(offline);
+  await hold();
+  await page.keyboard.press("]");
+  await page.waitForFunction(() => !!window.release);
+  await wait("Loading");
+  await page.keyboard.press("[");
+  await wait(offline);
+  assert.equal(await page.evaluate(() => window.signal.aborted), true);
+  await release();
+  await paint();
+  assert.ok(await region.evaluate((el) => el === document.activeElement));
+  assert.equal(await page.getByRole("img").count(), 0);
+  assert.equal(await page.getByLabel("Page number").inputValue(), "2");
+  await wait(offline);
+  await page.keyboard.press("PageUp");
+  await wait("Chapter 1 · Page 1");
+  await page.keyboard.press("PageDown");
+  await wait("Chapter 3 · Page 1 Skipped 1");
+  await page.getByRole("img", { name: "Chapter 3 · Page 1" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls), [1, 3, 1, 3]);
+  console.log(
+    "PASS offline chapter, interrupted chapter jump, focus and accessible page position.",
+  );
+
   await hold();
   await region.press("End");
   await page.waitForFunction(() => !!window.release);
@@ -46,7 +81,7 @@ export async function checkBoundary(page, fixture, mountPreview) {
   assert.match(await status.innerText(), /Loading/);
   assert.equal(await page.getByRole("img").count(), 0);
   await release();
-  await wait("Chapter 2 · Page 2");
+  await wait("Chapter 3 · Page 2");
   await region.press("ArrowRight");
   await wait("End");
   assert.equal(await page.getByRole("img").count(), 1);
@@ -68,7 +103,7 @@ export async function checkBoundary(page, fixture, mountPreview) {
   assert.equal(await page.locator("canvas").count(), 0);
   assert.deepEqual(
     await page.evaluate(() => [window.previewClosed, window.signal.aborted, window.calls]),
-    [true, true, [1, 4, 3, 3]],
+    [true, true, [1, 3, 1, 3, 4, 3, 3]],
   );
   assert.deepEqual(errors, []);
   assert.ok(!logs.join("").includes("private-"));

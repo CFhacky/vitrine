@@ -10,10 +10,13 @@ import { join } from "node:path";
 import { chromium } from "playwright";
 
 export async function partialChapterRestart(bundle, queue, submit) {
+  // node scripts/queue-browser.mjs --versionchange targets the interrupted upgrade.
+  if (process.argv.includes("--versionchange")) return restart(bundle, queue, submit, null, true);
   for (const drift of [null, "truncated", "reordered"]) await restart(bundle, queue, submit, drift);
 }
 
-async function restart(bundle, queue, submit, drift) {
+async function restart(bundle, queue, submit, drift, versionchange = false) {
+  let interrupted;
   const inventory = Object.fromEntries(
     queue.map(({ url }, i) => [
       url,
@@ -56,6 +59,7 @@ async function restart(bundle, queue, submit, drift) {
       });
       if (requests.length === 1) {
         // Non-contiguous, out of order. Half a frame must never become a saved image.
+        interrupted = response;
         for (const i of delivery) response.write(frames[i]);
         response.write(frames[3].subarray(0, frames[3].length / 2));
       } else response.end(Buffer.concat(frames));
@@ -154,10 +158,38 @@ async function restart(bundle, queue, submit, drift) {
     assert.equal(before.jobs[0].state, "pending");
     assert.deepEqual(before.jobs[0].expected, first);
     assert.deepEqual(requests, [first]);
-    const session = await context.newCDPSession(owner);
-    const crashed = owner.waitForEvent("crash");
-    void session.send("Page.crash").catch(() => {});
-    await crashed;
+    if (versionchange) {
+      // A failed peer upgrade closes existing v1 connections but leaves
+      // their stores intact. Complete the partial response after invalidation.
+      await peer.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            const request = indexedDB.open("vitrine-imports", 2);
+            const timer = setTimeout(() => reject(Error("Blocked journal upgrade")), 10000);
+            request.onupgradeneeded = () => request.transaction.abort();
+            request.onerror = () => {
+              clearTimeout(timer);
+              if (request.error.name === "AbortError") resolve();
+              else reject(request.error);
+            };
+            request.onsuccess = () => reject(Error("Unexpected upgrade"));
+          }),
+      );
+      interrupted.end();
+      await owner.waitForFunction(async () => {
+        const { held } = await navigator.locks.query();
+        return !held.some((lock) => lock.name === "vitrine-import-worker");
+      });
+      assert.deepEqual(
+        await owner.evaluate(() => JSON.parse(localStorage.getItem("vitrine-waiting-v1"))),
+        queue,
+      );
+    } else {
+      const session = await context.newCDPSession(owner);
+      const crashed = owner.waitForEvent("crash");
+      void session.send("Page.crash").catch(() => {});
+      await crashed;
+    }
     await context.close();
     await launch();
     const a = await open(true),
@@ -230,7 +262,9 @@ async function restart(bundle, queue, submit, drift) {
         ? "PASS " +
             drift +
             " inventory refused with original positions and 4 gaps retained, Retry finished against the original source."
-        : "PASS renderer crash mid-frame and Chromium restart: 10 committed pages retained, competing resumes retrieved only 4 gaps and 2 queued pages, all 16 hashes and positions verified.",
+        : versionchange
+          ? "PASS peer upgrade mid-frame kept both waiting requests, 10 committed pages, then fetched 4 gaps and 2 queued pages. All hashes and order verified."
+          : "PASS renderer crash mid-frame and Chromium restart: 10 committed pages retained, competing resumes retrieved only 4 gaps and 2 queued pages, all 16 hashes and positions verified.",
     );
   } finally {
     server.closeAllConnections();

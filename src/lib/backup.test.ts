@@ -632,19 +632,20 @@ test("transfer verification requires all source digests in order and checks ever
     bytes: text.length,
   }));
   const full = await encodeBackup(copy);
-  await verifyTransferBackup(full, digests);
-  await assert.rejects(verifyTransferBackup(full, [...digests].reverse()), /Incomplete/);
-  await assert.rejects(verifyTransferBackup(full, digests.slice(1)), /Incomplete/);
+  const order = copy.pages.map(({notes,sourceDigest}) => ({notes,sourceDigest}));
+  await verifyTransferBackup(full, order);
+  await assert.rejects(verifyTransferBackup(full, [...order].reverse()), /Incomplete/);
+  await assert.rejects(verifyTransferBackup(full, order.slice(1)), /Incomplete/);
   const damaged = new Blob([full.slice(0, -1), "!"]);
-  await assert.rejects(verifyTransferBackup(damaged, digests), /Invalid/);
+  await assert.rejects(verifyTransferBackup(damaged, order), /Invalid/);
   copy.pages[0].sourceDigest = digests[1];
   await assert.rejects(
-    verifyTransferBackup(await encodeBackup(copy), [digests[1], digests[1]]),
+    verifyTransferBackup(await encodeBackup(copy), copy.pages),
     /Incomplete/,
   );
   copy.pages[0].sourceDigest = undefined;
   await assert.rejects(
-    verifyTransferBackup(await encodeBackup(copy), [undefined, digests[1]]),
+    verifyTransferBackup(await encodeBackup(copy), copy.pages),
     /Incomplete/,
   );
 });

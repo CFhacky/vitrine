@@ -250,16 +250,20 @@ export async function inspectBackup(file: Blob, full?: Blob, options: BackupOpti
 // to a caller that might persist file-backed bytes after a drive disconnects.
 export async function verifyTransferBackup(
   file: Blob,
-  expected: readonly (string | undefined)[],
+  expected: readonly { notes: string; sourceDigest?: string }[],
   signal?: AbortSignal,
-) {
+): Promise<void> {
+  const order = expected.map(({ notes, sourceDigest }) => ({ notes, sourceDigest }));
   const index = await readIndex(file, false, signal);
   const { data, integrity } = await unpack(file, index, { signal }, undefined, new Set());
+  signal?.throwIfAborted();
   if (
     integrity.mismatched ||
     integrity.unverified ||
-    data.pages.length !== expected.length ||
-    data.pages.some((page, i) => page.sourceDigest !== expected[i])
+    data.pages.length !== order.length ||
+    data.pages.some((page, i) =>
+      page.sourceDigest !== order[i].sourceDigest || page.notes !== order[i].notes || page.order !== i
+    )
   )
     throw Error("Incomplete desktop transfer.");
 }

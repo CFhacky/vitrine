@@ -1,3 +1,4 @@
+import { openV1Database, storageSession } from "./import-journal.ts";
 import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
@@ -59,7 +60,17 @@ const objectUrls = new Map<string, string>();
 let databasePromise: Promise<IDBDatabase> | null = null;
 let bootPromise: Promise<void> | null = null;
 
+storageSession.addEventListener("abort", () => publish(EMPTY), { once: true });
+
 function publish(next: Snapshot) {
+  // A transaction that was already committing can finish after versionchange.
+  // Do not let its callback republish stale rows or clear the reload notice.
+  if (storageSession.aborted) {
+    for (const url of objectUrls.values()) URL.revokeObjectURL(url);
+    objectUrls.clear();
+    blobs.clear();
+    next = { ...EMPTY, ready: true, error: storageSession.reason.message };
+  }
   snapshot = next;
   for (const listener of listeners) listener();
 }
@@ -136,25 +147,20 @@ function openDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") {
     return Promise.reject(new Error("This browser cannot store the cabinet."));
   }
+  if (storageSession.aborted) return Promise.reject(storageSession.reason);
   if (!databasePromise) {
-    databasePromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open("vitrine", 1);
-      req.onupgradeneeded = () => {
-        const database = req.result;
-        if (!database.objectStoreNames.contains("shelves")) {
-          database.createObjectStore("shelves", { keyPath: "id" }).add({
-            id: UNSORTED_ID, name: "Unsorted", createdAt: 0,
-          });
-        }
-        if (!database.objectStoreNames.contains("pieces")) {
-          database.createObjectStore("pieces", { keyPath: "id" });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => {
-        databasePromise = null;
-        reject(req.error ?? new Error("This browser cannot store the cabinet."));
-      };
+    databasePromise = openV1Database("vitrine", (database) => {
+      if (!database.objectStoreNames.contains("shelves")) {
+        database.createObjectStore("shelves", { keyPath: "id" }).add({
+          id: UNSORTED_ID, name: "Unsorted", createdAt: 0,
+        });
+      }
+      if (!database.objectStoreNames.contains("pieces")) {
+        database.createObjectStore("pieces", { keyPath: "id" });
+      }
+    }).catch((err) => {
+      databasePromise = null;
+      throw err ?? new Error("This browser cannot store the cabinet.");
     });
   }
   return databasePromise;

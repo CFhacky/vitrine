@@ -2,7 +2,7 @@ import { preferenceChanges } from "./backup-preferences";
 import { WAITING_KEY, readWaiting } from "./waiting-imports";
 import type { CabinetCopy } from "./backup";
 import { hasCabinetCommit, restoreEmptyCabinet, retireCabinetCommit } from "./cabinet-store";
-import { restoreEmptyJournal, undoJournalRestore } from "./import-journal";
+import { restoreEmptyJournal, storageSession, undoJournalRestore } from "./import-journal";
 
 // A sidecar keeps the original v1 stores readable by older builds. Save only
 // the undo plan here, never a second copy of a potentially huge collection.
@@ -100,6 +100,7 @@ async function recover(db: IDBDatabase) {
     throw Error("Unreadable restore checkpoint. No changes made.");
   }
   const committed = await hasCabinetCommit(plan.id);
+  storageSession.throwIfAborted();
   if (committed) {
     // Chromium can acknowledge localStorage changes before flushing them to
     // disk. A browser crash can leave the cabinet committed but preferences
@@ -108,6 +109,7 @@ async function recover(db: IDBDatabase) {
     applyPreferences(stale, false);
   } else {
     await undoJournalRestore(plan.id);
+    storageSession.throwIfAborted();
     applyPreferences(plan.changes, true);
   }
   // Never retire the plan until all recovery steps have succeeded. Another
@@ -130,6 +132,7 @@ export async function withImportAccess<T>(task: () => Promise<T>, exclusive = fa
   return withRestoreLock({ mode: exclusive ? "exclusive" : "shared", ifAvailable: true }, async lock => {
     if (!lock) throw Error("Another tab is importing, restoring or clearing the cabinet. Try again shortly.");
     if (await planStore(loadPlan)) throw Error("Reload to finish an interrupted restore before importing.");
+    storageSession.throwIfAborted();
     return task();
   });
 }
@@ -140,6 +143,7 @@ export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) 
     if (!lock) throw Error("Another tab is importing, restoring or checking the cabinet. Try again shortly.");
     await planStore(async (db) => {
       if (await loadPlan(db)) throw Error("Reload the cabinet to finish an interrupted restore.");
+      storageSession.throwIfAborted();
       if (prefKeys.includes(WAITING_KEY) && readWaiting(localStorage.getItem(WAITING_KEY)).length)
         throw Error("Restore requires an empty import queue. Use a fresh browser profile.");
       const id = crypto.randomUUID();
@@ -150,19 +154,25 @@ export async function restoreCabinetCopy(copy: CabinetCopy, prefKeys: string[]) 
       await savePlan(db, { id, changes: [] });
       try {
         await restoreEmptyJournal(copy.journal, id);
+        storageSession.throwIfAborted();
         if (changes.some((item) => localStorage.getItem(item.key) !== item.before)) {
           throw Error("Reading preferences changed in another tab. Restore cancelled.");
         }
         if (changes.length) await savePlan(db, { id, changes });
+        storageSession.throwIfAborted();
         applyPreferences(changes, false);
         await restoreEmptyCabinet(copy.shelves, copy.pages, id);
       } catch (error) {
+        storageSession.throwIfAborted();
         await recover(db);
         if (error instanceof DOMException && error.name === "QuotaExceededError") {
           throw Error("Restore rolled back. Free storage space or use a fresh browser profile, then retry with the same backup.", { cause: error });
         }
         throw error;
       }
+      // A peer can invalidate this session while the commit notification
+      // is pending. Leave the plan for a fresh tab to check against its receipt.
+      storageSession.throwIfAborted();
       // A successful commit is final, even if cleanup fails. The caller
       // reloads, allowing startup to retry just the checkpoint removal.
       await savePlan(db)

@@ -242,7 +242,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    onFocusCapture={({ target }) => revealBackupFocus(target)}
    onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
    onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
-   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto scroll-py-1 rounded-lg bg-surface text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
+   className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto scroll-py-1 rounded-lg bg-surface text-base text-fg p-[min(1.5rem,24px)] flex flex-col gap-4 wrap-anywhere [&_button]:h-auto [&_button]:min-h-11 [&_button]:shrink-0 [&_button]:py-2">
  <Dialog.Title className="font-display text-2xl">Cabinet backup</Dialog.Title>
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>

@@ -57,6 +57,23 @@ export async function openOfflineBook(directory: string) {
       busy = false;
     return {
       pages: Object.freeze(pages),
+      // Host-only resume lookup against the pinned snapshot. Keep identity
+      // out of the page metadata passed to the renderer.
+      ordinalForRevision(revision: number) {
+        return rows.findIndex((row) => row.revision === revision) + 1;
+      },
+      identity(ordinal: number) {
+        const row = rows[ordinal - 1];
+        if (!row || row.mode !== "copy") return null;
+        // Reading a pinned revision remains valid after a replacement.
+        // Only a current revision can produce a marker that will reopen.
+        const name = row.folder ? row.folder + "/" + row.file : row.file;
+        if (!catalog.isCurrentCopy(name, row.revision, row.digest)) return null;
+        const digest = createHash("sha256")
+          .update(JSON.stringify([row.folder, row.file, row.digest]))
+          .digest("hex");
+        return { revision: row.revision, digest };
+      },
       async read(ordinal: number, signal?: AbortSignal) {
         signal?.throwIfAborted();
         if (closed) throw Error("Offline book closed.");

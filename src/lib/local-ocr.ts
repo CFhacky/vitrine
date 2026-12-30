@@ -62,6 +62,7 @@ export async function recognizePage(
   const canvas = document.createElement("canvas");
   const image = await createImageBitmap(blob);
   try {
+    signal.throwIfAborted();
     if (image.width * image.height > 48_000_000)
       throw Error("OCR supports pages up to 48 megapixels.");
     const scale = Math.min(

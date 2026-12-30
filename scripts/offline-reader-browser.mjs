@@ -131,3 +131,59 @@ await withOfflineFixture((page, fixture) => checkBoundary(page, fixture, mountPr
 console.log(
   "PASS final page loading at boundary, close during retry, late error isolation and zero requests.",
 );
+
+// A well-formed first entry must not cause a read before the rest of the
+// snapshot has been checked. Neither the DOM nor logs may echo metadata.
+await withOfflineFixture(async (page) => {
+  const first = { chapter: 1, page: 1, requiresSource: false };
+  const empty = [];
+  const malformed = [
+    [{ ...first, chapter: 0 }],
+    [{ ...first, page: 0 }],
+    [first, { ...first, page: "private-123/catalog.sqlite" }],
+    [first, { chapter: 1, page: 2 }],
+    [first, { ...first, page: 2, requiresSource: 0 }],
+    [first, { ...first, page: 3 }],
+    [first, { ...first, chapter: 3 }],
+    [first, { ...first, chapter: 2, page: 2 }],
+    [first, first],
+    [first, null],
+    new Array(3),
+    null,
+    { length: 0 },
+  ];
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.name));
+  page.on("console", (log) => {
+    if (log.text().includes("private-")) errors.push("Metadata in console");
+  });
+  page.setDefaultTimeout(4000);
+  await page.evaluate(() => {
+    window.calls = 0;
+    window.fixtureBlob = async () => {
+      window.calls++;
+      throw Error("Unexpected read");
+    };
+  });
+  for (const snapshot of [...malformed, empty]) {
+    await page.evaluate(() => (window.previewClosed = false));
+    await mountPreview(page, snapshot);
+    const status = page.getByRole("status");
+    await status.waitFor();
+    assert.match(
+      await status.innerText(),
+      snapshot === empty ? /No pages in this book/ : /Invalid page list/,
+    );
+    assert.equal(await page.locator("canvas, input").count(), 0);
+    assert.equal(await page.getByRole("button").count(), 1);
+    const close = page.getByRole("button", { name: "Close preview" });
+    await close.press("End");
+    await close.press("]");
+    assert.doesNotMatch(await page.locator("body").innerText(), /private-/);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => window.previewClosed);
+  }
+  assert.equal(await page.evaluate(() => window.calls), 0);
+  assert.deepEqual(errors, []);
+});
+console.log("PASS empty and malformed snapshots, safe status, keyboard close and zero reads.");

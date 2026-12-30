@@ -261,6 +261,56 @@ try {
   p.context().off("request", observe);
   assert.deepEqual(leaks, []);
   console.log("PASS 320 px keyboard model chooser, digest rejection, filename privacy and English reset.");
+  // A decoder can finish after cancellation or reject with a local file path.
+  await p.setViewportSize({ width: 320, height: 240 });
+  await p.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+    const decode = window.createImageBitmap;
+    window.createImageBitmap = async (...args) => {
+      window.createImageBitmap = async () => {
+        window.createImageBitmap = decode;
+        throw new DOMException("private-fixture/scan.png", "InvalidStateError");
+      };
+      await new Promise(resolve => { window.releaseDecode = resolve; });
+      return decode(...args);
+    };
+  });
+  const cancel = button(panel, "Cancel recognition");
+  await recognize.press("Enter");
+  await p.waitForFunction(() => !!window.releaseDecode);
+  await query.fill("日本");
+  await panel.getByRole("button", { name: /Preview highlights on Orchard/ }).press("Enter");
+  await p.keyboard.press("Tab");
+  await p.keyboard.press("End");
+  const selected = panel.getByRole("option", { selected: true });
+  assert.equal(await selected.getAttribute("aria-label"), "本");
+  await cancel.press("Enter");
+  await panel.getByText("Stopping recognition…").waitFor();
+  assert.equal(await cancel.getAttribute("aria-disabled"), "true");
+  assert(await cancel.evaluate(el => el === document.activeElement));
+  await p.evaluate(() => window.releaseDecode());
+  await panel.getByText("Recognition cancelled.").waitFor();
+  assert(await recognize.evaluate(el => el === document.activeElement));
+  assert.equal(await selected.getAttribute("aria-label"), "本");
+  await p.keyboard.press("Enter");
+  const failure = panel.getByRole("alert");
+  await failure.waitFor();
+  assert.match(await failure.innerText(), /Recognition failed/);
+  assert.doesNotMatch(await panel.innerText(), /private-fixture/);
+  assert(await failure.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return el === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight;
+  }));
+  await p.keyboard.press("Tab");
+  assert(await recognize.evaluate(el => el === document.activeElement));
+  assert.equal(modelRequests, 0);
+  await p.evaluate(() => {
+    document.documentElement.style.removeProperty("font-size");
+    document.body.style.removeProperty("font-size");
+  });
+  await p.setViewportSize({ width: 320, height: 700 });
+  console.log("PASS interrupted OCR preparation, retained highlight and private failure with keyboard retry at 200% text.");
   // Keep the model response withheld until the browser has stopped each
   // worker. A cancelled UI operation alone does not prove it was retired.
   async function cancelWhileLoading(cancel) {
@@ -272,7 +322,14 @@ try {
     assert.ok(!p.workers().includes(workers[0]));
     console.log("PASS OCR worker closed before model delivery, ms", Math.round(performance.now() - before));
   }
-  await cancelWhileLoading(() => button(panel, "Cancel recognition").click());
+  await cancelWhileLoading(async () => {
+    assert.equal(await failure.count(), 0);
+    await query.fill("red fox");
+    assert.equal(await selected.count(), 0);
+    await panel.getByRole("button", { name: /Preview highlights on Orchard/ }).press("Enter");
+    assert.equal(await selected.getAttribute("aria-label"), "Red");
+    await cancel.press("Enter");
+  });
   await panel.getByText("Recognition cancelled.").waitFor();
   await cancelWhileLoading(() => p.keyboard.press("Escape"));
   await panel.waitFor({ state: "hidden" });

@@ -195,3 +195,28 @@ These are disposable development fixtures. They generate their own images and do
 Use Page Up and Page Down to turn pages, [ and ] to change chapters, or enter a page number and choose Go. Horizontal arrows follow the reading direction. Direct jumps to missing references report that the source is needed. Normal page turns report how many references were skipped. A damaged managed page stops the turn and offers a retry. Escape closes the preview.
 
 The Electron check runs offscreen on Linux. It does not install a desktop app, test a Windows drive, or settle the choice of native shell.
+
+For a tall page, choose **Fit width** and use Shift with Up or Down to pan. **Fit page** shows the whole page again. The next page starts at the top. Changing the fit keeps the original pixels.
+
+The experimental Electron host saves the last successfully displayed managed page in a local marker beside the catalog. Adding earlier pages keeps the same destination. If the catalog or page was replaced, or the marker cannot be read, the preview warns you and allows reading from the beginning without updating the marker. Damaged copies and disconnected references do not advance progress. The marker is specific to this catalog and is outside browser backups. The fixture exercises these paths with synthetic inputs.
+
+## Which recovery copy to test
+
+Use generated inputs and separate destinations. Keep the original until a fresh profile or a second catalog has opened the copy and you have checked the pages. All three formats can contain private information.
+
+| Operation | Contents | What you still need |
+| --- | --- | --- |
+| Cabinet backup | Browser collection, held images, import records, preferences and reading state | The matching verified full backup for each incremental update |
+| Desktop transfer to a clean preview | Latest image per path in natural reading order, with hashes and relative names | The source drive for referenced pages during export. Keep the native catalog for older revisions and jobs |
+| Native recovery snapshot | Separate SQLite catalog, managed images across all revisions, source binding, reference records and pending copy requests | The original input volume for reference bytes and pending work. The host bookmark stays with the original catalog |
+
+The last two are developer fixtures. Run the following from a disposable checkout on Node 22.16 with dependencies installed.
+
+```sh
+node --experimental-strip-types --test src/desktop/catalog-snapshot.test.ts src/desktop/snapshot-staging.test.ts
+node --experimental-strip-types --test src/desktop/transfer.test.ts
+```
+
+The native host calls `snapshot(parent)` on the open library. Use a private backup folder outside both managed storage and source images. The host creates a separate directory for each attempt. A completed snapshot has its own `catalog.sqlite` and `objects` directory. A pending index and partial objects cannot be opened as a backup. Leave them alone while workers may be active and retry to a fresh directory.
+
+For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. The host requires hard-link support. Windows, removable media and actual power failure remain untested.

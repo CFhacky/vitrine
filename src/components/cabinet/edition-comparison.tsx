@@ -78,7 +78,11 @@ function Pair({ current, alternatives, records }: Props) {
     const piece = chapter.pieces[page];
     return (
       <fieldset>
-        <legend>{side}</legend>
+        <legend>
+          {side}
+          {/* The native select may clip a long title at high text zoom. */}
+          {book !== current && <span aria-hidden="true"> · {name(book)}</span>}
+        </legend>
         {book === current ? (
           <strong>{name(book)}</strong>
         ) : (
@@ -163,7 +167,7 @@ function Pair({ current, alternatives, records }: Props) {
           Overlay pages
         </label>
         {overlay && (
-          <label>
+          <label className="ve-opacity">
             Second opacity
             <input
               type="range"
@@ -174,7 +178,7 @@ function Pair({ current, alternatives, records }: Props) {
               aria-valuetext={opacity + "%"}
               onChange={(event) => setOpacity(Number(event.target.value))}
             />
-            {opacity}%
+            <span aria-hidden="true">{opacity}%</span>
           </label>
         )}
       </div>

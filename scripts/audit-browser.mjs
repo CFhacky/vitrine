@@ -39,7 +39,11 @@ async function run() {
   await writeFile(
     join(dir, "source.ts"),
     `
-    export const gatherPage = async () => { throw new Error("Offline library test"); };
+    export const gatherPage = async ({signal}) => {
+      if (!window.holdImport) throw new Error("Offline library test");
+      window.pendingImport = signal;
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    };
   `,
   );
   await build({
@@ -94,6 +98,12 @@ async function run() {
   }
   const button = (page, name) =>
     page.getByRole("button", { name, exact: true });
+  if (!focusOnly) {
+    const { checkStorageGate } = await import("./storage-gate.mjs");
+    await checkStorageGate(freshCabinet);
+    assert.deepEqual(errors, []);
+    if (process.argv.includes("--storage-gate")) return;
+  }
   const p = await freshCabinet();
   await p.evaluate(async () => {
     const db = await new Promise((resolve, reject) => {
@@ -204,10 +214,17 @@ async function run() {
     .waitFor();
   const focusedInDialog = async (target) => {
     assert(await target.evaluate((el) => {
-      const box = el.closest('[role="dialog"]').getBoundingClientRect();
+      const dialog = el.closest('[role="dialog"]');
+      const box = dialog.getBoundingClientRect();
+      const padding = parseFloat(getComputedStyle(dialog).scrollPaddingTop);
       const rect = el.getBoundingClientRect();
+      // Long results start at the top of the scrollable dialog. Controls
+      // and short results must still fit in full.
+      const visibleHeight = el.matches('[role="status"]')
+        ? Math.min(rect.height, box.height - 2 * padding)
+        : rect.height;
       return el === document.activeElement &&
-        rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1 &&
+        rect.top >= box.top - 1 && rect.top + visibleHeight <= box.bottom + 1 &&
         el.scrollHeight <= el.clientHeight + 1;
     }), String(target));
   };
@@ -256,7 +273,37 @@ async function run() {
       requestAnimationFrame(() => requestAnimationFrame(resolve)),
     ));
     assert(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth));
-    await focusedInDialog(sheet.getByRole("status"));
+    const result = sheet.getByRole("status");
+    await focusedInDialog(result);
+    assert.equal(await result.evaluate((el) => getComputedStyle(el).fontSize), "32px");
+  }
+  if (focusOnly) {
+    // On the shortest viewport, page through the mismatch warning by keyboard.
+    const warning = sheet.getByRole("status");
+    const remaining = () => warning.evaluate((result) =>
+      result.getBoundingClientRect().bottom -
+        result.closest('[role="dialog"]').getBoundingClientRect().bottom,
+    );
+    let below = await remaining();
+    assert(below > 1);
+    while (below > 1) {
+      const start = await sheet.evaluate((dialog) => dialog.scrollTop);
+      await review.keyboard.press("PageDown");
+      // Consecutive key presses can merge during animated scrolling.
+      await sheet.evaluate(async (dialog, start) => {
+        let previous = start;
+        let still = 0;
+        for (let frame = 0; frame < 120 && still < 3; frame++) {
+          await new Promise(requestAnimationFrame);
+          const top = dialog.scrollTop;
+          still = top > start && top === previous ? still + 1 : 0;
+          previous = top;
+        }
+      }, start);
+      const next = await remaining();
+      assert(next < below && await warning.evaluate((el) => document.activeElement === el));
+      below = next;
+    }
   }
   await review.keyboard.press("Tab");
   await focusedInDialog(recovery);

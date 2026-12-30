@@ -1,3 +1,4 @@
+import { storageSession } from "./import-journal";
 import { withImportAccess } from "./restore-recovery";
 import { refreshForImport } from "./cabinet-store";
 import {
@@ -26,6 +27,9 @@ function changed() {
   window.dispatchEvent(new Event(EDIT));
 }
 function write(rows: WaitingImport[]) {
+  // An import may settle after a peer has invalidated its journal. Keep
+  // both the interrupted range and the rest of the queue for the next tab.
+  storageSession.throwIfAborted();
   const raw = JSON.stringify(rows);
   readWaiting(raw);
   localStorage.setItem(WAITING_KEY, raw);
@@ -136,9 +140,9 @@ export function runWaiting(
             return rows[0];
           });
           if (current) await refreshForImport();
-          while (current) {
+          while (current && !storageSession.aborted) {
             const outcome = await perform(current);
-            if (outcome === "retain") break;
+            if (outcome === "retain" || storageSession.aborted) break;
             const done: WaitingImport = current;
             current = await serial(async () => {
               const rows = read();

@@ -16,6 +16,27 @@ import "./text-search.css";
 type Props = { current: Piece; onJump: (id: string) => void };
 const batch = 12;
 
+// Browser decoders and file readers can include private paths in exceptions.
+// Keep known recovery guidance and never put raw diagnostics in a live region.
+function recognitionMessage(error: unknown) {
+  if (error instanceof DOMException && error.name === "TimeoutError")
+    return "Recognition timed out. Try again.";
+  if (error instanceof Error && [
+    "Verify this image before recognizing text. The checksum is missing or does not match.",
+    "Source checksum does not match.",
+    "OCR supports pages up to 48 megapixels.",
+    "This page already contains PDF text.",
+    "This page already has PDF text.",
+    "No English text found.",
+    "No French text found.",
+    "No Spanish text found.",
+    "Text changed during recognition. Reload to review the saved result.",
+    "Page changed. Verify again before editing.",
+    "This browser is out of room for more pictures.",
+  ].includes(error.message)) return error.message;
+  return "Recognition failed. Check the image and browser storage, then try again.";
+}
+
 // A single Tab stop for all contributing boxes, including a phrase split
 // across distant lines. The next Tab goes to Open page.
 function HighlightPreview({ id, label, boxes }: { id: string; label: string; boxes: TextBox[] }) {
@@ -82,11 +103,19 @@ function SearchPanel({ current, onJump }: Props) {
   const [throughOnly, setThroughOnly] = useState(false);
   const [showSubjects, setShowSubjects] = useState(false);
   const [status, setStatus] = useState("");
+  const [failure, setFailure] = useState("");
+  const problem = useRef<HTMLParagraphElement>(null);
+  const focusProblem = useRef(false);
+  useLayoutEffect(() => {
+    if (failure && focusProblem.current) problem.current?.focus();
+    focusProblem.current = false;
+  }, [failure]);
   const modelInput = useRef<HTMLInputElement>(null);
   const modelHint = useId();
   const modelStatus = useId();
   const [model, setModel] = useState<{ file: File; label?: string; invalid?: boolean }>();
   async function selectModel(file?: File) {
+    setFailure("");
     setStatus("");
     setModel(file ? { file } : undefined);
     if (!file) return;
@@ -99,7 +128,8 @@ function SearchPanel({ current, onJump }: Props) {
       setModel((current) => current?.file === file ? { file, invalid: true } : current);
     }
   }
-  const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<"idle" | "running" | "stopping">("idle");
+  const busy = phase !== "idle";
   const field = useRef<HTMLInputElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const active = useRef<AbortController | null>(null);
@@ -149,7 +179,8 @@ function SearchPanel({ current, onJump }: Props) {
     if (active.current || (model && !model.label)) return;
     const task = new AbortController();
     active.current = task;
-    setBusy(true);
+    setFailure("");
+    setPhase("running");
     setStatus("Starting recognition…");
     try {
       await recognizePage(current, task.signal, (message) => {
@@ -159,12 +190,16 @@ function SearchPanel({ current, onJump }: Props) {
       if (document.activeElement === cancelButton.current) field.current?.focus();
       setStatus("Recognition finished.");
     } catch (error) {
-      if (!task.signal.aborted)
-        setStatus(error instanceof Error ? error.message : "Recognition failed. Try again.");
+      if (task.signal.aborted) setStatus("Recognition cancelled.");
+      else {
+        focusProblem.current = document.activeElement === cancelButton.current;
+        setFailure(recognitionMessage(error));
+        setStatus("");
+      }
     } finally {
       if (active.current === task) {
         active.current = null;
-        setBusy(false);
+        setPhase("idle");
       }
     }
   }
@@ -247,15 +282,19 @@ function SearchPanel({ current, onJump }: Props) {
           )}
         </details>
       )}
+      {failure && <p ref={problem} role="alert" tabIndex={-1}>{failure}</p>}
       <div className="vn-row">
         <span>{source ? "This page · " + source.toUpperCase() : "No text on this page"}</span>
         {busy ? (
           <button
             ref={cancelButton}
             type="button"
+            aria-disabled={phase === "stopping"}
             onClick={() => {
+              if (phase === "stopping") return;
               active.current?.abort();
-              setStatus("Recognition cancelled.");
+              setPhase("stopping");
+              setStatus("Stopping recognition…");
             }}
           >
             Cancel recognition
