@@ -2,9 +2,10 @@ import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdir, mkdtemp, readdir, rm, writeFile, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile, stat } from "node:fs/promises";
 import { readdirSync, writeFileSync } from "node:fs";
 import { openLocalLibrary } from "./local-library.ts";
+import { openResumableBook } from "./offline-resume.ts";
 
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
@@ -110,5 +111,49 @@ test("a queue change after SQLite backup remains local to the live catalog", asy
     assert.equal(saved.pendingCopies().length, 1);
   } finally {
     saved.close();
+  }
+});
+
+test("The same revision in a restored catalog needs its own offline bookmark", async (t) => {
+  const { db, root, dest, input } = await fixture(t);
+  const marker = ".vitrine-resume-v1";
+  const original = await openResumableBook(root);
+  try {
+    await original.read(2);
+    original.remember(2);
+    const prior = await readFile(join(root, marker));
+    const { directory } = await db.snapshot(dest);
+    await rm(input, { recursive: true });
+    assert.deepEqual(
+      (await readdir(directory)).filter((name) => name.startsWith(marker)),
+      [],
+    );
+    const copy = await openResumableBook(directory);
+    const saved = join(directory, marker);
+    try {
+      assert.deepEqual(copy.resume(), { status: "none" });
+      // Manually transferring the original marker cannot silently advance the copy.
+      await writeFile(saved, prior);
+      assert.deepEqual(copy.resume(), { status: "unavailable" });
+      await rm(saved);
+      assert.deepEqual(copy.resume(), { status: "none" });
+      await copy.read(2);
+      copy.remember(2);
+      assert.notDeepEqual(await readFile(saved), prior);
+      await copy.read(1);
+      copy.remember(1);
+    } finally {
+      copy.close();
+    }
+    const reopened = await openResumableBook(directory);
+    try {
+      assert.deepEqual(reopened.resume(), { status: "ready", ordinal: 1 });
+      assert.deepEqual(original.resume(), { status: "ready", ordinal: 2 });
+      assert.deepEqual(await readFile(join(root, marker)), prior);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    original.close();
   }
 });

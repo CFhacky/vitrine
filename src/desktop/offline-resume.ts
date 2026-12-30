@@ -5,6 +5,7 @@ import {
   openSync,
   closeSync,
   fsyncSync,
+  fstatSync,
   lstatSync,
   readFileSync,
   renameSync,
@@ -12,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { openOfflineBook } from "./offline-book.ts";
 
 type Resume = { status: "none" | "unavailable" } | { status: "ready"; ordinal: number };
@@ -26,6 +28,39 @@ function catalogId(directory: string) {
     return [String(info.dev), String(info.ino)];
   } catch {
     throw Error("Offline catalog unavailable.");
+  }
+}
+
+// Reserve an empty sidecar with SQLite's process-scoped writer lock. No
+// tables, persisted journal or catalog writes. Leave the file in place so
+// every writer locks the same inode, including after an abrupt process exit.
+function publishUnderLock(lock: string, publish: () => void) {
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    if (lstatSync(lock + suffix, { throwIfNoEntry: false })) throw Error("Invalid lock.");
+  }
+  if (!lstatSync(lock, { throwIfNoEntry: false })) {
+    try {
+      closeSync(openSync(lock, "wx", 0o600));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  function check() {
+    const info = lstatSync(lock, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || info.size !== 0n) throw Error("Invalid lock.");
+    return info;
+  }
+  const initial = check();
+  const db = new DatabaseSync(lock);
+  try {
+    // Fail immediately on contention. The caller retains the last read
+    // for retry and compares the marker again after acquiring the lock.
+    db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE");
+    const held = check();
+    if (initial.dev !== held.dev || initial.ino !== held.ino) throw Error("Lock changed.");
+    publish();
+  } finally {
+    db.close();
   }
 }
 
@@ -99,7 +134,6 @@ export async function openResumableBook(directory: string) {
       if (closed) throw Error("Offline book closed.");
       if (!lastRead || ordinal !== lastRead) throw Error("Read this page before saving progress.");
       const temp = path + "-" + randomUUID();
-      let staged = false;
       try {
         const marker = markerFor(ordinal);
         if (!marker) throw Error("Page unavailable.");
@@ -109,24 +143,38 @@ export async function openResumableBook(directory: string) {
           return;
         }
         if (prior !== observed) throw Error("Progress changed.");
+        // Keep the created inode pinned through publication and cleanup.
+        // A file moved into the staging path belongs to another writer.
         const fd = openSync(temp, "wx", 0o600);
-        staged = true;
+        function ownsStage() {
+          const file = fstatSync(fd, { bigint: true });
+          const atPath = lstatSync(temp, { bigint: true, throwIfNoEntry: false });
+          return (
+            atPath?.isFile() &&
+            atPath.nlink === 1n &&
+            file.dev === atPath.dev &&
+            file.ino === atPath.ino
+          );
+        }
+        let published = false;
         try {
           writeFileSync(fd, marker);
           fsyncSync(fd);
+          publishUnderLock(path + ".lock", () => {
+            if (markerFor(ordinal) !== marker || currentMarker() !== prior || !ownsStage())
+              throw Error("Progress changed.");
+            renameSync(temp, path);
+            published = true;
+            observed = marker;
+          });
         } finally {
-          closeSync(fd);
+          try {
+            if (!published && ownsStage()) unlinkSync(temp);
+          } finally {
+            closeSync(fd);
+          }
         }
-        if (markerFor(ordinal) !== marker || currentMarker() !== prior)
-          throw Error("Progress changed.");
-        renameSync(temp, path);
-        observed = marker;
       } catch {
-        try {
-          if (staged) unlinkSync(temp);
-        } catch {
-          /* No staged marker to clean up. */
-        }
         throw Error("Could not save offline reading progress.");
       }
     },

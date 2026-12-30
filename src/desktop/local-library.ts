@@ -10,9 +10,10 @@ import {
   type BigIntStats,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { open, link, mkdtemp, mkdir, lstat, realpath } from "node:fs/promises";
+import { open, link, mkdtemp, mkdir, lstat, realpath, type FileHandle } from "node:fs/promises";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { inspectObjects } from "./object-inventory.ts";
 import { ignoreObserverRejection } from "./observer.ts";
 import { storageFailure } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
@@ -58,7 +59,11 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
-async function readRegular(root: string, name: string, signal?: AbortSignal) {
+async function withRegular<T>(
+  root: string,
+  name: string,
+  consume: (handle: FileHandle, info: Stats) => Promise<T>,
+) {
   if (
     !name ||
     isAbsolute(name) ||
@@ -73,6 +78,16 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
     throw Error("Expected a regular image up to 32 MiB.");
   const handle = await open(file, "r");
   try {
+    const result = await consume(handle, info);
+    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+    return result;
+  } finally {
+    await handle.close();
+  }
+}
+
+function readRegular(root: string, name: string, signal?: AbortSignal) {
+  return withRegular(root, name, async (handle, info) => {
     const bytes = Buffer.alloc(info.size);
     let n = 0;
     while (n < bytes.length) {
@@ -81,11 +96,8 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
       if (!bytesRead) throw Error("File changed while reading.");
       n += bytesRead;
     }
-    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
     return { bytes, info };
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
 async function persist(
@@ -712,12 +724,68 @@ export async function openLocalLibrary(
         }
       }
       await link(stage, published);
-      unlinkSync(stage);
+      // The link changes ctime. Recheck both names after the asynchronous
+      // publication so cleanup cannot sweep another writer's replacement.
+      const current = lstatSync(published, { throwIfNoEntry: false });
+      if (!current || !sameIdentity(staged, current))
+        throw Error("Published catalog changed.");
+      const pending = lstatSync(stage, { throwIfNoEntry: false });
+      if (pending && sameIdentity(staged, pending)) unlinkSync(stage);
       if (process.platform === "linux") {
         await syncDirectory(directory);
         await syncDirectory(base);
       }
       return { directory, revisions, references, queued, bytes, objects: saved.size };
+    }
+    function checkInventoryRoots() {
+      checkObjectRoot();
+      if (!sameIdentity(catalogFile, lstatSync(catalog))) throw Error("Catalog file changed.");
+    }
+    // Opt in to hashing separately from the cheap metadata inventory. Read
+    // each managed digest once, sharing one buffer across all revisions.
+    async function verifyCopies(signal?: AbortSignal, progress?: (checked: number) => void) {
+      signal?.throwIfAborted();
+      const block = Buffer.alloc(256 * 1024);
+      const counts = { verified: 0, mismatched: 0, unreadable: 0 };
+      async function verify(digest: string) {
+        checkObjectRoot();
+        try {
+          const actual = await withRegular(objects, digest, async (handle, info) => {
+            const hash = createHash("sha256");
+            let offset = 0;
+            while (offset < info.size) {
+              signal?.throwIfAborted();
+              const length = Math.min(block.length, info.size - offset);
+              const { bytesRead } = await handle.read(block, 0, length, offset);
+              if (!bytesRead) throw Error("File changed while reading.");
+              hash.update(block.subarray(0, bytesRead));
+              offset += bytesRead;
+            }
+            return hash.digest("hex");
+          });
+          if (actual === digest) counts.verified++;
+          else counts.mismatched++;
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (storageFailure(error)) throw error;
+          counts.unreadable++;
+        }
+        signal?.throwIfAborted();
+        checkObjectRoot();
+        if (progress)
+          ignoreObserverRejection(
+            progress(counts.verified + counts.mismatched + counts.unreadable),
+          );
+      }
+      const report = await inspectObjects(
+        db,
+        objects,
+        queueTable,
+        checkInventoryRoots,
+        signal,
+        verify,
+      );
+      return { ...report, ...counts };
     }
     return {
       snapshot: createSnapshot,
@@ -733,6 +801,10 @@ export async function openLocalLibrary(
       hasPendingCopy,
       cancelCopy,
       resumeCopy,
+      inventory(signal?: AbortSignal) {
+        return inspectObjects(db, objects, queueTable, checkInventoryRoots, signal);
+      },
+      verifyCopies,
       close: () => db.close(),
     };
   } catch (error) {

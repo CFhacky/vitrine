@@ -69,6 +69,35 @@ try {
         ],
       };
     });
+  const help = page.getByRole("button", { name: /Keyboard help/ });
+  const dialog = page.getByRole("dialog", { name: "Keyboard help" });
+  assert.equal(await help.count(), 1, "Keyboard help must be discoverable before opening it");
+  await help.press("Enter");
+  await dialog.waitFor();
+  const close = dialog.getByRole("button", { name: "Close help" });
+  assert.ok(await close.evaluate((el) => document.activeElement === el));
+  assert.match(await dialog.innerText(), /Page Down/);
+  assert.match(await dialog.innerText(), /Shift/);
+  assert.ok(
+    await dialog.evaluate(
+      (el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight,
+    ),
+  );
+  for (const key of ["]", "ArrowRight", "PageDown", "End"]) await page.keyboard.press(key);
+  await page.waitForFunction(() => document.querySelector("dialog").scrollTop > 0);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.ok(await help.evaluate((el) => document.activeElement === el));
+  const field = page.getByLabel("Page number", { exact: true });
+  await field.press("?");
+  assert.equal(await dialog.count(), 0, "Page editing must not open keyboard help");
+  await page.getByRole("region").press("?");
+  await dialog.waitFor();
+  await close.press("Enter");
+  await dialog.waitFor({ state: "hidden" });
+  assert.ok(await page.getByRole("region").evaluate((el) => document.activeElement === el));
+  assert.deepEqual(await page.evaluate(() => window.turns), [1]);
+  console.log("PASS 320 px keyboard help, scrolling, input isolation, close and focus recovery.");
   const whole = await geometry();
   assert.deepEqual(whole.pixels, [720, 3600, 172, 65, 42, 255, 22, 66, 103, 255]);
   assert.ok(whole.height <= 480 && whole.documentWidth <= 320);
@@ -102,6 +131,73 @@ try {
     "Focus must leave a hidden image",
   );
   await page.keyboard.press("Home");
+  await button("Fit width").waitFor();
+  if (browser.browserType?.().name() === "chromium") {
+    // Increase only text size so the page-number field can outgrow its
+    // label even though the rest of the controls wrap.
+    await page.evaluate(() => (document.body.style.fontSize = "300%"));
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme, forcedColors: "active", reducedMotion: "reduce" });
+      assert.ok(
+        await page.evaluate(
+          () => matchMedia("(forced-colors: active) and (prefers-reduced-motion: reduce)").matches,
+        ),
+      );
+      assert.equal(
+        (await geometry()).documentWidth,
+        320,
+        "Text enlargement must not cause horizontal scrolling",
+      );
+      assert.deepEqual((await geometry()).pixels, whole.pixels);
+      const palette = ["rgb(0, 0, 0)", "rgb(255, 255, 255)"];
+      if (colorScheme === "dark") palette.reverse();
+      const region = page.getByRole("region");
+      assert.deepEqual(
+        await region.evaluate((el) => [
+          getComputedStyle(el.querySelector("[role=status]")).color,
+          getComputedStyle(el).backgroundColor,
+        ]),
+        palette,
+      );
+      await region.focus();
+      for (const control of await page.locator("button:visible, input:visible").all()) {
+        await page.keyboard.press("Tab");
+        const focused = await control.evaluate((el, [text, background]) => {
+          const style = getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          return (
+            el.matches(":focus-visible") &&
+            parseFloat(style.outlineWidth) > 0 &&
+            style.color === text &&
+            style.backgroundColor === background &&
+            rect.left >= 0 &&
+            rect.right <= innerWidth &&
+            rect.top >= 0 &&
+            rect.bottom <= innerHeight
+          );
+        }, palette);
+        assert.ok(
+          focused,
+          "Check contrast and focus on " + ((await control.innerText()) || "Page number"),
+        );
+      }
+      await help.press("Enter");
+      assert.deepEqual(
+        await dialog.evaluate((el) => [
+          getComputedStyle(el).color,
+          getComputedStyle(el).backgroundColor,
+          el.scrollWidth <= el.clientWidth,
+        ]),
+        [...palette, true],
+      );
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => document.getAnimations().length), 0);
+    }
+    console.log(
+      "PASS Chromium light and dark forced colors, reduced motion and keyboard controls at 300% text.",
+    );
+  }
   await button("Fit width").press("]");
   await page.getByRole("status").filter({ hasText: "Source required" }).waitFor();
   assert.ok(

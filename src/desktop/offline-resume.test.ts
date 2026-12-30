@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -11,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { openLocalLibrary } from "./local-library.ts";
 import { openResumableBook } from "./offline-resume.ts";
@@ -175,4 +179,142 @@ test("An unavailable marker keeps manual reads working and a repaired marker can
   book.remember(2);
   assert.deepEqual(book.resume(), { status: "ready", ordinal: 2 });
   assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});
+
+test("A second process cannot publish between the final check and rename, even on crash", async (t) => {
+  // Close the observer before the fixture removes its directory.
+  const observer: { db?: DatabaseSync } = {};
+  t.after(() => observer.db?.close());
+  const { dir, open, marker } = await fixture(t);
+  const catalog = new DatabaseSync(join(dir, "catalog.sqlite"), { readOnly: true });
+  observer.db = catalog;
+  const version = catalog.prepare("PRAGMA data_version");
+  const before = version.get()?.data_version;
+  const session = await open();
+  await session.read(2);
+  const module = new URL("./offline-resume.ts", import.meta.url).href;
+  // Suspend only the child at the actual publication call. The parent
+  // must fail fast, then be able to retry after an unclean child exit.
+  const child = spawn(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      import { openResumableBook } from ${JSON.stringify(module)};
+      const book = await openResumableBook(process.argv[1]);
+      await book.read(1);
+      fs.renameSync = () => {
+        fs.writeSync(1, "publishing");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+      syncBuiltinESMExports();
+      book.remember(1);
+    `,
+      dir,
+    ],
+    { timeout: 15000 },
+  );
+  const stopped = once(child, "exit");
+  try {
+    const state = await Promise.race([
+      once(child.stdout, "data").then(([chunk]) => chunk.toString()),
+      stopped.then(() => "exited early"),
+    ]);
+    assert.equal(state, "publishing");
+    assert.throws(() => session.remember(2), /Could not save/);
+    assert.deepEqual(session.resume(), { status: "none" });
+  } finally {
+    child.kill("SIGKILL");
+    await stopped;
+  }
+  session.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+  assert.equal((await readFile(marker + ".lock")).length, 0);
+  assert.equal(
+    version.get()?.data_version,
+    before,
+    "Saving progress must leave the catalog unchanged",
+  );
+});
+
+test("Refuse unrelated files, links and recovery files at the marker lock", async (t) => {
+  const { dir, open, marker } = await fixture(t);
+  const session = await open();
+  await session.read(1);
+  session.remember(1);
+  const original = await readFile(marker);
+  await session.read(2);
+  const lock = marker + ".lock";
+  await rm(lock);
+  const other = join(dir, "other");
+  await writeFile(other, "");
+  await symlink(other, lock, "file");
+  assert.throws(() => session.remember(2), /Could not save/);
+  await rm(lock);
+  await link(other, lock);
+  assert.throws(() => session.remember(2), /Could not save/);
+  await rm(lock);
+  await writeFile(lock, "unrelated");
+  assert.throws(() => session.remember(2), /Could not save/);
+  assert.equal(await readFile(lock, "utf8"), "unrelated");
+  await rm(lock);
+  await writeFile(lock + "-journal", "unrelated");
+  assert.throws(() => session.remember(2), /Could not save/);
+  assert.equal(await readFile(lock + "-journal", "utf8"), "unrelated");
+  assert.deepEqual(await readFile(marker), original);
+  assert.deepEqual(session.resume(), { status: "ready", ordinal: 1 });
+});
+
+test("A replaced staging file is neither published nor removed on a failed marker commit", async (t) => {
+  const { dir, marker, open } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  book.remember(1);
+  const saved = await readFile(marker);
+  const entry = new URL("./offline-resume.ts", import.meta.url).href;
+  // Simulate a file replacement after sync without patching this test process.
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import { join } from "node:path";
+      import { syncBuiltinESMExports } from "node:module";
+      import { openResumableBook } from ${JSON.stringify(entry)};
+      const dir = process.argv[1];
+      const book = await openResumableBook(dir);
+      await book.read(2);
+      const sync = fs.fsyncSync;
+      let staged;
+      fs.fsyncSync = (fd) => {
+        sync(fd);
+        const name = fs.readdirSync(dir).find((n) => n.startsWith(".vitrine-resume-v1-"));
+        staged = join(dir, name);
+        fs.renameSync(staged, staged + ".moved");
+        fs.writeFileSync(staged, "unrelated");
+      };
+      syncBuiltinESMExports();
+      for (const blocked of [false, true]) {
+        if (blocked) fs.writeFileSync(join(dir, ".vitrine-resume-v1.lock-journal"), "unrelated");
+        assert.throws(() => book.remember(2), /Could not save/);
+        assert.equal(fs.readFileSync(staged, "utf8"), "unrelated");
+        fs.unlinkSync(staged);
+        fs.unlinkSync(staged + ".moved");
+      }
+      book.close();
+    `,
+      dir,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(await readFile(marker), saved);
 });

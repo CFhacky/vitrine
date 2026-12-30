@@ -1,6 +1,7 @@
 // node --experimental-strip-types scripts/transfer-memory.mjs [128|256]
 // Run each size in a fresh process. RSS measurements include native libraries
 // and earlier operations. The final decode is measured separately from export.
+import { makePage } from "./synthetic-bmp.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, statfs, writeFile } from "node:fs/promises";
@@ -18,23 +19,6 @@ assert.ok(disk.bavail * disk.bsize > (size * 2 + 512) * mib, "Insufficient works
 assert.ok(freemem() > (size * 4 + 512) * mib, "Insufficient available memory");
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const peak = () => Math.round(process.resourceUsage().maxRSS / 1024);
-
-// Each BMP has 1,023 rows of 1,024 32-bit pixels and a 4 KiB header region.
-// Distinct colors prevent the native store from deduplicating the payload.
-function makePage(index) {
-  const page = Buffer.alloc(4 * mib);
-  page.write("BM");
-  page.writeUInt32LE(page.length, 2);
-  page.writeUInt32LE(4096, 10);
-  page.writeUInt32LE(40, 14);
-  page.writeInt32LE(1024, 18);
-  page.writeInt32LE(1023, 22);
-  page.writeUInt16LE(1, 26);
-  page.writeUInt16LE(32, 28);
-  page.writeUInt32LE(page.length - 4096, 34);
-  page.fill(Buffer.from([index, 127, 255 - index, 0]), 4096);
-  return page;
-}
 
 const root = await mkdtemp(join(process.cwd(), ".transfer-memory-"));
 const source = join(root, "source");

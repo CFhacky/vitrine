@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { checkBoundary } from "./offline-boundary.mjs";
+import { checkProgress } from "./offline-progress.mjs";
 import { withOfflineFixture } from "./offline-fixture.mjs";
 
 const entry = fileURLToPath(new URL("./offline-reader-fixture.jsx", import.meta.url));
@@ -187,3 +188,8 @@ await withOfflineFixture(async (page) => {
   assert.deepEqual(errors, []);
 });
 console.log("PASS empty and malformed snapshots, safe status, keyboard close and zero reads.");
+
+await withOfflineFixture((page, fixture) => checkProgress(page, fixture, mountPreview));
+console.log(
+  "PASS progress warning, stale confirmations, help, fit, read-only and private bridge failures.",
+);

@@ -666,8 +666,10 @@ try {
   // Optional external-reader pass. Requires Python 3 with PyMuPDF.
   const checkMuPDF = process.argv.includes("--mupdf");
   async function readStudioPdf(layout) {
+    // This wait includes rendering and encoding all 14 sheets. Keep
+    // the short interaction timeout on the export button itself.
     const [pdf] = await Promise.all([
-      restored.waitForEvent("download"),
+      restored.waitForEvent("download", { timeout: 45000 }),
       button(restored, "Export PDF").click(),
     ]);
     if (checkMuPDF) await pdf.saveAs(join(dir, layout + ".pdf"));
