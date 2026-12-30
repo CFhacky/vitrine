@@ -37,13 +37,23 @@ export function BackupPanel({disabled=false}: {disabled?: boolean}) {
    if(!copy) return;
    const before=await readImportArchive();
    if(cabinet.pieces.length || before.jobs.length || before.quarantine.length) throw Error("Restore requires an empty cabinet. Open a fresh browser profile.");
-   await replaceImportArchive(copy.journal);
-   try {await restoreEmptyCabinet(copy.shelves,copy.pages)}
-   catch(e){await replaceImportArchive(before);throw e}
-   for(const key of [...keys,...copy.shelves.map(s=>"vitrine-reader:"+s.id)]){
-     const value=copy.preferences[key];
-     if(typeof value==="string") localStorage.setItem(key,value);
-     else localStorage.removeItem(key);
+   const prefKeys=[...keys,...copy.shelves.map(s=>"vitrine-reader:"+s.id)];
+   const previous=Object.fromEntries(prefKeys.map(key=>[key,localStorage.getItem(key)]));
+   function apply(values: CabinetCopy["preferences"]) {
+     for (const key of prefKeys) localStorage.removeItem(key);
+     for (const key of prefKeys) {
+       const value=values[key];
+       if (typeof value==="string") localStorage.setItem(key,value);
+     }
+   }
+   try {
+     apply(copy.preferences);
+     await replaceImportArchive(copy.journal);
+     try {await restoreEmptyCabinet(copy.shelves,copy.pages)}
+     catch(e){await replaceImportArchive(before);throw e}
+   } catch(error) {
+     apply(previous);
+     throw error;
    }
    location.reload();
  }

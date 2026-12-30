@@ -1282,7 +1282,19 @@ export function CabinetApp() {
     return files;
   }
 
+  function allowPartialExport(pages: {sourcePage: string}[]) {
+    if (importing) {
+      toast.message("Finish or stop the import before exporting.");
+      return false;
+    }
+    const sources = new Set(pages.map(p => canonicalPage(p.sourcePage)));
+    const incomplete = failedChapters.filter(job => sources.has(canonicalPage(job.url)));
+    return !incomplete.length || window.confirm(incomplete.length +
+      " selected chapters have unresolved imports. Export available pages anyway?");
+  }
+
   async function openSave(list: Piece[], label: string) {
+    if (!allowPartialExport(list)) return;
     let files: NamedFile[];
     try {
       files = await archiveFilesForPieces(list, "Vitrine");
@@ -1326,7 +1338,7 @@ export function CabinetApp() {
         if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
         return 0;
       });
-    if (chosen.length === 0 || makingPdf) return;
+    if (chosen.length === 0 || makingPdf || !allowPartialExport(chosen)) return;
     setMakingPdf(true);
     const options: PdfOptions | undefined =
       quality === "balanced"
@@ -1368,7 +1380,7 @@ export function CabinetApp() {
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
         await savePdfBlob(pdf, fileName);
-        toast.success(`Exported ${pages.length} pages to ${fileName}.`);
+        toast.success(`Requested save of ${pages.length} pages to ${fileName}.`);
       } else {
         const chunkSize = mode === "per-chapter" ? 1 : 10;
         const files: NamedFile[] = [];
@@ -1385,7 +1397,7 @@ export function CabinetApp() {
               : first !== null && first !== undefined && last !== null && last !== undefined
                 ? `${seriesSlug}-ch-${first}-${last}.pdf`
                 : `${seriesSlug}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
-          files.push({ name, blob: pdf });
+          files.push({ name: String(i + 1).padStart(4, "0") + "-" + name, blob: pdf });
         }
         if (files.length === 0) {
           toast.message("Selected chapters have no stored pages.");
@@ -1394,7 +1406,7 @@ export function CabinetApp() {
         const zipBlob = await zipStored(files);
         const zipName = `${seriesSlug}-pdfs.zip`;
         triggerBlobDownload(zipBlob, zipName);
-        toast.success(`Exported ${files.length} PDF${files.length === 1 ? "" : "s"} in ${zipName}.`);
+        toast.success(`Requested download of ${files.length} PDF${files.length === 1 ? "" : "s"} in ${zipName}.`);
       }
       setPdfDialogOpen(false);
     } catch (error) {
@@ -1594,7 +1606,14 @@ export function CabinetApp() {
       toast.message("Nothing to undo.");
       return;
     }
-    await restorePieces(entry.rows, entry.removeIds);
+    try {
+      await restorePieces(entry.rows, entry.removeIds);
+    } catch (error) {
+      undoStack.current.push(entry);
+      setUndoCount(undoStack.current.length);
+      toast.error(errorMessage(error, "Restore failed. Undo remains available."));
+      return;
+    }
     unmarkDismissed(entry.rows.map((row) => row.piece.imageUrl));
     toast.success(`Restored ${entry.rows.length} page${entry.rows.length === 1 ? "" : "s"}.`);
   }
@@ -1631,8 +1650,8 @@ export function CabinetApp() {
     });
   }
 
-  function openChapterReader(chapter: Chapter) {
-    const firstUnread = (query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === progress.page[chapter.key]) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
+  function openChapterReader(chapter: Chapter, fromSearch = true) {
+    const firstUnread = (fromSearch && query.trim() ? chapter.pieces.find(p => filteredPieces.some(m => m.id === p.id)) : undefined) ?? chapter.pieces.find(p => p.id === progress.page[chapter.key]) ?? chapter.pieces.find((piece) => !seen.has(piece.id)) ?? chapter.pieces[0];
     if (!firstUnread) return;
     setReadingChapterKey(chapter.key);
     setCursorPieceId(firstUnread.id);
@@ -1647,7 +1666,7 @@ export function CabinetApp() {
       toast.message(delta > 0 ? "End of this series" : "First chapter of this series");
       return;
     }
-    openChapterReader(next);
+    openChapterReader(next, false);
   }
 
   function stepInspector(delta: number) {

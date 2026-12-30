@@ -251,7 +251,9 @@ export function chapterFolder(number: number | null, label: string): string {
 }
 
 export function safeSegment(value: string): string {
-  return value.replace(/[^\w.-]+/g, " ").trim().replace(/\s+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "item";
+  const clean = Array.from(value.normalize("NFC").replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "-"))
+    .slice(0, 64).join("").replace(/^[.-]+|[.-]+$/g, "") || "item";
+  return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(clean) ? "_" + clean : clean;
 }
 
 export function pageFile(index: number, mime: string): string {

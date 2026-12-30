@@ -56,9 +56,12 @@ export function SaveDesk({
     }
     setBusy(true);
     try {
-      await writeDirectory(directory, files, (done, total) => setNote(`Writing ${done} of ${total}`));
+      if (!directory.getDirectoryHandle) throw Error("Choose a folder that supports subfolders.");
+      const name = "Vitrine-" + new Date().toISOString().replace(/[:.]/g,"-") + "-" + crypto.randomUUID().slice(0,8);
+      const destination = await directory.getDirectoryHandle(name, {create:true});
+      await writeDirectory(destination, files, (done, total) => setNote(`Writing ${done} of ${total}`));
       onWritten?.();
-      setNote(`Wrote ${files.length} files into the folder, in scan order (with ComicInfo.xml + manifest.json).`);
+      setNote(`Wrote ${files.length} files into ${name}, in scan order (with ComicInfo.xml + manifest.json).`);
     } catch (error) {
       setNote(error instanceof Error ? error.message : "Could not write that folder.");
     } finally {
@@ -106,7 +109,7 @@ export function SaveDesk({
         </p>
       ) : (
         <p className="text-sm text-muted">
-          Write directly into a folder on this computer, or pack a portable ZIP or comic-reader CBZ archive.
+          Write into a new subfolder on this computer, or pack a portable ZIP or comic-reader CBZ archive.
         </p>
       )}
       <div className="flex flex-wrap gap-2">

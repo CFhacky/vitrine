@@ -1,0 +1,27 @@
+# Vitrine collector preview
+
+## Try it on Windows
+
+Extract this branch into its own folder. With Node 22.16 and npm installed, run **preview-vitrine.bat**. On first use it installs the pinned dependencies. The local Vite server listens on 127.0.0.1 port 18264. Close its console when finished.
+
+This preview opens a separate browser origin. An empty collection on first launch is expected. Your old library remains at its existing address in the original browser profile. Do not point the preview at a live cabinet. Use sample files or a copy.
+
+## What to try
+
+1. Import a chapter or local pictures. A failed page appears in Incomplete imports. Reopen the preview and retry to request missing images. Held for review lets you inspect and restore suspected credits.
+2. Choose a title, open a chapter row, select one page and set a custom cover. Switch between gallery and list. Try Archive, Midnight and Monochrome.
+3. Try single-page, facing pages and vertical scrolling in Reading settings. Inspect and bookmark a page. Return to the library and resume.
+4. Choose the database icon and download a backup. Select that file for verification. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
+5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. Choose a folder or smaller batches for large collections.
+
+## Reproduce the checks
+
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, all library/server tests, the production build and two Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+
+The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
+
+## Limits
+
+Imports resume on request. Inventory completeness refers to pages reported by the source. Earlier lost pages or pixels cannot be recovered from the old database alone. Series-scoped block rules replace automatic global matching. Existing global rules are retained separately and inactive. Chapter labels 12.1 and 12.10 stay distinct but have equal numeric range values.
+
+This preview has no automatic migration, native installer, background daemon, ZIP64, volume authoring, OCR or visual indexing. Live source compatibility, interrupted cross-database restoration and very large cabinets need further testing. Test copies before replacing a working installation.

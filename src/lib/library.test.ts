@@ -113,3 +113,8 @@ test("preserve release spelling through import, library, updates and archive fil
   assert.deepEqual(newReleases(urls,chapters), []);
   assert.deepEqual(newReleases(urls,chapters.filter(ch=>ch.number !== 12.5)),[url("12.5")]);
 });
+
+test("archive paths retain non-Latin titles and normalize dot and device segments", () => {
+  assert.equal(archivePath("\u82b1\u706b", "Chapter 010", "001.jpg"), "\u82b1\u706b/Chapter-010/001.jpg");
+  assert.equal(archivePath("..", "CON", "001.jpg"), "item/_CON/001.jpg");
+});
