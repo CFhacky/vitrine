@@ -7,10 +7,18 @@ root.render(
     pages={window.fixturePages}
     read={
       window.fixtureBlob ??
-      (async (ordinal) => {
-        const result = await window.readFixturePage(ordinal);
-        if (!result) throw Error("Page unavailable");
-        return new Blob([result.bytes], { type: result.mime });
+      (async (ordinal, signal) => {
+        signal.throwIfAborted();
+        const cancel = () => window.cancelFixturePage();
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          const result = await window.readFixturePage(ordinal);
+          signal.throwIfAborted();
+          if (!result) throw Error("Page unavailable");
+          return new Blob([result.bytes], { type: result.mime });
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
       })
     }
     onClose={() => {

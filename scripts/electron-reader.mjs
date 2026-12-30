@@ -49,7 +49,20 @@ try {
     `
     const {contextBridge, ipcRenderer} = require("electron");
     contextBridge.exposeInMainWorld("fixturePages", ipcRenderer.sendSync("snapshot"));
-    contextBridge.exposeInMainWorld("readFixturePage", (...args) => args.length === 1 && Number.isSafeInteger(args[0]) ? ipcRenderer.invoke("readPage", args[0]) : null);
+    // Keep request identity inside the preload, never in the page.
+    let serial = 0, active = 0;
+    contextBridge.exposeInMainWorld("readFixturePage", async (...args) => {
+      if (active || args.length !== 1 || !Number.isSafeInteger(args[0])) return null;
+      active = ++serial;
+      try {
+        return await ipcRenderer.invoke("readPage", args[0], active);
+      } finally {
+        active = 0;
+      }
+    });
+    contextBridge.exposeInMainWorld("cancelFixturePage", (...args) => {
+      if (active && !args.length) ipcRenderer.send("cancelPage", active);
+    });
   `,
   );
   const env = {

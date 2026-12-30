@@ -139,18 +139,31 @@ try {
     before.slice(2).sort((a, b) => a.from.localeCompare(b.from)),
     [removed, promoted],
   );
+  // Keep a real keyboard target in a third tab. Its row moves from first
+  // to second, but Enter must still operate on the same chapter range.
+  const focused = owner.getByRole("button", { name: /^Remove item 1, .*ash-chapter-4\// });
+  await focused.focus();
+  // Dispatch both actions against their controls. Concurrent pointer clicks
+  // can instead land at a sibling's old coordinates while the list reflows.
   await Promise.all([
-    peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }).click(),
-    rival.getByRole("button", { name: /^Remove item .*ash-chapter-6\// }).click(),
+    peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }).evaluate((b) => b.click()),
+    rival
+      .getByRole("button", { name: /^Remove item .*ash-chapter-6\// })
+      .evaluate((b) => b.click()),
   ]);
   await owner.waitForFunction(() => {
     const queue = JSON.parse(localStorage.getItem("vitrine-waiting-v1"));
     return queue.length === 3 && queue[1].from === "8";
   });
   assert.deepEqual(await rows(owner), [active, promoted, next]);
+  const moved = owner.getByRole("button", { name: /^Remove item 2, .*ash-chapter-4\// });
+  assert.ok(
+    await moved.evaluate((button) => button === document.activeElement),
+    "A cross-tab queue edit retargeted the focused removal button",
+  );
   assert.deepEqual(discoveries, [active.url]);
   console.log(
-    "PASS stale enqueue, concurrent additions, reorder and removal, restore excluded during discovery.",
+    "PASS stale enqueue, concurrent additions, reorder and removal, stable keyboard focus, restore excluded during discovery.",
   );
   // Generate distinct artwork so the recurring-credit detector won't hide pages.
   const samples = await peer.evaluate(() => {

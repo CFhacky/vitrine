@@ -18,6 +18,9 @@ const gap = (count: number) =>
 // and receives only page positions and a cancellable blob reader.
 export function OfflineReaderView({ pages, read, onClose }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const status = useRef<HTMLParagraphElement>(null);
+  const [size, setSize] = useState("page");
   const region = useRef<HTMLElement>(null);
   const active = useRef<Reader | null>(null);
   // Keep requested position independent of the editable page-number field.
@@ -64,9 +67,22 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
   useLayoutEffect(() => {
     // At large text sizes the page can start below the viewport. Keep
     // focused controls in view if the user moved focus while waiting.
-    if (!loading && state === "shown" && document.activeElement === region.current)
-      canvas.current?.scrollIntoView({ block: "nearest" });
-  }, [loading, state, position]);
+    if (loading) return;
+    const shown = state === "shown";
+    if (shown) viewport.current?.scrollTo(0, 0);
+    else if (document.activeElement === viewport.current)
+      region.current?.focus({ preventScroll: true });
+    const target = shown ? viewport.current : status.current;
+    if (!target) return;
+    const reveal = () => {
+      if (document.activeElement === region.current || document.activeElement === viewport.current)
+        target.scrollIntoView({ block: shown ? "nearest" : "start" });
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [loading, state, position, size, closed]);
 
   useEffect(() => {
     if (closed || !pages.length || !canvas.current) return;
@@ -119,7 +135,23 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
       tabIndex={0}
       style={{ overflowWrap: "anywhere", padding: 12, color: "#faf6ed", background: "#17181a" }}
       onKeyDown={(event) => {
-        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        if (
+          event.defaultPrevented ||
+          event.altKey ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.target instanceof HTMLSelectElement
+        )
+          return;
+        if (event.shiftKey) {
+          if (event.target instanceof HTMLInputElement || loading || state !== "shown") return;
+          const x = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+          const y = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+          if (!x && !y) return;
+          event.preventDefault();
+          viewport.current?.scrollBy(x * 96, y * 96);
+          return;
+        }
         if (event.key === "Escape") {
           event.preventDefault();
           close();
@@ -149,7 +181,10 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
         <p role="status">No pages in this book.</p>
       ) : (
         <>
-          <p>Turn pages with the arrow keys. Use [ and ] to change chapters.</p>
+          <p>
+            Turn pages with the arrow keys. Use [ and ] to change chapters. Hold Shift with an arrow
+            to pan.
+          </p>
           <form
             style={controls}
             onSubmit={(event) => {
@@ -188,8 +223,20 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
             <button style={control} type="submit">
               Go
             </button>
+            <label>
+              Image size{" "}
+              <select
+                style={{ ...control, maxWidth: "100%" }}
+                value={size}
+                onChange={(event) => setSize(event.target.value)}
+              >
+                <option value="page">Fit page</option>
+                <option value="width">Fit width</option>
+                <option value="pixels">Preview pixels</option>
+              </select>
+            </label>
           </form>
-          <p role="status" aria-atomic="true">
+          <p ref={status} role="status" aria-atomic="true">
             {loading
               ? "Loading page…"
               : [position, notice, message.trim()].filter(Boolean).join(" ")}
@@ -199,19 +246,28 @@ export function OfflineReaderView({ pages, read, onClose }: Props) {
               Retry page
             </button>
           )}
-          <canvas
-            ref={canvas}
-            role="img"
-            aria-hidden={loading || state !== "shown"}
-            aria-label={position || "Page preview"}
-            style={{
-              display: state === "shown" && !loading ? "block" : "none",
-              maxWidth: "100%",
-              maxHeight: "70vh",
-              margin: "auto",
-              objectFit: "contain",
-            }}
-          />
+          <div
+            ref={viewport}
+            role="group"
+            aria-label="Page image"
+            tabIndex={state === "shown" && !loading ? 0 : -1}
+            style={{ overflow: "auto", maxHeight: "70vh" }}
+          >
+            <canvas
+              ref={canvas}
+              role="img"
+              aria-hidden={loading || state !== "shown"}
+              aria-label={position || "Page preview"}
+              style={{
+                display: state === "shown" && !loading ? "block" : "none",
+                width: size === "width" ? "100%" : "auto",
+                maxWidth: size === "page" ? "100%" : "none",
+                maxHeight: size === "page" ? "70vh" : "none",
+                margin: "auto",
+                objectFit: "contain",
+              }}
+            />
+          </div>
         </>
       )}
     </section>

@@ -118,6 +118,73 @@ await withOfflineFixture(async (page, fixture) => {
   await expectStatus(/Chapter 2 · Page 1/i);
   await pixel(blue);
   console.log("PASS desktop keyboard chapter and page turns and numeric page entry.");
+  await page.setViewportSize({ width: 320, height: 240 });
+  await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const go = async (n) => {
+    await field.fill(String(n));
+    await field.press("Enter");
+  };
+  await go(2);
+  await expectStatus(/Source required/i);
+  await pixel(blank);
+  const visible = async (el) =>
+    assert(
+      await el.evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.top >= -1 && rect.bottom <= innerHeight + 1;
+      }),
+      String(el),
+    );
+  await visible(status);
+  await page.keyboard.press("ArrowRight");
+  await expectStatus(/Chapter 2 · Page 1/i);
+  const size = page.getByRole("combobox", { name: "Image size" });
+  assert.equal(await size.inputValue(), "page");
+  await size.focus();
+  await page.keyboard.press("Home");
+  assert.equal(await field.inputValue(), "3", "Editing image size must not turn pages");
+  await size.selectOption("width");
+  await go(1);
+  await expectStatus(/Chapter 1 · Page 1/i);
+  const image = page.getByRole("img");
+  for (const width of [320, 568, 320]) {
+    await page.setViewportSize({ width, height: 240 });
+    assert(
+      await image.evaluate(
+        (el) =>
+          Math.abs(el.getBoundingClientRect().width - el.parentElement.clientWidth) < 1 &&
+          el.parentElement.scrollWidth === el.parentElement.clientWidth &&
+          document.documentElement.scrollWidth <= innerWidth,
+      ),
+    );
+  }
+  await size.focus();
+  await page.keyboard.press("Tab");
+  const imageArea = page.getByRole("group", { name: "Page image" });
+  assert(await imageArea.evaluate((el) => el === document.activeElement));
+  await visible(imageArea);
+  await page.keyboard.press("Shift+ArrowDown");
+  assert(await image.evaluate((el) => el.parentElement.scrollTop > 0));
+  await size.selectOption("pixels");
+  await go(4);
+  await expectStatus(/Chapter 2 · Page 2/i);
+  await pixel([0, 255, 0, 255]);
+  await page.keyboard.press("Shift+ArrowRight");
+  assert(
+    await image.evaluate(
+      (el) => el.parentElement.scrollLeft > 0 && document.documentElement.scrollWidth <= innerWidth,
+    ),
+  );
+  await page.keyboard.press("Home");
+  await expectStatus(/Chapter 1 · Page 1/i);
+  assert(
+    await image.evaluate(
+      (el) => el.parentElement.scrollLeft === 0 && el.parentElement.scrollTop === 0,
+    ),
+  );
+  console.log(
+    "PASS offline source notice, fit width, keyboard pan and isolated size selector at 200% text.",
+  );
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => window.previewClosed === true);
   assert.equal(await page.locator("canvas").count(), 0);

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -44,7 +44,7 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
   const png = (pixel) =>
     nativeImage.createFromBitmap(Buffer.from(pixel), { width: 1, height: 1 }).toPNG();
   const red = png([0, 0, 255, 255]);
-  const blue = png([255, 0, 0, 255]);
+  const blue = Buffer.concat([png([255, 0, 0, 255]), Buffer.alloc(256 * 1024)]);
   await writeFile(join(source, "ch2/2.png"), red);
   await writeFile(join(source, "ch2/10.png"), blue);
   await writeFile(join(source, "ch10/1.png"), blue);
@@ -115,11 +115,19 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       if (allowed) snapshots++;
       event.returnValue = allowed ? book.pages : [];
     });
+    let active;
+    ipcMain.on("cancelPage", (event, ...args) => {
+      if (trusted(event) && args.length === 1 && active && active.id === args[0])
+        active.controller.abort();
+    });
     ipcMain.handle("readPage", async (event, ...args) => {
-      const [ordinal] = args;
+      const [ordinal, id] = args;
       if (
         !trusted(event) ||
-        args.length !== 1 ||
+        active ||
+        args.length !== 2 ||
+        !Number.isSafeInteger(id) ||
+        id < 1 ||
         !Number.isSafeInteger(ordinal) ||
         ordinal < 1 ||
         ordinal > book.pages.length ||
@@ -127,11 +135,15 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
       )
         return null;
       reads.push(ordinal);
+      const controller = new AbortController();
+      active = { id, controller };
       try {
-        const { bytes, mime } = await book.read(ordinal);
+        const { bytes, mime } = await book.read(ordinal, controller.signal);
         return trusted(event) ? { bytes: Uint8Array.from(bytes), mime } : null;
       } catch {
         return null;
+      } finally {
+        active = undefined;
       }
     });
 
@@ -174,13 +186,54 @@ async function run({ app, BrowserWindow, ipcMain, nativeImage }) {
     await click("Retry page");
     await expectPage("Chapter 1 · Page 1", [255, 0, 0, 255]);
     assert.ok(snapshots > 0);
+    // The page cannot submit a request ID or retrieve a linked page.
+    assert.equal(await inspect("window.readFixturePage(1, 99)"), null);
+    assert.equal(await inspect("window.readFixturePage(2)"), null);
     assert.deepEqual(reads, [1, 3, 1, 1]);
+
+    // Pause a real native read after the first chunk. A turn back must
+    // cancel the rest of the file, not just discard the rendered bitmap.
+    const probe = await open(object, "r");
+    const prototype = Object.getPrototypeOf(probe);
+    await probe.close();
+    const read = prototype.read;
+    const handles = [];
+    const first = Promise.withResolvers();
+    const cancelled = once(ipcMain, "cancelPage");
+    try {
+      prototype.read = async function (...args) {
+        const result = await Reflect.apply(read, this, args);
+        if (args[0]?.length === blue.length) {
+          handles.push(this);
+          if (handles.length === 1) {
+            first.resolve();
+            await Promise.race([cancelled, delay(3000)]);
+          }
+        }
+        return result;
+      };
+      await click("Next page");
+      await Promise.race([first.promise, delay(3000)]);
+      assert.equal(handles.length, 1);
+      // Reject overlapping reads and malformed cancellation messages.
+      await inspect("window.cancelFixturePage(1)");
+      assert.equal(await inspect("window.readFixturePage(1)"), null);
+      assert.equal(active.controller.signal.aborted, false);
+      await click("Previous page");
+      await expectPage("Chapter 1 · Page 1 Skipped 1", [255, 0, 0, 255]);
+      assert.equal(handles.length, 1, "Cancelled turn read beyond the first chunk");
+      assert.equal(handles[0].fd, -1);
+      assert.deepEqual(reads, [1, 3, 1, 1, 3, 1]);
+    } finally {
+      prototype.read = read;
+    }
     assert.equal(denied, 0);
     console.log(
-      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, damage and retry, isolated renderer and ordinal IPC.",
+      "PASS Electron interrupted worker, queue restart, offline pixels, chapter gap, damage and retry, isolated renderer, ordinal IPC and native cancellation after one chunk.",
     );
   } finally {
     ipcMain.removeHandler("readPage");
+    ipcMain.removeAllListeners("cancelPage");
     ipcMain.removeAllListeners("snapshot");
     book.close();
     window?.destroy();
