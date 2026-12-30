@@ -1,10 +1,18 @@
 // Desktop evaluation only. The web app must never expose this through a route.
 // The host supplies the storage directory and the approved source root.
 import { DatabaseSync } from "node:sqlite";
-import { constants, lstatSync, unlinkSync, type Stats, type BigIntStats } from "node:fs";
+import {
+  constants,
+  lstatSync,
+  realpathSync,
+  unlinkSync,
+  type Stats,
+  type BigIntStats,
+} from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { open, link, mkdir, lstat, realpath } from "node:fs/promises";
-import { join, relative, isAbsolute, sep } from "node:path";
+import { dirname, join, relative, isAbsolute, sep } from "node:path";
+import { storageFailure } from "./storage-failure.ts";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
 
 type Mode = "copy" | "reference";
@@ -107,6 +115,14 @@ async function persist(
     if (!owned || !sameIdentity(owned, lstatSync(temp, { bigint: true })))
       throw Error("Staging file changed. Reopen the catalog.");
   }
+  async function closeStage() {
+    try {
+      checkStage();
+      unlinkSync(temp);
+    } finally {
+      await handle.close();
+    }
+  }
   try {
     // Keep the original inode open through cleanup. A replacement can appear
     // at the same path while writing, syncing or waiting for the link.
@@ -123,14 +139,17 @@ async function persist(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-  } finally {
+  } catch (error) {
     try {
-      checkStage();
-      unlinkSync(temp);
-    } finally {
-      await handle.close();
+      await closeStage();
+    } catch (cleanupError) {
+      // A replaced or missing path must not mask a volume error and let
+      // the worker or watcher repeatedly attempt every remaining page.
+      if (!storageFailure(error)) throw cleanupError;
     }
+    throw error;
   }
+  await closeStage();
   // Removing the staging link can change ctime. Capture metadata afterwards.
   return verifyObject();
 }
@@ -359,8 +378,18 @@ export async function openLocalLibrary(
     // The scan happens outside SQLite's write lock. Check file identities
     // and the source root just before committing either a job or a batch.
     function checkSourceSnapshot(source: string, scanned: Map<string, Stats>) {
+      // A junction to a moved folder preserves both the source root and
+      // every leaf inode. Recheck canonical paths once per containing folder.
+      const checked = new Set<string>();
       for (const [name, info] of scanned) {
-        const current = lstatSync(join(source, name), { throwIfNoEntry: false });
+        const path = join(source, name);
+        const parent = dirname(path);
+        if (!checked.has(parent)) {
+          if (realpathSync.native(parent) !== parent)
+            throw Error("Source changed during import. Retry the batch.");
+          checked.add(parent);
+        }
+        const current = lstatSync(path, { throwIfNoEntry: false });
         if (!current || !sameFile(info, current))
           throw Error("Source changed during import. Retry the batch.");
       }
@@ -445,7 +474,7 @@ export async function openLocalLibrary(
       return importBatch(names, mode, signal, progress);
     }
     async function importBatch(
-      names: string[],
+      selection: string[],
       mode: Mode,
       signal?: AbortSignal,
       progress?: (done: number) => void,
@@ -456,8 +485,9 @@ export async function openLocalLibrary(
       },
     ) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
-      if (names.length > 4096 || new Set(names).size !== names.length)
+      if (selection.length > 4096 || new Set(selection).size !== selection.length)
         throw Error("Invalid batch.");
+      const names = selection.slice();
       async function checkCatalog() {
         if (!sameIdentity(catalogFile, await lstat(catalog)))
           throw Error("Catalog file changed. Reopen the catalog.");

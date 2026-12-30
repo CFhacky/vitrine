@@ -10,6 +10,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  readlink,
   rename,
   rm,
   utimes,
@@ -241,8 +242,9 @@ test("a restarting worker leaves an active stage and unrelated incoming names al
   }
 });
 
-for (const fail of [false, true]) {
-  test(`never publish or unlink a swapped staging file after ${fail ? "failed" : "successful"} sync`, async (t) => {
+// A replacement regular file exercises capacity handling without symlink privileges.
+for (const outcome of ["successful", "failed", "ENOSPC"]) {
+  test(`never publish or unlink a swapped staging file after ${outcome} sync`, async (t) => {
     const { db, source, output } = await fixture(t);
     const objects = join(output, "objects");
     let replaced = "";
@@ -252,9 +254,12 @@ for (const fail of [false, true]) {
         await rename(active, active + ".moved");
         await writeFile(active, b);
         replaced = active;
-        if (fail) throw Error("Injected sync failure");
+        if (outcome === "ENOSPC")
+          throw Object.assign(Error("Injected capacity failure"), { code: "ENOSPC" });
+        if (outcome === "failed") throw Error("Injected sync failure");
       });
-      await assert.rejects(db.resumeCopy(id), /staging file changed/i);
+      if (outcome === "ENOSPC") await assert.rejects(db.resumeCopy(id), { code: "ENOSPC" });
+      else await assert.rejects(db.resumeCopy(id), /staging file changed/i);
       assert.ok(replaced);
       assert.deepEqual(await readFile(replaced), b);
       assert.deepEqual(await readFile(replaced + ".moved"), a);
@@ -269,6 +274,34 @@ for (const fail of [false, true]) {
     }
   });
 }
+
+test(
+  "replaced stage links cannot hide a capacity failure from other queued work",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { db, source, output } = await fixture(t);
+    const objects = join(output, "objects");
+    let stage = "";
+    try {
+      const id = await db.queueCopy(["a.png"]);
+      await afterFirstStage(t, source, objects, async (active) => {
+        stage = active;
+        await rename(active, active + ".moved");
+        symlinkSync(active + ".moved", active);
+        throw Object.assign(Error("Injected capacity failure"), { code: "ENOSPC" });
+      });
+      await assert.rejects(db.resumeCopy(id), { code: "ENOSPC" });
+      assert.equal(await readlink(stage), stage + ".moved");
+      assert.deepEqual(await readFile(stage + ".moved"), a);
+      assert.deepEqual(db.list(), []);
+      assert.ok(db.hasPendingCopy(id));
+      assert.equal(await db.resumeCopy(id), 1);
+      assert.deepEqual(await db.read(1), a);
+    } finally {
+      db.close();
+    }
+  },
+);
 
 test("reject changed source bytes and allow retry only when the original returns", async (t) => {
   const { source, db } = await fixture(t);
@@ -728,6 +761,47 @@ test("abort after staging preserves an earlier copy, unrelated names and a retry
     assert.deepEqual(await db.read(1), a);
     assert.deepEqual(await db.read(2), b);
     assert.equal(await readFile(other, "utf8"), "unrelated");
+  } finally {
+    db.close();
+  }
+});
+
+test("a nested folder replaced by a junction cannot publish a queued copy", async (t) => {
+  const { db, source } = await fixture(t);
+  const folder = join(source, "chapter");
+  const moved = folder + "-moved";
+  try {
+    await mkdir(folder);
+    await writeFile(join(folder, "b.png"), b);
+    const id = await db.queueCopy(["a.png", "chapter/b.png"]);
+    await assert.rejects(
+      db.resumeCopy(id, undefined, (done) => {
+        if (done !== 2) return;
+        // Both root and leaf identities are unchanged through the junction.
+        renameSync(folder, moved);
+        symlinkSync(moved, folder, "junction");
+      }),
+      /source changed/i,
+    );
+    assert.deepEqual(db.list(), []);
+    assert.ok(db.hasPendingCopy(id));
+    unlinkSync(folder);
+    renameSync(moved, folder);
+    assert.equal(await db.resumeCopy(id), 2);
+    assert.deepEqual(await db.read(2), b);
+  } finally {
+    db.close();
+  }
+});
+
+test("a progress callback cannot truncate a direct import selection", async (t) => {
+  const { db } = await fixture(t);
+  try {
+    const selection = names.slice();
+    const saved = await db.ingest(selection, "copy", undefined, () => selection.pop());
+    assert.equal(saved, 2);
+    assert.deepEqual(await db.read(1), a);
+    assert.deepEqual(await db.read(2), b);
   } finally {
     db.close();
   }

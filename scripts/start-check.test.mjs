@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -14,6 +17,82 @@ async function check(port, ...args) {
     return error.code;
   }
 }
+
+// Read the shipped commands on every platform. cmd.exe and Windows browser
+// handoff still need separate installation testing.
+async function commands(file) {
+  return (await readFile(new URL("../" + file, import.meta.url), "utf8"))
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+test("the existing profile opens only after both launcher paths check localhost:8080", async () => {
+  const lines = await commands("start-vitrine.bat");
+  const probe = "node scripts\\start-check.mjs 8080";
+  const first = lines.indexOf(probe);
+  const wait = lines.indexOf(probe + " --wait");
+  const start = lines.findIndex((line) => /^start .*"npm\.cmd run dev"$/i.test(line));
+  assert.ok(first >= 0 && first < start && start < wait);
+  assert.deepEqual(lines.slice(first + 1, first + 3), [
+    'if "%errorlevel%"=="0" goto ready',
+    'if not "%errorlevel%"=="2" goto failed',
+  ]);
+  assert.deepEqual(lines.slice(wait + 1, wait + 4), [
+    'if not "%errorlevel%"=="0" goto failed',
+    ":ready",
+    'start "" "http://localhost:8080/"',
+  ]);
+});
+
+test("preview launcher refuses an occupied port instead of opening another cabinet origin", async (t) => {
+  const lines = await commands("preview-vitrine.bat");
+  const command = lines.find((line) => /^node /i.test(line));
+  assert.ok(command);
+  const [, cli, ...args] = command.split(/\s+/);
+  assert.equal(cli, "node_modules\\vite\\bin\\vite.js");
+  assert.deepEqual(args, [
+    "dev",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18264",
+    "--strictPort",
+    "--open",
+  ]);
+
+  // Exercise the actual Vite CLI without touching the preview port,
+  // launching a browser or loading the application and its plugins.
+  const root = await mkdtemp(join(tmpdir(), "vitrine-launch-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const server = createServer();
+  t.after(() => server.close());
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = String(server.address().port);
+  args[args.indexOf("--port") + 1] = port;
+  const vite = fileURLToPath(new URL("../" + cli.replaceAll("\\", "/"), import.meta.url));
+  await assert.rejects(
+    promisify(execFile)(process.execPath, [vite, ...args.filter((arg) => arg !== "--open")], {
+      cwd: root,
+      timeout: 10000,
+    }),
+    (error) => error.code === 1 && error.stderr.includes("Port " + port + " is already in use"),
+  );
+});
+
+test("Windows launchers stop on a failed working directory change before npm or Node", async () => {
+  for (const file of ["preview-vitrine.bat", "start-vitrine.bat"]) {
+    const lines = await commands(file);
+    assert.deepEqual(
+      lines.slice(0, 3),
+      ["@echo off", "setlocal", 'cd /d "%~dp0" || goto failed'],
+      file,
+    );
+    const failure = lines.indexOf(":failed");
+    assert.ok(failure > 2);
+    assert.ok(lines.slice(failure).includes("exit /b 1"));
+  }
+});
 
 test("launcher waits for Vitrine, refuses unrelated hosts and never follows redirects", async (t) => {
   let status = 200;

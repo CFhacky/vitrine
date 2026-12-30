@@ -2,16 +2,21 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "vite";
 import { chromium } from "playwright";
 import JSZip from "jszip";
 
 const pkg = JSON.parse(await readFile("package.json", "utf8"));
 assert.equal(pkg.scripts.dev, "vite dev --host 127.0.0.1 --port 8080");
-const server = await createServer({ server: { port: 0 }, logLevel: "error" });
-let browser;
+// Worktrees may share installed dependencies. Keep the optimizer from
+// invalidating a running server's client modules or using its warm cache.
+const cacheDir = await mkdtemp(join(tmpdir(), "vitrine-privacy-"));
+let browser, server;
 try {
+  server = await createServer({ cacheDir, server: { port: 0 }, logLevel: "error" });
   assert.equal(server.config.server.host, "127.0.0.1");
   assert.equal(server.config.preview.host, "127.0.0.1");
   await server.listen();
@@ -93,6 +98,9 @@ try {
     });
   });
   const page = await context.newPage();
+  page.on("response", (response) => {
+    if (response.status() >= 400) errors.push([response.status(), response.statusText(), new URL(response.url()).pathname]);
+  });
   page.on("pageerror", (e) => errors.push(e.message));
   const response = await page.goto(origin, { timeout: 90000 });
   assert.equal(response.status(), 200);
@@ -174,6 +182,13 @@ try {
     "local GETs during backup, no cookies or unexpected requests.",
   );
 } finally {
-  await browser?.close();
-  await server.close();
+  try {
+    await browser?.close();
+  } finally {
+    try {
+      await server?.close();
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
 }

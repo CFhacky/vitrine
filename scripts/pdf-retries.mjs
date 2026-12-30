@@ -18,12 +18,24 @@ export async function checkPdfRetries(page) {
     assert.ok(
       await control.evaluate((el) => {
         const rect = el.getBoundingClientRect();
-        return el === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight;
+        const box = el.closest('[role="dialog"]')?.getBoundingClientRect();
+        return (
+          el === document.activeElement &&
+          rect.top >= (box?.top ?? 0) - 1 &&
+          rect.bottom <= (box?.bottom ?? innerHeight) + 1
+        );
       }),
       String(control),
     );
   }
 
+  async function resize(width) {
+    await page.setViewportSize({ width, height: 240 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth));
+  }
   for (const stream of [false, true]) {
     await page.setViewportSize({ width: 320, height: 480 });
     await page.reload();
@@ -37,7 +49,7 @@ export async function checkPdfRetries(page) {
         const read = Blob.prototype.arrayBuffer;
         Blob.prototype.arrayBuffer = async function () {
           if (this.type === "application/pdf" && failures-- > 0)
-            throw new Error("Fixture PDF read failed");
+            throw new Error("Fixture PDF read failed " + "W".repeat(160));
           return read.call(this);
         };
         return;
@@ -73,6 +85,17 @@ export async function checkPdfRetries(page) {
         await alert.innerText(),
         stream ? /Not enough space to save ZIP64/ : /Fixture PDF read failed/,
       );
+      for (const width of [320, 568, 320]) {
+        await resize(width);
+        assert.ok(
+          await alert.evaluate((el) => {
+            const top = el.getBoundingClientRect().top;
+            const box = el.closest('[role="dialog"]').getBoundingClientRect();
+            return el === document.activeElement && top >= box.top && top < box.bottom;
+          }),
+          "The beginning of the error should stay visible at " + width,
+        );
+      }
       assert.equal(downloads.length, before);
       assert.deepEqual(await history(), prior);
       await page.keyboard.press("Tab");
@@ -111,4 +134,62 @@ export async function checkPdfRetries(page) {
       "repeated failure, keyboard retry, 2 PDF entries, one history record and visible opener.",
     );
   }
+
+  // The picker API is simulated. Let actual activation expire before the
+  // browser finishes the first image read so the long filename is shown.
+  const prior = await history();
+  const before = downloads.length;
+  await page.addInitScript(() => {
+    window.showOpenFilePicker ??= async () => [];
+    window.picks = 0;
+    window.showSaveFilePicker = async () => {
+      window.picks++;
+      throw new DOMException("Cancelled", "AbortError");
+    };
+  });
+  await page.setViewportSize({ width: 320, height: 480 });
+  await page.reload();
+  await page.locator(".vt-volume").first().waitFor();
+  await button("Studio").press("Enter");
+  const title = "W".repeat(64);
+  await page.getByLabel("Volume title").fill(title);
+  await button("Add all").press("Enter");
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function () {
+      if (this.type === "image/png") {
+        Blob.prototype.arrayBuffer = read;
+        while (navigator.userActivation.isActive)
+          await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return read.call(this);
+    };
+  });
+  await page.setViewportSize({ width: 320, height: 240 });
+  await button("Export PDF").press("Enter");
+  await page.waitForFunction(
+    () =>
+      document.querySelector('[role="dialog"]')?.textContent.includes("PDF ready") || window.picks,
+  );
+  assert.equal(await page.evaluate(() => window.picks), 0);
+  assert.ok((await dialog.getByRole("status").innerText()).includes(title + ".pdf"));
+  const save = button("Choose where to save");
+  await focused(save);
+  await page.keyboard.press("Tab");
+  await focused(button("Cancel PDF export"));
+  await page.keyboard.press("Shift+Tab");
+  await focused(save);
+  for (const width of [568, 320]) {
+    await resize(width);
+    await focused(save);
+  }
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.picks), 0);
+  assert.equal(downloads.length, before);
+  assert.deepEqual(await history(), prior);
+  console.log(
+    "PASS long filename and error reflow, keyboard cancellation and unchanged history at 200% text.",
+  );
 }
