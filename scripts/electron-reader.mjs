@@ -3,16 +3,29 @@
 import { build } from "vite";
 import react from "@vitejs/plugin-react";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { fixtureCode, withReadOnlyBundle } from "./electron-bundle.mjs";
 
 const executable = process.argv[2];
-if (!executable || !isAbsolute(executable))
-  throw Error("Provide the absolute Electron executable path.");
-const dir = await mkdtemp(join(tmpdir(), "vitrine-electron-"));
+if (!executable || !isAbsolute(executable)) {
+  console.error("Provide the absolute Electron executable path.");
+  process.exit(2);
+}
+let root;
+let step = "setup";
+function fail(code) {
+  console.error(`Electron ${step} failed (${fixtureCode(code)}).`);
+  process.exitCode = 1;
+}
 try {
+  root = await mkdtemp(join(tmpdir(), "vitrine-electron-"));
+  const dir = join(root, "app");
+  const state = join(root, "state");
+  await mkdir(dir);
+  await mkdir(state);
   for (const [entry, name, format] of [
     ["offline-reader-fixture.jsx", "reader.js", "iife"],
     ["electron-host.mjs", "main.cjs", "cjs"],
@@ -64,31 +77,49 @@ try {
   );
   const env = {
     ...process.env,
-    HOME: dir,
-    XDG_CONFIG_HOME: dir,
-    XDG_CACHE_HOME: dir,
-    XDG_DATA_HOME: dir,
+    VITRINE_ELECTRON_STATE: state,
+    HOME: state,
+    XDG_CONFIG_HOME: state,
+    XDG_CACHE_HOME: state,
+    XDG_DATA_HOME: state,
   };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const phase of ["initial", "restore", "reopen"]) {
-    const result = spawnSync(
-      executable,
-      [
-        "--ozone-platform=headless",
-        "--disable-gpu",
-        "--user-data-dir=" + join(dir, "profile-" + phase),
-        join(dir, "main.cjs"),
-      ],
-      { env: { ...env, VITRINE_ELECTRON_FIXTURE: phase }, encoding: "utf8", timeout: 60000 },
-    );
-    if (result.error) throw result.error;
-    if (result.status !== 0 || !result.stdout.includes("PASS Electron")) {
-      throw Error("Electron fixture failed: " + result.stderr.slice(-1600));
+  await withReadOnlyBundle(dir, async (check) => {
+    for (const phase of ["initial", "restore", "reopen"]) {
+      step = phase + " launch";
+      const result = spawnSync(
+        executable,
+        [
+          "--ozone-platform=headless",
+          "--disable-gpu",
+          "--user-data-dir=" + join(state, "profile-" + phase),
+          join(dir, "main.cjs"),
+        ],
+        {
+          cwd: state,
+          env: { ...env, VITRINE_ELECTRON_FIXTURE: phase },
+          encoding: "utf8",
+          timeout: 60000,
+        },
+      );
+      await check();
+      if (result.error) return fail(result.error.code);
+      if (result.status !== 0 || !result.stdout.includes("PASS Electron")) {
+        return fail(result.stderr.match(/^Vitrine fixture failure ([A-Z_]+)$/m)?.[1]);
+      }
+      console.log(result.stdout.trim());
+      if (phase === "initial")
+        await rename(join(state, "fixture-catalog"), join(state, "removed-original"));
     }
-    console.log(result.stdout.trim());
-    if (phase === "initial")
-      await rename(join(dir, "fixture-catalog"), join(dir, "removed-original"));
-  }
+  });
+  if (!process.exitCode)
+    console.log("PASS Electron read-only bundle unchanged across three launches.");
+} catch (error) {
+  fail(error?.code);
 } finally {
-  await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  step = "cleanup";
+  if (root)
+    await rm(root, { recursive: true, force: true, maxRetries: 5 }).catch((error) =>
+      fail(error.code),
+    );
 }

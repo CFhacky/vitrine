@@ -51,7 +51,7 @@ try {
   const repairs = process.argv.find((arg) => arg.startsWith("--repair-cycles="))?.split("=")[1];
   const repeat = repairs ?? process.argv.find((arg) => arg.startsWith("--cycles="))?.slice(9);
   if (repeat !== undefined) {
-    assert.match(repeat, /^([1-9]|1[0-2])$/);
+    assert.match(repeat, /^([1-9]|1[0-9]|2[0-4])$/);
     cases.splice(0, cases.length, { mode: "cycles", boundary: "images" });
   }
   const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);

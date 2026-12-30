@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/lib/*.test.ts src/server/*.test.ts src/desktop/*.test.ts scripts/ocr-metrics.test.mjs scripts/ocr-balloon.test.mjs scripts/start-check.test.mjs scripts/native-import.test.mjs",
+    "test": "node --experimental-strip-types --test src/lib/*.test.ts src/server/*.test.ts src/desktop/*.test.ts scripts/ocr-metrics.test.mjs scripts/ocr-balloon.test.mjs scripts/start-check.test.mjs scripts/native-import.test.mjs scripts/native-transfer.test.mjs scripts/electron-bundle.test.mjs",
     "lint": "eslint .",
     "format": "prettier --write .",
     "test:reader": "node scripts/notebook-browser.mjs --notes --read-later --progress && node scripts/metadata-browser.mjs && node scripts/visual-browser.mjs && node scripts/search-unicode.mjs --stress && node --experimental-strip-types scripts/offline-book-browser.mjs && node --experimental-strip-types scripts/offline-reader-browser.mjs && node scripts/offline-fit.mjs",

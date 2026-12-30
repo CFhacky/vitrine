@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { decodeBackup } from "../src/lib/backup.ts";
-import { verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
+import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 import { fixturePng } from "./fixture-png.mjs";
 
 const command = fileURLToPath(new URL("native-import.mjs", import.meta.url));
@@ -74,4 +75,53 @@ test("separate desktop processes stage, resume, detach and transfer a private fo
   await writeFile(join(objects, (await readdir(objects))[0]), first.subarray(0, 10));
   assert.equal(run(1, "check", catalog)[0].managedIntact, false);
   assert.equal((await verifyRecoverySnapshot(snapshot, receipt.catalogDigest)).objects, 2);
+});
+
+test("a blocked worker reports the untouched jobs and pages, then drains them on retry", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-queue-counts-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const input = join(root, "private-input");
+  const directory = join(root, "private-catalog");
+  await mkdir(input);
+  await mkdir(directory);
+  const pages = ["a.png", "b.png", "c.png"];
+  const image = fixturePng(3);
+  for (const name of pages) await writeFile(join(input, name), image);
+  const db = await openLocalLibrary(directory, input);
+  try {
+    await db.queueCopy(pages.slice(0, 1));
+    await db.queueCopy(pages.slice(1));
+  } finally {
+    db.close();
+  }
+  function run(status, ...args) {
+    const proc = spawnSync(process.execPath, ["--experimental-strip-types", command, ...args], {
+      timeout: 30000,
+      encoding: "utf8",
+      env: { ...process.env, NODE_NO_WARNINGS: "1" },
+    });
+    assert.ifError(proc.error);
+    assert.equal(proc.status, status, proc.stderr);
+    assert.doesNotMatch(proc.stdout + proc.stderr, /private-|\.png|\.sqlite/i);
+    return proc.stdout.trim().split("\n").map((row) => JSON.parse(row));
+  }
+  const peer = new DatabaseSync(join(directory, "catalog.sqlite"));
+  try {
+    peer.exec("BEGIN IMMEDIATE");
+    const result = run(1, "resume", input, directory);
+    assert.equal(result.at(-2).blockedBy, "catalog");
+    assert.equal(result.at(-1).pending, 2);
+    assert.equal(result.at(-1).pendingJobs, 2);
+    assert.equal(result.at(-1).pendingPages, 3);
+  } finally {
+    peer.close();
+  }
+  const [check] = run(0, "check", directory);
+  assert.equal(check.pending, 3);
+  assert.equal(check.pendingJobs, 2);
+  assert.equal(check.pendingPages, 3);
+  const saved = run(0, "resume", input, directory).at(-1);
+  assert.equal(saved.saved, 3);
+  assert.equal(saved.pendingJobs, 0);
+  assert.equal(saved.pendingPages, 0);
 });

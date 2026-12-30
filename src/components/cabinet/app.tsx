@@ -1,4 +1,4 @@
-import { dialogFocus } from "./dialog-focus";
+import { dialogFocus, revealDialogFocus } from "./dialog-focus";
 import { useModalFocus } from "./use-modal-focus";
 import { ReadLater } from "@/components/cabinet/read-later";
 import { pageIndex as indexTargets } from "@/lib/page-targets";
@@ -452,7 +452,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     const rows = queueRegion.current?.querySelectorAll<HTMLElement>("[data-waiting-row]");
     const target = before.row.isConnected ? before.row :
       rows?.[Math.min(before.index, waiting.length - 1)] ?? emptyNotice.current;
-    target?.focus();
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest" });
   }, [waiting]);
   const stopImport = useRef(false);
   const importAbortRef = useRef<AbortController | null>(null);
@@ -2378,7 +2379,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 inputMode="url"
                 className="h-11 min-w-0 sm:flex-1 rounded-md border border-muted bg-raised px-3 text-base text-fg placeholder:text-muted"
               />
-              <div className="vt-range flex items-center gap-1.5">
+              <div className="vt-range flex items-center gap-1.5" onFocusCapture={revealDialogFocus}>
                 <label className="sr-only" htmlFor="from-chapter">
                   From chapter
                 </label>
@@ -2525,7 +2526,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
           </p>
         )}
         {!readingChapter && waiting.length > 0 && (
-          <section ref={queueRegion} aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
+          <section ref={queueRegion} onFocusCapture={revealDialogFocus} aria-label="Waiting imports" className="rounded-md border border-line bg-raised p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-semibold">Waiting imports ({waiting.length})</h2>
               {!importing && !folderBusy && !remoteActive && <Button onClick={() => void processWaiting()}>Resume queue</Button>}
