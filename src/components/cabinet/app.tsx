@@ -799,6 +799,16 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       await withImportAccess(async () => {
         await refreshForImport();
         const input = await copyHeldPage(item.input);
+        const shelfIds = new Set(getCabinetSnapshot().shelves.map((shelf) => shelf.id));
+        const remapNestedShelves = (page: PieceInput) => {
+          if (!page.originals?.length) return;
+          page.originals = page.originals.map((child) => {
+            const next = shelfIds.has(child.shelfId) ? child : { ...child, shelfId: UNSORTED_ID };
+            remapNestedShelves(next);
+            return next;
+          });
+        };
+        if (shelfIds.has(UNSORTED_ID)) remapNestedShelves(input);
         await confirmHeldPage(item.id, item.revision);
         const [saved] = await addPiecesBatch([input]);
         // A duplicate URL says nothing about the saved bytes, history or PDF.
@@ -2045,14 +2055,17 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     }
     if (!window.confirm("Hold " + matchIds.size + " matching pages for review in this series? You can restore them later.")) return;
     try {
-      for (const id of matchIds) {
-        const piece = pieceById.get(id);
-        const blob = pieceBlob(id);
-        const ch = series?.chapters.find(c => c.pieces.some(p => p.id === id));
-        if (!piece || !blob || !ch) throw Error("Missing original. Kept existing pages.");
-        await addQuarantined(ch.key, "Series rule", {...piece,blob});
-      }
-      await removePieces([...matchIds]);
+      await withImportAccess(async () => {
+        for (const id of matchIds) {
+          const piece = pieceById.get(id);
+          const blob = pieceBlob(id);
+          const ch = series?.chapters.find(c => c.pieces.some(p => p.id === id));
+          if (!piece || !blob || !ch) throw Error("Missing original. Kept existing pages.");
+          const { piece: heldPiece, blob: heldBlob } = await captureOriginal(piece, blob);
+          await addQuarantined(ch.key, "Series rule", { ...heldPiece, blob: heldBlob });
+        }
+        await removePieces([...matchIds]);
+      }, true);
       const rules = blockedHashesRef.current;
       const merged = {...rules, [shelfId]: [...new Set([...(rules[shelfId] ?? []),...newHashes])]};
       setBlockedHashes(merged);

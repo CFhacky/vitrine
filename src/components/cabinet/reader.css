@@ -36,7 +36,7 @@ html:has(.vr), body:has(.vr) { overflow:hidden; overscroll-behavior-x:none; }
   .vr h2 { font-size:.98rem; }
 }
 
-.vr h2 small { display:block; overflow:hidden; text-overflow:ellipsis; color:#c5c2be; font: 12px/1.2 var(--font-sans); }
+.vr h2 small { display:block; overflow:hidden; text-overflow:ellipsis; color:#c5c2be; font: .75rem/1.2 var(--font-sans); }
 .vn-mask { position:fixed; inset:0; z-index:60; background:#0009; }
 .vn-sheet { position:fixed; z-index:61; inset:0 0 0 auto; width:min(31rem,100%); display:flex; flex-direction:column; gap:12px; padding:clamp(14px,4vw,28px); overflow:auto; overscroll-behavior:contain; background:var(--color-surface); color:var(--color-fg); }
 .vn-sheet>* { flex:none; }

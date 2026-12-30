@@ -206,3 +206,103 @@ test("page edits cannot surface paths from unreadable history or PDF originals",
     assert(applyTransfer(row, await prepareTransfers(plan)));
   }
 });
+
+function mockDeleteStore(deletedRows: (Piece & { blob: Blob })[], survivors: (Piece & { blob: Blob })[]) {
+  const byId = new Map(deletedRows.map((row) => [row.id, row]));
+  let aborted = false;
+  let cursorIndex = 0;
+  const cursor = {
+    value: undefined as unknown,
+    continue: () => {
+      cursorIndex += 1;
+      if (cursorIndex < survivors.length) {
+        cursor.value = survivors[cursorIndex];
+        scan.result = cursor;
+      } else {
+        scan.result = null;
+      }
+      scan.onsuccess();
+    },
+    update: (row: Piece & { blob: Blob }) => {
+      survivors[cursorIndex] = row;
+    },
+  };
+  const scan = { result: null as typeof cursor | null, onsuccess: () => {} };
+  const reads: { req: { result: Piece & { blob: Blob } | undefined; onsuccess: () => void } }[] = [];
+  const store = {
+    transaction: { abort: () => { aborted = true; } },
+    get: (id: string) => {
+      const req = { result: byId.get(id), onsuccess: () => {} };
+      reads.push({ req });
+      return req;
+    },
+    openCursor: () => {
+      if (survivors.length) {
+        cursor.value = survivors[0];
+        scan.result = cursor;
+      } else {
+        scan.result = null;
+      }
+      queueMicrotask(() => scan.onsuccess());
+      return scan;
+    },
+    delete: () => {},
+  };
+  return {
+    store: store as unknown as IDBObjectStore,
+    flushReads: async () => {
+      for (const { req } of reads) req.onsuccess();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    },
+    aborted: () => aborted,
+  };
+}
+
+test("deleteAndRetain keeps distinct PDF digests sharing one sourcePage without overwriting", async () => {
+  const pdf1 = new Blob(["PDF-1"], { type: "application/pdf" });
+  const pdf2 = new Blob(["PDF-2"], { type: "application/pdf" });
+  const d1 = { ...page("d1"), pdfSource: { name: "a.pdf", blob: pdf1, digest: await pageDigest(pdf1) } };
+  const d2 = { ...page("d2"), pdfSource: { name: "b.pdf", blob: pdf2, digest: await pageDigest(pdf2) } };
+  const s1 = page("s1");
+  const s2 = page("s2");
+  const mock = mockDeleteStore([d1, d2], [s1, s2]);
+  const updated = deleteAndRetain(mock.store, new Set([d1.id, d2.id]));
+  await mock.flushReads();
+  assert.equal(mock.aborted(), false);
+  assert.equal(updated.size, 2);
+  assert.deepEqual(
+    [updated.get("s1")?.pdfSource?.digest, updated.get("s2")?.pdfSource?.digest].sort(),
+    [d1.pdfSource.digest, d2.pdfSource.digest].sort(),
+  );
+});
+
+test("deleteAndRetain recognizes surviving non-leaf parent PDF without duplicating onto children", async () => {
+  const pdf = new Blob(["PDF-PARENT"], { type: "application/pdf" });
+  const source = { name: "parent.pdf", blob: pdf, digest: await pageDigest(pdf) };
+  const donor = { ...page("donor"), pdfSource: source };
+  const child = page("child");
+  const parent = { ...page("parent"), pdfSource: source, originals: [child] };
+  const mock = mockDeleteStore([donor], [parent]);
+  const updated = deleteAndRetain(mock.store, new Set([donor.id]));
+  await mock.flushReads();
+  assert.equal(mock.aborted(), false);
+  assert.equal(updated.size, 0);
+  assert.equal(parent.originals[0].pdfSource, undefined);
+});
+
+test("deleteAndRetain transfers onto leaf original in depth-2 nested stitched survivor", async () => {
+  const pdf = new Blob(["PDF-LEAF"], { type: "application/pdf" });
+  const source = { name: "leaf.pdf", blob: pdf, digest: await pageDigest(pdf) };
+  const donor = { ...page("donor"), pdfSource: source };
+  const leaf = page("leaf");
+  const inner = { ...page("inner"), originals: [leaf] };
+  const outer = { ...page("outer"), originals: [inner] };
+  const mock = mockDeleteStore([donor], [outer]);
+  const updated = deleteAndRetain(mock.store, new Set([donor.id]));
+  await mock.flushReads();
+  assert.equal(mock.aborted(), false);
+  assert.equal(updated.size, 1);
+  assert.equal(outer.pdfSource, undefined);
+  assert.equal(inner.pdfSource, undefined);
+  assert.equal(leaf.pdfSource?.digest, source.digest);
+});

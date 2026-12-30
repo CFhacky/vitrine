@@ -187,7 +187,7 @@ export function applyTransfer(row: Row, copies: Transfers) {
 // must keep their own source so splitting a spread preserves it.
 export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>, copies?: Transfers) {
   const updated = new Map<string, Row>();
-  const pending = new Map<string, Source>();
+  const pending = new Map<string, Map<string, Source>>();
   // A missing destination never reaches applyTransfer. Abort if a planned
   // handoff disappeared while the source files were being copied.
   function finish() {
@@ -199,7 +199,13 @@ export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>, copies?
     read.onsuccess = () => {
       if (read.result)
         walkPages(read.result, (part) => {
-          if (part.pdfSource) pending.set(part.sourcePage, part.pdfSource);
+          if (!part.pdfSource) return;
+          let sources = pending.get(part.sourcePage);
+          if (!sources) {
+            sources = new Map();
+            pending.set(part.sourcePage, sources);
+          }
+          sources.set(part.pdfSource.digest, part.pdfSource);
         });
       if (--remaining) return;
       if (!pending.size) return finish();
@@ -214,13 +220,20 @@ export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>, copies?
         }
         let changed = false;
         walkPages(row, (part) => {
-          const source = pending.get(part.sourcePage);
-          if (!source || part.originals?.length) return;
-          if (!part.pdfSource) {
-            part.pdfSource = source;
-            changed = true;
+          const waiting = pending.get(part.sourcePage);
+          if (!waiting?.size) return;
+          if (part.pdfSource) {
+            waiting.delete(part.pdfSource.digest);
+            if (!waiting.size) pending.delete(part.sourcePage);
+            return;
           }
-          if (part.pdfSource.digest === source.digest) pending.delete(part.sourcePage);
+          if (part.originals?.length) return;
+          const next = waiting.values().next().value;
+          if (!next) return;
+          part.pdfSource = next;
+          changed = true;
+          waiting.delete(next.digest);
+          if (!waiting.size) pending.delete(part.sourcePage);
         });
         if (changed) {
           if (copies) {

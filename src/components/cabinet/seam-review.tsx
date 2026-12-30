@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { pieceBlob } from "@/lib/cabinet-store";
 import { previewSeam } from "@/lib/seam-review";
 import { Button } from "./button";
+import { dialogFocus } from "./dialog-focus";
 
 type Props = {
   pieces: { id: string }[];
@@ -21,7 +22,7 @@ export function SeamReview(props: Props) {
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/60" />
-        <Dialog.Content className="vs-window" onKeyDown={(event) => event.stopPropagation()}>
+        <Dialog.Content {...dialogFocus} className="vs-window" onKeyDown={(event) => event.stopPropagation()}>
           <Review {...props} />
         </Dialog.Content>
       </Dialog.Portal>

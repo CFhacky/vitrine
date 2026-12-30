@@ -138,7 +138,8 @@ async function run() {
       };
       const boundaries = [];
       const controls = (foreground ?? document).querySelectorAll(
-        "#search, #page-url, #from-chapter, #to-chapter, .vr-options select, " +
+        "#search, #page-url, #from-chapter, #to-chapter, .vr-options select, .ve-compare select, " +
+        'input[type="file"].border-muted, ' +
         ".vn-sheet textarea, .vn-sheet input:is([type=search], [type=text], :not([type])), " +
         ":is(.vs-window, .vm-window, .vl-picker) :is(input:not([type=checkbox]), select, textarea), " +
         "[role=dialog].bg-surface :is(input, select, textarea).bg-bg",
@@ -147,7 +148,7 @@ async function run() {
         if (!field.getClientRects().length || field.disabled) continue;
         const style = getComputedStyle(field);
         const panel = field.closest(
-          "#vt-import, .vn-sheet, .vr-options, .vs-window, .vm-window, .vl-dialog, " +
+          "#vt-import, .vn-sheet, .vr-options, .ve-compare, .vs-window, .vm-window, .vl-dialog, " +
           "[role=dialog].bg-surface, body",
         );
         const outside = solid(getComputedStyle(panel).backgroundColor);
@@ -417,7 +418,6 @@ async function run() {
     ));
     assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth), name + " overflows");
     if (name === "Series details") {
-      await p.evaluate(() => (document.body.style.fontSize = "1rem"));
       await dialog.getByLabel("Tags", { exact: true }).press("Tab");
       const notes = dialog.getByLabel("Series notes");
       for (const height of [240, 700]) {
@@ -432,7 +432,6 @@ async function run() {
             document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === field;
         }), "Series notes hidden behind the footer at 320 × " + height);
       }
-      await p.evaluate(() => document.body.style.removeProperty("font-size"));
       await p.setViewportSize({ width: 320, height: 240 });
     }
     const endItem = name === "Keys" ? last.locator("kbd").last() : undefined;

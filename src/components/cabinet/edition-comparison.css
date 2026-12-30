@@ -92,7 +92,7 @@
 }
 .ve-compare select {
   padding-inline: min(0.45rem, 6px);
-  border: 1px solid var(--color-line);
+  border: 1px solid var(--color-muted);
   background: var(--color-raised);
 }
 .ve-compare strong {

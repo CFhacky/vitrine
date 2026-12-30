@@ -340,7 +340,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  <PdfOriginals pages={cabinet.pieces} held={held}/>
  <Button disabled={busy} onClick={()=>void runBackup(backup)}>Download backup</Button>
  <label>Verify a trusted backup
- <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{
+ <input type="file" className="block max-w-full p-2 border border-muted bg-bg" accept=".vitrine" onChange={e=>{
  const file=e.target.files?.[0];if(!file)return;
  e.target.value="";
  void verifyFile(file);
@@ -351,7 +351,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    <p>Keep both files. Each update includes all current records and only the image data missing from this full backup. To restore, verify this full backup first, then select one update.</p>
    {cabinet.pieces.length > 0 && <Button tone="quiet" disabled={busy} onClick={() => void runBackup(options => backup(options,full))}>Download incremental backup</Button>}
    <label>Verify an incremental backup
-     <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine-delta" disabled={busy} onChange={e=>{
+     <input type="file" className="block max-w-full p-2 border border-muted bg-bg" accept=".vitrine-delta" disabled={busy} onChange={e=>{
        const file=e.target.files?.[0];
        e.target.value="";
        if(file) void verifyFile(file,full);

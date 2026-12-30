@@ -771,6 +771,19 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
     // before the write lock. guardReplacement rechecks ownership on commit.
     const originals = new Map(joined.flatMap(parent =>
       (parent.originals ?? []).map(original => [original.id, { original, parent }] as const)));
+    const retainedParentPdf = new Map<Piece, NonNullable<Piece["pdfSource"]>>();
+    for (const parent of joined) {
+      if (!parent.pdfSource) continue;
+      let owned = false;
+      for (const original of parent.originals ?? []) {
+        walkPages(original, (part) => {
+          if (part.sourcePage === parent.sourcePage && part.pdfSource?.digest === parent.pdfSource!.digest) {
+            owned = true;
+          }
+        });
+      }
+      if (!owned) retainedParentPdf.set(parent, parent.pdfSource);
+    }
     const split = [];
     for (let row of rows) {
       const current = originals.get(row.piece.id);
@@ -780,6 +793,12 @@ export async function restorePieces(rows: { piece: Piece; blob: Blob }[], remove
       if (attachments(original) !== attachments(row.piece)) {
         const { blob, ...piece } = original;
         row = await captureOriginal(piece, blob);
+      }
+      const parentPdf = retainedParentPdf.get(parent);
+      if (parentPdf && !row.piece.originals?.length && !row.piece.pdfSource && row.piece.sourcePage === parent.sourcePage) {
+        const blob = new Blob([await readPart(parentPdf.blob)], { type: parentPdf.blob.type });
+        row = { ...row, piece: { ...row.piece, pdfSource: { ...parentPdf, blob } } };
+        retainedParentPdf.delete(parent);
       }
       split.push(parent.originals?.[0] === original
         ? { ...row, piece: restoreTargets(row.piece, parent) }

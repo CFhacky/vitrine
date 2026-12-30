@@ -4,16 +4,16 @@ Development branch **codex/vitrine-collector-preview**, PR #1. Preserve main and
 
 ## Release readiness on 2026-12-30
 
-**Development preview. No 1.0 candidate yet.** Keep every test on disposable profiles. Keep WebKit experimental pending longer storage tests. Repeat the two-filesystem recovery drill with a physical removable drive. Repeat the synthetic old-client rollback with additional historical profiles. Extend the 192-image restore study to larger illustrated libraries. Test physical save dialogs and large removable drives when available. Recheck the GitHub branch head, any running job and local edits first.
+**Development preview / Windows-tested branch (`antigravity/vitrine-1-0`). No signed 1.0 release yet.** Keep every test on disposable profiles. Keep WebKit experimental pending longer storage tests. Repeat the two-filesystem recovery drill with a physical removable drive. Repeat the synthetic old-client rollback with additional historical profiles. Extend the 1,024-image Windows / 2,048-image Linux restore studies to larger illustrated libraries. Test physical save dialogs and large removable drives when available. Codex resumes review on January 5, 2027.
 
 | Area | Demonstrated in isolation | Still required |
 | --- | --- | --- |
-| 0.2 | Partial chapter recovery, drift rejection, journal and process-crash tests | Authorized multi-host source validation, physical disk loss and power failure |
-| 0.3–0.4 | Edition links, smart collections, responsive reader, keyboard controls | Physical touch devices, screen readers and wider migration samples |
-| 0.5 | Reversible layouts, original-preserving publishing, ZIP64, full and delta backups, Unicode extraction and ordered MuPDF CBZ readback | Larger illustrated workloads, removable media and additional independent readers |
-| 0.6 | Managed snapshots, watched folders, browser transfer, offline Linux Electron sessions, interrupted work and historical rollback drills | Same-machine shell comparison, full native integration, drives, durable background work, notifications, installer, upgrades and rollback on Windows |
-| 0.7 | Cancellable page and chapter OCR, English and optional French and Spanish files, PDF text, tag navigation, suggested visual matches | Licensed multilingual material, automatic region accuracy and sustained indexing |
-| 1.0 | Automated accessibility and privacy checks, synthetic restart and migration fixtures | Long WebKit storage runs, manual accessibility, real-device performance, clean installation and rollback, independent release review |
+| 0.2 | Partial chapter recovery, drift rejection, journal and process-crash tests; Windows Chrome recovery and clear-all staleness guards | Authorized multi-host source validation, physical disk loss and power failure |
+| 0.3–0.4 | Edition links, smart collections, responsive reader, keyboard controls, Windows Chrome `159` swipe/tap, appearance, focus and `axe` accessibility fixes | Physical touch devices, manual screen readers and wider migration samples |
+| 0.5 | Reversible layouts, original-preserving publishing, ZIP64 (`4.3 GB` write + Python `3.13.4` readback + browser pick), full/delta backups (`1,024`-image Windows restore), PDF retention fixes, Unicode extraction and ordered MuPDF CBZ readback | Larger illustrated workloads, removable media and additional independent readers (`unzip`/`pdftoppm` absent on this Windows host) |
+| 0.6 | Managed snapshots, watched folders, browser transfer, Windows NTFS tunneling/cleanup fixes, local two-volume NTFS recovery (`C:`/`I:`), historical rollback (`c2be466`), offline Linux Electron sessions | Physical removable drives, same-machine shell comparison, Electron binary on Windows (not installed here), durable background work, notifications, installer, upgrades and rollback on Windows |
+| 0.7 | Cancellable page and chapter OCR, PDF text, tag navigation, suggested visual matches, Windows Chrome chapter OCR and large-chapter search | Licensed multilingual material (`fra`/`spa` traineddata absent locally), automatic region accuracy and sustained indexing |
+| 1.0 | Automated accessibility (`axe` + border contrast + `1rem` scaling), privacy checks (host AdGuard Desktop noted), synthetic restart, migration and Windows 50–5,000 scan startup matrix | Long WebKit storage runs, manual accessibility, real-device performance, clean installation and rollback, `queue-restart.mjs:355` intermittent under-load diagnostic, `readThrough` prior-join alias policy, independent release review |
 
 ## Working preview
 
@@ -845,3 +845,41 @@ Continued on `antigravity/vitrine-1-0` (`I:\repos\vitrine-1-0`) from [d1890f6](h
 | scan | 5,000 | 2,646,699,500 | 304 ms | 1,390 ms | 1,702 ms | 75 ms | 77 ms | 9 | 686 |
 
 `1,000 compact` timed out during seeding on Windows Chrome (the `compact` harness skips the 50-template cache used by `scan` and calls `canvas.toBlob` `1,000` times synchronously); `5,000 compact` was not run after `1,000 compact` stalled. `restore-browser.mjs --profile=2048` is rejected by this branch's `<= 1024` assertion.
+
+### Accessibility, PDF retention, quarantine & final Windows gate · checkpoint 3 · 2026-12-30 UTC
+
+Continued on `antigravity/vitrine-1-0` (`I:\repos\vitrine-1-0`) from [76d5c5d](https://github.com/CFhacky/vitrine/commit/76d5c5d559ee53feeb9069914c84fe36a9ab0c05). Fetched `origin`: `origin/codex/vitrine-collector-preview` remained at `e52a3c05368fbab4110fd68e1c97dfd3b67e0029` (owner pause docs only).
+
+- **Accessibility & design fixes**:
+  - [edition-comparison.css](src/components/cabinet/edition-comparison.css): Raised `.ve-compare select` border from `--color-line` to `--color-muted` for WCAG 1.4.11 non-text contrast.
+  - [backup-panel.tsx](src/components/cabinet/backup-panel.tsx): Updated both `<input type="file">` controls from `border-line` to `border-muted bg-bg` for non-text contrast and opaque field background consistency.
+  - [styles.css](src/styles.css) and [reader.css](src/components/cabinet/reader.css): Replaced fixed `16px` body font-size with `1rem` and `.vr h2 small` `12px/1.2` with `.75rem/1.2` so root text scaling propagates cleanly.
+  - [seam-review.tsx](src/components/cabinet/seam-review.tsx): Spread `{...dialogFocus}` onto `<Dialog.Content className="vs-window">`.
+  - [accessibility-browser.mjs](scripts/accessibility-browser.mjs): Added `.ve-compare select` and `input[type="file"].border-muted` (plus `.ve-compare` panel selector) to field-boundary contrast checks and removed the temporary `document.body.style.fontSize = "1rem"` workaround.
+- **PDF retention & quarantine/restore fixes** (without weakening `addPiecesBatch` nested-shelf stale-tab rejection verified by `scripts/shelf-removal.mjs`):
+  - [pdf-retention.ts](src/lib/pdf-retention.ts) (`deleteAndRetain`): Keyed pending transfers by `sourcePage` → `digest` (`Map<string, Map<string, Source>>`) so two deleted pages sharing `sourcePage` with different PDF digests cannot overwrite each other, and checked surviving `part.pdfSource` before skipping non-leaf parents so an already-owned PDF is satisfied without duplicating onto children or aborting. Both `readonly` planning and `readwrite` commit passes in `removePieces` stay synchronized.
+  - [pdf-retention.test.ts](src/lib/pdf-retention.test.ts): Added 3 focused regression tests (distinct digests sharing `sourcePage`, surviving non-leaf parent PDF recognition, depth-2 nested stitched leaf transfer).
+  - [cabinet-store.ts](src/lib/cabinet-store.ts) (`restorePieces`): When splitting a stitched parent carrying a direct `parent.pdfSource` not already owned by its originals, attach a detached copy (via `readPart`, preserving damaged Undo bytes) to the first eligible leaf original matching `parent.sourcePage`.
+  - [app.tsx](src/components/cabinet/app.tsx): In `restoreQuarantined`, recursively remap missing nested `originals` `shelfId`s to `UNSORTED_ID` after `refreshForImport()` (top-level `shelfId` unchanged). In `blockAcrossSeries`, serialize hold + `removePieces` under `withImportAccess(..., true)` and detach held payloads via `captureOriginal`.
+- **Open design decision recorded for Jan 5 review**:
+  - [notebook-subjects.ts](src/lib/notebook-subjects.ts) (`readThrough`) still checks raw `seen.has(piece.id)` against only live visible IDs; left unchanged pending an explicit policy for prior-join alias projection vs. avoiding spoiler leaks onto unread siblings.
+- **Additional Windows Chrome `159.0.8154.113` suites passed**:
+  - `npm run test:reader`: PASS (`notebook --notes --read-later --progress`, `metadata`, `visual`, `search-unicode --stress`, `offline-book`, `offline-reader`, `offline-fit`).
+  - `notebook-browser.mjs --appearance --history-focus --cover-focus --page-slider --continuous`: PASS.
+  - `accessibility-browser.mjs`: PASS (all axe scans, border contrast incl. `input[type="file"].border-muted.bg-bg` and `.ve-compare select`, overflow and keyboard wrap checks).
+  - `accessibility-browser.mjs --pdf-retries`: PASS.
+  - `pdf-publish-browser.mjs`: PASS (`48` pages, `lazy`, `6,059 ms`, `inputBytes: 38,686,333`, `outputBytes: 8,654,941`, peak sampled `heapMiB: 7`, `backingMiB: 79`).
+  - `restore-browser.mjs --pdf-editions`: PASS.
+  - `stitch-browser.mjs`: PASS (incl. 3 edition backup transfers).
+  - `library-browser.mjs`: PASS (all 20 checks incl. print profiles, PDF batches/destinations, Studio presets, ZIP64 picker, 144-page clean restore).
+  - `ocr-browser.mjs --chapter`: PASS (`4` words, `minIoU: 0.9940`, `3,326 ms`).
+  - `text-search-browser.mjs --large-chapter`: PASS.
+  - Skipped optional local-tool suites (no downloads/installs): `ocr-languages.mjs` (no local `fra.traineddata`/`spa.traineddata`), `zip-readers.mjs` (`unzip` absent; PyMuPDF `1.28.0` present), `pdf-publish-browser.mjs --readers` (`pdftoppm` absent).
+- **Final Windows verification gate** (`I:\repos\vitrine-1-0`, Node `22.16.0`, Chrome `159.0.8154.113`):
+  - Scoped ESLint (7 modified JS/TS/TSX files) & `git diff --check`: exit `0` (zero errors/warnings).
+  - `npm run typecheck`: exit `0`.
+  - `npm test`: **`660/660` pass, `0` fail, `11` skipped** (`104.6s`, +3 new tests).
+  - `npm run build`: exit `0` (`1.39s` client, `552ms` SSR, `1.26s` Nitro).
+  - `npm run test:recovery`: PASS.
+  - `test:browser` scripts (19 total): **17/19 passed in one sequential pass** (`import-regression`, `library`, `book --native`, `notebook`, `audit`, `metadata`, `journal`, `versionchange`, `restore`, `shelf-removal`, `stitch`, `ocr`, `text-search`, `accessibility`, `visual`, `backup-snapshot`, `offline-book`); **`queue-browser.mjs`** hit the same intermittent `queue-restart.mjs:324/355` 15 s timeout (`refused("page ID is already in use")`) seen once in checkpoint 1 and then **passed `21/21` standalone** (`95s`) — recommend printing `window.vitrine.notices()` on timeout during Jan 5 follow-up; **`privacy-browser.mjs`** reported the same 6 host-installed AdGuard Desktop `http://local.adguard.org/` GETs (zero from Vitrine; test kept strict).
+- **Still open for physical hardware / release review (Codex Jan 5)**: Physical removable drives, physical touch handsets, manual screen readers, clean Windows installer/upgrades/rollback, Electron binary on Windows (not installed here), licensed multilingual OCR corpus, `unzip`/`pdftoppm` interoperability tools on Windows, `restore-browser --profile=2048` cap alignment, `queue-restart.mjs:355` timeout diagnostic, `readThrough` prior-join alias policy, long WebKit storage runs, and independent release review.
