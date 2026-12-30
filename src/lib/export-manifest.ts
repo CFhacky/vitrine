@@ -9,6 +9,7 @@ export type ManifestPage = {
   bytes: number;
   sha256: string;
   sourceUrl: string;
+  generated?: "front" | "back";
   derivative?: { clockwiseDegrees: number; crop?: Crop; originalSha256: string };
 };
 

@@ -1,38 +1,46 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { ArrowDown, ArrowUp, BookMarked, Check, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
-import { pieceObjectUrl } from "@/lib/cabinet-store";
+import { useMemo, useState } from "react";
+import { pieceObjectUrl, useCabinet } from "@/lib/cabinet-store";
+import { pageIndex } from "@/lib/page-targets";
 import type { Series } from "@/lib/library";
 import {
-  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, setPageOrder, STUDIO_KEY, type StudioChapter, type Volume,
+  addChapters, moveChapter, newVolume, readVolumes, resolveVolume, relinkVolumeChapter, setPageOrder, STUDIO_KEY, type StudioChapter, type Volume,
 } from "@/lib/studio";
 import { Button } from "./button";
+import { ExportHistory } from "./export-history";
+import { VolumeMatter } from "./volume-matter";
 import { VolumeReview } from "./volume-review";
 import { PrintSettings } from "./print-settings";
 import { ContactSheet } from "./contact-sheet";
 import "./studio.css";
 
-type Output = (chapters: StudioChapter[], title: string, print?: Volume["print"]) => void | Promise<void>;
+type Output = (chapters: StudioChapter[], title: string, print?: Volume["print"], matter?: Volume["matter"]) => void | Promise<void>;
 
 export function Studio({series, busy, onPdf, onSave}: {
   series: Series[];
   busy: boolean;
   onPdf: Output;
-  onSave: (chapters: StudioChapter[], title: string, includeAddresses: boolean) => void | Promise<void>;
+  onSave: (chapters: StudioChapter[], title: string, includeAddresses: boolean, matter?: Volume["matter"]) => void | Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const [includeAddresses, setIncludeAddresses] = useState(false);
   const [raw, setRaw] = useState<string | null>(null);
   const [projects, setProjects] = useState<Volume[]>([]);
-  const [project, setProject] = useState<Volume>(newVolume);
+  const [working, setProject] = useState<Volume>(newVolume);
   const [draft, setDraft] = useState(false);
   const [note, setNote] = useState("");
   const [filter, setFilter] = useState("");
   const [writable, setWritable] = useState(false);
-  const active = series.find(s => s.shelfId === project.shelfId);
+  const { pieces } = useCabinet();
+  const visibleId = useMemo(() => open ? pageIndex(pieces) : undefined, [open,pieces]);
+  const active = series.find(s => s.shelfId === working.shelfId);
+  const { rows, pages, missing, conflicts, chapters, updated: project, changes } =
+    resolveVolume(working, active, visibleId);
   const selected = new Set(project.items.map(i => i.key));
   const matching = active?.chapters.filter(ch => ch.label.toLowerCase().includes(filter.trim().toLowerCase())) ?? [];
-  const { rows, pages, missing, conflicts, chapters } = resolveVolume(project, active);
+  const front = Number(!!project.matter?.front.trim());
+  const extra = front + Number(!!project.matter?.back.trim());
   const ready = !!project.title.trim() && chapters.length > 0 && !busy;
 
   function load(next: Volume) {
@@ -97,8 +105,8 @@ export function Studio({series, busy, onPdf, onSave}: {
   function exportVolume(kind: "files" | "pdf") {
     if (!ready) return;
     setOpen(false);
-    if (kind === "pdf") void onPdf(chapters,project.title.trim(),project.print);
-    else void onSave(chapters,project.title.trim(),includeAddresses);
+    if (kind === "pdf") void onPdf(chapters,project.title.trim(),project.print,project.matter);
+    else void onSave(chapters,project.title.trim(),includeAddresses,project.matter);
   }
 
   return <Dialog.Root open={open} onOpenChange={show}>
@@ -159,9 +167,10 @@ export function Studio({series, busy, onPdf, onSave}: {
           <section>
             <div className="vs-line">
               <h3>Contents</h3>
-              <span>{rows.length} chapters · {pages} pages</span>
+              <span>{rows.length} chapters · {pages + extra} pages{extra > 0 && " (including text)"}</span>
             </div>
-            {missing > 0 && <p role="alert">Restore or remove {missing} missing chapters before export.</p>}
+            {changes > 0 && <p>Save volume to update {changes} chapter {changes === 1 ? "reference" : "references"} on this device.</p>}
+            {missing > 0 && <p role="alert">Check {missing} missing chapters. Restore, relink or remove them before export.</p>}
             {conflicts > 0 && <p role="alert">Pages changed. Review each flagged chapter in Pages before exporting.</p>}
             <ol className="vs-list" aria-label="Volume order">
               {!rows.length && <li>Add chapters to set the reading order.</li>}
@@ -170,7 +179,19 @@ export function Studio({series, busy, onPdf, onSave}: {
                 return <li className="vs-entry" key={item.key}>
                   {cover && <img src={cover} alt="" loading="lazy" style={{transform:"rotate(" + (chapter?.rotations?.get(chapter.pieces[0].id) ?? 0) + "deg)"}}/>}
                   <div><strong>{item.label}</strong>
-                    <small>{chapter ? "p. " + page + " · " + chapter.pieces.length + " pp." : source ? "Review order" : "Missing"}</small>
+                    <small>{chapter ? "p. " + ((page ?? 0) + front) + " · " + chapter.pieces.length + " pp." : source ? "Review order" : "Missing"}</small>
+                    {!source && active && <select value="" aria-label={"Relink " + item.label}
+                      onChange={event => {
+                        const to = active.chapters.find(candidate => candidate.key === event.target.value);
+                        if (to) edit(relinkVolumeChapter(project,index,to));
+                      }}>
+                      <option value="">Keep missing</option>
+                      {active.chapters.map((candidate,i) =>
+                        <option key={candidate.key} value={candidate.key}
+                          disabled={candidate.key !== item.key && selected.has(candidate.key)}>
+                          {i+1}. {candidate.label} · {candidate.pieces.length} pages
+                        </option>)}
+                    </select>}
                     {chapter && item.pageOrder && <small>{item.crops || item.rotations ? "Edited pages" : "Custom order"}</small>}
                   </div>
                   {source && <ContactSheet source={source} chapter={chapter}
@@ -197,7 +218,9 @@ export function Studio({series, busy, onPdf, onSave}: {
           <Button tone="quiet" disabled={!writable || !project.title.trim() || !rows.length} onClick={save}>Save volume</Button>
           {project.id && <button className="vs-delete" disabled={!writable} aria-label="Delete volume" onClick={forget}><Trash2 size={18}/></button>}
           <span/>
-          <VolumeReview chapters={chapters} print={project.print}/>
+          <VolumeMatter value={project.matter} apply={matter => edit({...project,matter})}/>
+          <ExportHistory/>
+          <VolumeReview chapters={chapters} print={project.print} pageOffset={front}/>
           <Button tone="quiet" disabled={!ready} onClick={()=>exportVolume("files")}>Save files</Button>
           <Button disabled={!ready} onClick={()=>exportVolume("pdf")}>Export PDF</Button>
         </footer>

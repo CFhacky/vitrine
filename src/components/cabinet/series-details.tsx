@@ -1,5 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import type { useSeriesMetadata } from "./use-series-metadata";
 import {
   BookOpen,
   ChevronDown,
@@ -9,69 +10,35 @@ import {
   X,
 } from "lucide-react";
 import type { Chapter, Series } from "@/lib/library";
+import { referenceFor } from "@/lib/chapter-reference";
 import {
   arcChapters,
   cleanMetadata,
-  decodeSeriesRecords,
   emptyMetadata,
-  saveSeriesRecord,
-  SERIES_METADATA_KEY,
   STATUSES,
   type SeriesMetadata,
-  type SeriesRecords,
   type StoryArc,
 } from "@/lib/series-metadata";
 import "./series-details.css";
 
-export { filterSeries } from "@/lib/series-metadata";
-
-export function useSeriesMetadata() {
-  const [records, setRecords] = useState<SeriesRecords>({});
-  const [error, setError] = useState("");
-  useEffect(() => {
-    function refresh() {
-      try {
-        setRecords(
-          decodeSeriesRecords(localStorage.getItem(SERIES_METADATA_KEY)),
-        );
-        setError("");
-      } catch {
-        setError(
-          "Series details could not be read. Check browser storage or restore a backup.",
-        );
-      }
-    }
-    refresh();
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === SERIES_METADATA_KEY) refresh();
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-  function save(
-    shelfId: string,
-    previous: SeriesMetadata | undefined,
-    draft: SeriesMetadata,
-  ) {
-    setRecords(saveSeriesRecord(localStorage, shelfId, previous, draft));
-  }
-  return { records, save, error };
-}
-
 type Props = {
   series: Series;
   metadata: ReturnType<typeof useSeriesMetadata>;
+  visibleId: (id: string) => string;
   onRead: (chapter: Chapter) => void;
+  onEdition: (shelfId: string) => void;
 };
 
 function ArcEditor({
   series,
   arc,
+  visibleId,
   onChange,
   remove,
 }: {
   series: Series;
   arc: StoryArc;
+  visibleId: (id: string) => string;
   onChange: (value: StoryArc) => void;
   remove: () => void;
 }) {
@@ -81,17 +48,23 @@ function ArcEditor({
   const visible = series.chapters.filter((ch) =>
     ch.label.toLowerCase().includes(search.trim().toLowerCase()),
   );
-  const selected = new Set(arc.chapters.map((ch) => ch.key));
-  const { missing, available } = arcChapters(arc, series);
+  const { missing, available, updated, changes } = arcChapters(
+    arc,
+    series,
+    visibleId,
+  );
+  const selected = new Set(available.map((ch) => ch.key));
+  const reserved = new Set(missing.map((ch) => ch.key));
   function choose(chapters: Chapter[], include: boolean) {
     const ids = new Set(selected);
     for (const ch of chapters) {
-      if (include) ids.add(ch.key);
+      if (include && !reserved.has(ch.key)) ids.add(ch.key);
       else ids.delete(ch.key);
     }
+    const existing = new Map(updated.map((ref) => [ref.key, ref]));
     const next = series.chapters
       .filter((ch) => ids.has(ch.key))
-      .map(({ key, label }) => ({ key, label }));
+      .map((ch) => existing.get(ch.key) ?? referenceFor(ch));
     onChange({ ...arc, chapters: [...next, ...missing] });
   }
   const options = series.chapters.map((ch, index) => (
@@ -163,6 +136,7 @@ function ArcEditor({
           <label key={ch.key}>
             <input
               type="checkbox"
+              disabled={reserved.has(ch.key)}
               checked={selected.has(ch.key)}
               onChange={(e) => choose([ch], e.target.checked)}
             />
@@ -171,22 +145,68 @@ function ArcEditor({
         ))}
         {!visible.length && <p>No chapters match.</p>}
       </div>
+      {changes > 0 && (
+        <button
+          type="button"
+          onClick={() => onChange({ ...arc, chapters: updated })}
+        >
+          Update saved references ({changes})
+        </button>
+      )}
       {missing.length > 0 && (
-        <p role="status">
-          Unavailable chapters retained:{" "}
-          {missing.map((ch) => ch.label).join(", ")}.{" "}
+        <div>
+          <p role="status">
+            Unavailable references stay in this arc. Choose a replacement only
+            after checking its chapter in the library.
+          </p>
+          {missing.map((ref) => (
+            <label key={ref.key}>
+              Relink {ref.label}
+              <select
+                aria-label={"Relink " + ref.label}
+                value=""
+                onChange={(event) => {
+                  const to = series.chapters.find(
+                    (ch) => ch.key === event.target.value,
+                  );
+                  if (!to) return;
+                  onChange({
+                    ...arc,
+                    chapters: updated.map((item) =>
+                      item === ref ? referenceFor(to) : item,
+                    ),
+                  });
+                }}
+              >
+                <option value="">Keep unavailable</option>
+                {series.chapters.map((candidate, index) => (
+                  <option
+                    key={candidate.key}
+                    value={candidate.key}
+                    disabled={
+                      selected.has(candidate.key) ||
+                      (reserved.has(candidate.key) && candidate.key !== ref.key)
+                    }
+                  >
+                    {index + 1}. {candidate.label} · {candidate.pieces.length}{" "}
+                    pages
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
           <button
             type="button"
             onClick={() =>
               onChange({
                 ...arc,
-                chapters: available.map(({ key, label }) => ({ key, label })),
+                chapters: updated.filter((item) => !missing.includes(item)),
               })
             }
           >
             Forget missing
           </button>
-        </p>
+        </div>
       )}
       <button type="button" className="vm-delete" onClick={remove}>
         <Trash2 size={15} />
@@ -196,8 +216,19 @@ function ArcEditor({
   );
 }
 
-export function SeriesDetails({ series, metadata, onRead }: Props) {
+export function SeriesDetails({
+  series,
+  metadata,
+  onRead,
+  onEdition,
+  visibleId,
+}: Props) {
   const saved = metadata.records[series.shelfId];
+  const { primary, linked, families } = metadata.editions;
+  const siblings = families.get(saved?.editionOf ?? series.shelfId) ?? [];
+  const unavailable =
+    saved?.editionOf &&
+    !siblings.some((book) => book.shelfId === saved.editionOf);
   const [open, setOpen] = useState(false);
   const [baseline, setBaseline] = useState<SeriesMetadata>();
   const [draft, setDraft] = useState<SeriesMetadata>(emptyMetadata);
@@ -270,6 +301,8 @@ export function SeriesDetails({ series, metadata, onRead }: Props) {
       <div className="vm-flex">
         <div className="vm-byline">
           {saved?.alternateTitle && <i>{saved.alternateTitle}</i>}
+          {saved?.edition && <strong>{saved.edition}</strong>}
+          {unavailable && <span>Primary edition unavailable</span>}
           {byline && <span>{byline}</span>}
           {saved?.status && <strong>{saved.status}</strong>}
           {saved?.tags.map((tag) => (
@@ -330,6 +363,51 @@ export function SeriesDetails({ series, metadata, onRead }: Props) {
                         }
                       />
                     </label>
+                    <div className="vm-pair">
+                      <label>
+                        Edition label
+                        <input
+                          placeholder="English hardcover"
+                          value={draft.edition ?? ""}
+                          onChange={(e) => edit({ edition: e.target.value })}
+                        />
+                      </label>
+                      <label>
+                        Alternate edition of
+                        <select
+                          aria-label="Alternate edition of"
+                          disabled={linked.has(series.shelfId)}
+                          value={draft.editionOf ?? ""}
+                          onChange={(e) =>
+                            edit({ editionOf: e.target.value || undefined })
+                          }
+                        >
+                          <option value="">Independent or primary</option>
+                          {unavailable && (
+                            <option value={saved.editionOf}>
+                              Unavailable primary
+                            </option>
+                          )}
+                          {open &&
+                            primary
+                              .filter((book) => book.shelfId !== series.shelfId)
+                              .map((book) => (
+                                <option key={book.shelfId} value={book.shelfId}>
+                                  {book.name}
+                                  {metadata.records[book.shelfId]?.edition
+                                    ? " · " +
+                                      metadata.records[book.shelfId].edition
+                                    : ""}
+                                </option>
+                              ))}
+                        </select>
+                      </label>
+                    </div>
+                    <p>
+                      {linked.has(series.shelfId)
+                        ? "Other editions link here. Unlink those editions first to change the primary."
+                        : "Keep pages and reading progress separate. Search with edition:hardcover or your own label."}
+                    </p>
                     <div className="vm-pair">
                       <label>
                         Author
@@ -415,6 +493,7 @@ export function SeriesDetails({ series, metadata, onRead }: Props) {
                     {editing && (
                       <ArcEditor
                         key={editing.id}
+                        visibleId={visibleId}
                         series={series}
                         arc={editing}
                         remove={() => remove(editing)}
@@ -454,6 +533,26 @@ export function SeriesDetails({ series, metadata, onRead }: Props) {
           </Dialog.Portal>
         </Dialog.Root>
       </div>
+      {siblings.length > 1 && (
+        <nav className="vm-editions" aria-label="Other editions">
+          <span>Other editions</span>
+          {siblings
+            .filter((book) => book.shelfId !== series.shelfId)
+            .map((book) => {
+              const label = metadata.records[book.shelfId]?.edition;
+              return (
+                <button
+                  type="button"
+                  key={book.shelfId}
+                  onClick={() => onEdition(book.shelfId)}
+                >
+                  {book.name}
+                  {label && " · " + label}
+                </button>
+              );
+            })}
+        </nav>
+      )}
       {saved?.notes && (
         <details>
           <summary>Series notes</summary>
@@ -463,7 +562,7 @@ export function SeriesDetails({ series, metadata, onRead }: Props) {
       {!!saved?.arcs.length && (
         <div className="vm-links">
           {saved.arcs.map((arc) => {
-            const { available, missing } = arcChapters(arc, series);
+            const { available, missing } = arcChapters(arc, series, visibleId);
             return (
               <details key={arc.id}>
                 <summary>

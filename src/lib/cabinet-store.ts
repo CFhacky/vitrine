@@ -30,6 +30,7 @@ export type Piece = {
   bytes: number;
   order: number;
   sourceDigest?: string;
+  pdfSource?: { blob: Blob; name: string; digest: string };
   imageRevision?: string;
   imageHistory?: SavedImage[];
   originals?: StoredPiece[];
@@ -324,6 +325,7 @@ export async function addPiecesBatch(inputs: PieceInput[], replacedIds: string[]
       id: crypto.randomUUID(),
       shelfId,
       sourceDigest: input.sourceDigest,
+      ...(input.pdfSource && {pdfSource:input.pdfSource}),
       imageRevision: input.imageRevision,
       imageHistory: input.imageHistory,
       originals: input.originals,

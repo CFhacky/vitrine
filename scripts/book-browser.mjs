@@ -63,18 +63,11 @@ try {
       const url = new URL(route.request().url());
       if (
         url.origin !== origin ||
-        !(
-          url.pathname === "/" ||
-          /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname)
-        )
+        !(url.pathname === "/" || /^\/assets\/[A-Za-z0-9._-]+$/.test(url.pathname))
       )
         return route.abort();
       return route.fulfill({
-        path: join(
-          dir,
-          "dist",
-          url.pathname === "/" ? "index.html" : url.pathname,
-        ),
+        path: join(dir, "dist", url.pathname === "/" ? "index.html" : url.pathname),
       });
     });
     await page.goto(origin);
@@ -84,8 +77,7 @@ try {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       "base64",
     );
-    for (const item of ["10", "2", "1"])
-      zip.file("0001-Chapter-012.5/" + item + ".png", bytes);
+    for (const item of ["10", "2", "1"]) zip.file("0001-Chapter-012.5/" + item + ".png", bytes);
     zip.file(
       "0001-Chapter-012.5/ComicInfo.xml",
       "<ComicInfo><Series>Proof &amp; Ink</Series></ComicInfo>",
@@ -105,10 +97,7 @@ try {
     await page.reload();
     await page.locator(".vt-volume").first().click();
     await page.locator(".vt-chapter").first().waitFor();
-    assert.match(
-      await page.locator(".vt-chapter").first().innerText(),
-      /Chapter 12\.5/,
-    );
+    assert.match(await page.locator(".vt-chapter").first().innerText(), /Chapter 12\.5/);
     const rows = await page.evaluate(async () => {
       const db = await new Promise((resolve) => {
         const r = indexedDB.open("vitrine");
@@ -121,18 +110,12 @@ try {
       return Promise.all(
         rows
           .sort((a, b) => a.order - b.order)
-          .map(async (p) => [
-            p.notes,
-            Array.from(new Uint8Array(await p.blob.arrayBuffer())),
-          ]),
+          .map(async (p) => [p.notes, Array.from(new Uint8Array(await p.blob.arrayBuffer()))]),
       );
     });
     assert.deepEqual(
       rows,
-      ["1", "2", "10"].map((n) => [
-        "0001-Chapter-012.5/" + n + ".png",
-        Array.from(bytes),
-      ]),
+      ["1", "2", "10"].map((n) => ["0001-Chapter-012.5/" + n + ".png", Array.from(bytes)]),
     );
     assert.deepEqual(errors, []);
     console.log(
@@ -171,14 +154,12 @@ try {
     for (const label of ["Chapter 10", "Chapter 2"]) {
       const destination = join(shelfDir, label);
       await mkdir(destination, { recursive: true });
-      for (const n of [10, 1, 2])
-        await writeFile(join(destination, n + ".png"), bytes);
+      for (const n of [10, 1, 2]) await writeFile(join(destination, n + ".png"), bytes);
     }
     await writeFile(join(shelfDir, "notes.txt"), "ignored");
     const button = (name) => page.getByRole("button", { name, exact: true });
     const selectFolder = async (directory = shelfDir) => {
-      if (!(await button("Folder").isVisible()))
-        await button("Add titles").click();
+      if (!(await button("Folder").isVisible())) await button("Add titles").click();
       const [dialog] = await Promise.all([
         page.waitForEvent("filechooser"),
         button("Folder").click(),
@@ -198,18 +179,12 @@ try {
         .evaluateAll((nodes) => nodes.map((n) => n.value)),
       ["Chapter 2", "Chapter 10"],
     );
-    assert.match(
-      await page.getByRole("dialog").innerText(),
-      /1 files? ignored/,
-    );
+    assert.match(await page.getByRole("dialog").innerText(), /1 files? ignored/);
     await page.setViewportSize({ width: 320, height: 720 });
     await button("Preview Stories/Chapter 2").click();
     const preview = page.getByRole("dialog");
     await preview.getByAltText("Preview of 1.png").waitFor();
-    assert.equal(
-      await preview.evaluate((e) => e.scrollWidth <= e.clientWidth),
-      true,
-    );
+    assert.equal(await preview.evaluate((e) => e.scrollWidth <= e.clientWidth), true);
     await preview.getByLabel("Page order").selectOption("2");
     await preview.getByAltText("Preview of 10.png").waitFor();
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -221,23 +196,18 @@ try {
     await button("Done").click();
     await page.reload();
     await page.locator(".vt-volume").filter({ hasText: "Stories" }).click();
-    assert.deepEqual(
-      await page.locator(".vt-chapter .truncate").allTextContents(),
-      ["Chapter 2", "Chapter 10"],
-    );
+    assert.deepEqual(await page.locator(".vt-chapter .truncate").allTextContents(), [
+      "Chapter 2",
+      "Chapter 10",
+    ]);
     const first = await bookRows();
     assert.deepEqual(
       first.map((row) => row.name),
-      [2, 10].flatMap((ch) =>
-        [1, 2, 10].map((n) => "Stories/Chapter " + ch + "/" + n + ".png"),
-      ),
+      [2, 10].flatMap((ch) => [1, 2, 10].map((n) => "Stories/Chapter " + ch + "/" + n + ".png")),
     );
     for (const row of first) {
       assert.deepEqual(row.bytes, Array.from(bytes));
-      assert.equal(
-        row.digest,
-        createHash("sha256").update(bytes).digest("hex"),
-      );
+      assert.equal(row.digest, createHash("sha256").update(bytes).digest("hex"));
     }
     await selectFolder();
     await button("Import selected").click();
@@ -262,24 +232,18 @@ try {
     }
     await selectFolder(multi);
     const names = page.getByLabel("Series name");
-    assert.deepEqual(
-      await names.evaluateAll((inputs) => inputs.map((i) => i.value)),
-      ["Saga 2", "Saga 10"],
-    );
+    assert.deepEqual(await names.evaluateAll((inputs) => inputs.map((i) => i.value)), [
+      "Saga 2",
+      "Saga 10",
+    ]);
     await names.first().fill("The Selected Saga");
     await page.getByRole("checkbox", { name: /Saga 10/ }).uncheck();
     await button("Import selected").click();
     await page.getByText(/1 page added/).waitFor();
     await button("Done").click();
     await page.reload();
-    await page
-      .locator(".vt-volume")
-      .filter({ hasText: "The Selected Saga" })
-      .waitFor();
-    assert.equal(
-      await page.locator(".vt-volume").filter({ hasText: "Saga 10" }).count(),
-      0,
-    );
+    await page.locator(".vt-volume").filter({ hasText: "The Selected Saga" }).waitFor();
+    assert.equal(await page.locator(".vt-volume").filter({ hasText: "Saga 10" }).count(), 0);
     assert.equal((await bookRows()).length, 7);
     console.log(
       "PASS mobile file preview, natural series order, edited title and selective import.",
@@ -287,6 +251,98 @@ try {
     assert.deepEqual(errors, []);
     console.log(
       "PASS folder picker, chapter and page ordering, cancellation, byte-for-byte reload, duplicate reimport and invalid file rejection.",
+    );
+    const { PDFDocument, rgb } = await import("pdf-lib");
+    const pdf = await PDFDocument.create();
+    for (const [w, h, color] of [
+      [160, 240, rgb(1, 0, 0)],
+      [300, 120, rgb(0, 0, 1)],
+    ]) {
+      const sheet = pdf.addPage([w, h]);
+      sheet.drawRectangle({ x: 0, y: 0, width: w, height: h, color });
+    }
+    const book = {
+      name: "Mineral Chapter 7.pdf",
+      mimeType: "application/pdf",
+      buffer: Buffer.from(await pdf.save()),
+    };
+    const imported = async () =>
+      page.evaluate(async () => {
+        const request = indexedDB.open("vitrine");
+        const db = await new Promise((resolve) => {
+          request.onsuccess = () => resolve(request.result);
+        });
+        const q = db.transaction("pieces").objectStore("pieces").getAll();
+        const all = await new Promise((resolve) => {
+          q.onsuccess = () => resolve(q.result);
+        });
+        db.close();
+        return Promise.all(
+          all
+            .filter((row) => row.tags.includes("PDF render"))
+            .sort((a, b) => a.order - b.order)
+            .map(async (row) => {
+              const image = await createImageBitmap(row.blob);
+              const ctx = new OffscreenCanvas(1, 1).getContext("2d");
+              ctx.drawImage(image, 0, 0);
+              image.close();
+              return [
+                row.width,
+                row.height,
+                ...ctx.getImageData(0, 0, 1, 1).data,
+                row.pdfSource?.digest ?? null,
+              ];
+            }),
+        );
+      });
+    await page.setViewportSize({ width: 1280, height: 844 });
+    await input.setInputFiles(book);
+    await page
+      .getByText(/2 pages saved/)
+      .first()
+      .waitFor();
+    await page.reload();
+    await button("Cabinet backup").click();
+    await page.getByText("Original PDFs (1)").click();
+    const [pdfDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      button("Save original PDF").click(),
+    ]);
+    const { readFile } = await import("node:fs/promises");
+    assert.deepEqual(await readFile(await pdfDownload.path()), book.buffer);
+    await button("Close").click();
+    await input.setInputFiles(book);
+    await page
+      .getByText(/2 skipped/)
+      .first()
+      .waitFor();
+    await input.setInputFiles({ ...book, buffer: Buffer.from("invalid") });
+    await page
+      .getByText(/Invalid PDF header/)
+      .first()
+      .waitFor();
+    const long = await PDFDocument.create();
+    for (let n = 0; n < 301; n++) long.addPage([400, 600]);
+    await input.setInputFiles({ ...book, buffer: Buffer.from(await long.save()) });
+    await page
+      .getByText(/1–300 pages/)
+      .first()
+      .waitFor();
+    long.removePage(300);
+    await input.setInputFiles({ ...book, buffer: Buffer.from(await long.save()) });
+    await page
+      .getByText(/Rendering PDF page/)
+      .first()
+      .waitFor();
+    await button("Stop").click();
+    await page.getByText("PDF import cancelled").first().waitFor();
+    assert.deepEqual(await imported(), [
+      [320, 480, 255, 0, 0, 255, createHash("sha256").update(book.buffer).digest("hex")],
+      [600, 240, 0, 0, 255, 255, null],
+    ]);
+    assert.deepEqual(errors, []);
+    console.log(
+      "PASS offline PDF import, rendered pixels, dimensions, duplicate rejection, bad header and original PDF byte readback after reload.",
     );
   }
 } finally {

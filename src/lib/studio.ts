@@ -1,6 +1,8 @@
+import { validMatter, type Matter } from "./volume-matter.ts";
 import { isPrintPreset, type PrintPreset } from "./print-layout.ts";
 import { outputSize, validCrop, type Crop, type Rotation } from "./page-rotation.ts";
 import type { Chapter, Series } from "./library.ts";
+import { referenceFor, resolveChapterReferences, validReference, type ChapterReference } from "./chapter-reference.ts";
 
 export const STUDIO_KEY = "vitrine-studio-v1";
 export type StudioChapter = Chapter & { rotations?: Map<string, Rotation>; crops?: Map<string, Crop> };
@@ -9,7 +11,8 @@ export type Volume = {
   title: string;
   shelfId: string;
   print?: PrintPreset;
-  items: { key: string; label: string; pageOrder?: string[]; rotations?: [string, Rotation][]; crops?: [string, Crop][] }[];
+  items: (ChapterReference & { pageOrder?: string[]; rotations?: [string, Rotation][]; crops?: [string, Crop][] })[];
+  matter?: Matter;
 };
 
 // Save placement references, never image data. Repaired pages flow into subsequent exports.
@@ -26,8 +29,9 @@ export function readVolumes(raw: string | null): Volume[] {
       !p || typeof p.id !== "string" || !p.id || typeof p.title !== "string" ||
       typeof p.shelfId !== "string" || !Array.isArray(p.items) ||
       (p.print !== undefined && !isPrintPreset(p.print)) ||
+      (p.matter !== undefined && !validMatter(p.matter)) ||
       p.items.some((item: Volume["items"][number]) =>
-        !item || typeof item.key !== "string" || typeof item.label !== "string" ||
+        !item || typeof item.key !== "string" || typeof item.label !== "string" || !validReference(item) ||
         (item.pageOrder !== undefined && !validOrder(item.pageOrder)) ||
         (item.rotations !== undefined && !validRotations(item.pageOrder, item.rotations)) ||
         (item.crops !== undefined && !validCrops(item.pageOrder, item.crops))) ||
@@ -42,8 +46,8 @@ export function addChapters(volume: Volume, chapters: Chapter[]): Volume {
   const used = new Set(volume.items.map(i => i.key));
   const items = [...volume.items];
   for (const ch of chapters) {
-    if (volume.shelfId !== ch.shelfId || used.has(ch.key)) continue;
-    items.push({ key: ch.key, label: ch.label });
+    if (volume.shelfId !== ch.shelfId || !ch.pieces.length || used.has(ch.key)) continue;
+    items.push(referenceFor(ch));
     used.add(ch.key);
   }
   return { ...volume, items };
@@ -130,15 +134,34 @@ export function setPageOrder(volume: Volume, chapter: Chapter, order: string[], 
   };
 }
 
-export function resolveVolume(volume: Volume, series?: Series) {
-  const lookup = new Map(series?.chapters.map(c => [c.key,c]));
+export function relinkVolumeChapter(volume: Volume, index: number, chapter: Chapter): Volume {
+  const old = volume.items[index];
+  if (!old || chapter.shelfId !== volume.shelfId || !chapter.pieces.length ||
+      volume.items.some((item, i) => i !== index && item.key === chapter.key)) {
+    throw Error("Choose an unused chapter from this series.");
+  }
+  const items = [...volume.items];
+  // Keep every custom edit. Existing order checks block publication when
+  // the selected chapter does not contain exactly the edited inventory.
+  items[index] = { ...old, ...referenceFor(chapter) };
+  return { ...volume, items };
+}
+
+export function resolveVolume(volume: Volume, series?: Series, visibleId?: (id: string) => string) {
+  const resolved = series ? resolveChapterReferences(volume.items, series, visibleId) : [];
+  let changes = 0;
   let pages = 0;
   let conflicts = 0;
   const ordered: StudioChapter[] = [];
-  const rows = volume.items.map(item => {
-    const source = lookup.get(item.key);
+  const rows = volume.items.map((saved,index) => {
+    const source = resolved[index];
     if (!source?.pieces.length || source.shelfId !== volume.shelfId)
-      return { item, source: null, chapter: null, page: null };
+      return { item: saved, source: null, chapter: null, page: null };
+    let item = saved;
+    if (!saved.anchor || source.key !== saved.key || source.label !== saved.label) {
+      item = { ...saved, ...referenceFor(source), anchor: saved.anchor ?? source.pieces[0].id };
+      changes++;
+    }
     const page = pages + 1;
     pages += source.pieces.length;
     const chapter = orderPages(source, item.pageOrder, item.rotations, item.crops);
@@ -147,5 +170,6 @@ export function resolveVolume(volume: Volume, series?: Series) {
     return { item, source, chapter, page };
   });
   const missing = rows.length - ordered.length - conflicts;
-  return { rows, pages, missing, conflicts, chapters: missing || conflicts ? [] : ordered };
+  const updated = changes ? { ...volume, items: rows.map(row => row.item) } : volume;
+  return { rows, pages, missing, conflicts, changes, updated, chapters: missing || conflicts ? [] : ordered };
 }

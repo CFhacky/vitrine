@@ -37,6 +37,9 @@ function invalidPage(value: unknown, seen = new Set<object>(), depth = 0): strin
   if (value.order !== undefined && !numeric(value.order)) return "order";
   if (value.tags !== undefined && (!Array.isArray(value.tags) || value.tags.some(t => typeof t !== "string"))) return "tags";
   if (!(value.blob instanceof Blob)) return "image blob";
+  const pdf = value.pdfSource;
+  if (pdf !== undefined && (!object(pdf) || !(pdf.blob instanceof Blob) || !pdf.blob.size ||
+      !text(pdf.name) || !text(pdf.digest) || !/^[a-f0-9]{64}$/.test(pdf.digest))) return "PDF source";
   if (value.joinedIds !== undefined && (!Array.isArray(value.joinedIds) || value.joinedIds.some(id => !text(id)))) return "joined page IDs";
   if (value.relinkedIds !== undefined && (!Array.isArray(value.relinkedIds) || value.relinkedIds.some(id => !text(id)))) return "relinked page IDs";
   if (value.originals !== undefined && (!Array.isArray(value.originals) ||

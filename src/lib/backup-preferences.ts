@@ -1,3 +1,4 @@
+import { EXPORT_HISTORY_KEY, readExports } from "./export-history.ts";
 import { validReadingList } from "./read-later.ts";
 import { validReaderTrim } from "./reader-trim.ts";
 import { NOTEBOOK_KEY, readNotes } from "./notebook.ts";
@@ -67,6 +68,9 @@ function blocked(value: unknown) {
 
 function validate(key: string, raw: string) {
   switch (key) {
+    case EXPORT_HISTORY_KEY:
+      readExports(raw);
+      return true;
     case NOTEBOOK_KEY:
       readNotes({ getItem: () => raw });
       return true;

@@ -126,6 +126,7 @@ try {
           shelves,
           pages,
           studio: localStorage.getItem("vitrine-studio-v1"),
+          exports: JSON.parse(localStorage.getItem("vitrine-export-history-v1") ?? "[]"),
           notes: localStorage.getItem("vitrine-notebook-v1"),
           cover: localStorage.getItem("vitrine-covers"),
           theme: localStorage.getItem("vitrine-theme"),
@@ -339,8 +340,10 @@ try {
       return file.text();
     }), "existing");
     assert.deepEqual((await snapshot(p)).progress, beforeStudio.progress);
+    assert.deepEqual((await snapshot(p)).exports, []);
     await stream.click();
     await p.getByText(/Wrote ZIP64/).waitFor();
+    await p.waitForFunction(() => localStorage.getItem("vitrine-export-history-v1"));
     const bytes = Buffer.from(await p.evaluate(async () => {
       const root = await navigator.storage.getDirectory();
       const file = await (await root.getFileHandle("volume.zip")).getFile();
@@ -371,6 +374,7 @@ try {
     const current = await snapshot(p);
     assert.deepEqual(current.progress.exported.slice().sort(), ids.slice().sort());
     assert.deepEqual(current.pages, beforeStudio.pages);
+    assert.deepEqual(current.exports.map(row=>[row.format,row.outcome]), [["ZIP64","written"]]);
     console.log("PASS ZIP64 picker and mid-write cancellation, failed write abort, OPFS readback, CRC and 12 ordered SHA-256 digests.");
     // Keep the original cancelled-save regression independent of this
     // completed export. Reload to drop picker stubs and cached progress.
@@ -445,6 +449,13 @@ try {
   await button(p, "Page 6, original 6, rotated 90 degrees, cropped").waitFor();
   await p.setViewportSize({width:1280,height:844});
   await button(p, "Apply order").click();
+  await button(p, "Front and back").click();
+  await p.getByLabel(/Front page text/).fill("Volume Zero\nÉdition illustrée");
+  await p.getByLabel("front page preview").waitFor();
+  await p.getByLabel(/Back page text/).fill("Printed locally");
+  await p.getByLabel("back page preview").waitFor();
+  await button(p, "Apply text pages").click();
+  await p.getByText("2 chapters · 14 pages (including text)").waitFor();
   await button(p, "Save volume").click();
   await p.getByLabel(/Include web addresses/).check();
   await button(p, "Save files").click();
@@ -463,6 +474,18 @@ try {
   assert.ok(!(await p.getByLabel(/Include web addresses/).isChecked()));
   await button(p, "Close Studio").click();
   console.log("PASS source addresses omitted by default and one-export opt-in strips query and fragment.");
+  const matterPages = rotationManifest.chapters.flatMap(ch=>ch.pages);
+  assert.equal(matterPages.length,14);
+  assert.equal(matterPages[0].generated,"front");
+  assert.equal(matterPages[13].generated,"back");
+  assert.notEqual(matterPages[0].sha256, matterPages[13].sha256);
+  for (const textPage of [matterPages[0],matterPages[13]]) {
+    const png = await rotationZip.file(textPage.file).async("nodebuffer");
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1600,2400]);
+    assert.equal(createHash("sha256").update(png).digest("hex"), textPage.sha256);
+    assert.equal(textPage.sourceUrl,"");
+  }
+  assert.equal(matterPages[1].sha256, expected[0]);
   const derivative = rotationManifest.chapters[1].pages[5];
   assert.deepEqual(derivative.derivative, {
     crop:{width:246,height:360,left:0,top:0,bottom:20,right:6},
@@ -508,6 +531,8 @@ try {
   assert.match(state.notes,/Panel composition/);
   assert.match(state.studio,/Volume Zero/);
   assert.deepEqual(state.progress.exported, []);
+  assert.deepEqual(state.exports.map(row=>[row.format,row.outcome]),
+    [["CBZ","requested"], ["CBZ","requested"], ["ZIP64","written"]]);
   assert.equal(state.progress.history[0], "1-1-3");
   assert.equal(JSON.parse(state.cover).s1, "1-1-3");
   console.log(
@@ -560,6 +585,7 @@ try {
   assert.doesNotMatch(reportText, /example.org|Volume Zero|Ash & Iron|[a-f0-9]{64}/i);
   const report = JSON.parse(reportText);
   assert.equal(report.minimumPpi, 200);
+  assert.equal(report.rows[0].page, 2);
   assert.equal(report.rows[0].width, 243);
   assert.equal(report.rows[11].rotation, 90);
   assert.equal(report.rows[11].width, 340);
@@ -571,17 +597,23 @@ try {
   assert.equal(await restored.getByLabel("Orientation").inputValue(), "landscape");
   assert.equal(await restored.getByLabel("Minimum margin").inputValue(), "15");
   const printed = await readStudioPdf();
-  assert.equal(printed.getPageCount(), 12);
+  assert.equal(printed.getPageCount(), 14);
   for (const sheet of printed.getPages())
     assert.deepEqual(sheet.getSize(), { width: 792, height: 612 });
-  console.log("PASS Studio Letter landscape preset restored with 15 mm margin and 12 physical sheets.");
+  console.log("PASS Studio Letter landscape preset restored with 15 mm margin and 14 physical sheets.");
   await button(restored, "Studio").click();
   await restored.getByLabel("PDF paper").selectOption("image");
   await button(restored, "Save volume").click();
   const doc = await readStudioPdf();
   assert.deepEqual(doc.getPages().map(page => page.getWidth()),
-    [243,241,242,244,245,246,241,242,243,244,245,340]);
-  assert.equal(doc.getPage(11).getHeight(), 240);
+    [1600,243,241,242,244,245,246,241,242,243,244,245,340,1600]);
+  assert.equal(doc.getPage(12).getHeight(), 240);
+  const {PDFName,PDFDict,PDFArray} = await import("pdf-lib");
+  const outlines = doc.catalog.lookup(PDFName.of("Outlines"),PDFDict);
+  const firstChapter = outlines.lookup(PDFName.of("First"),PDFDict);
+  assert.equal(firstChapter.lookup(PDFName.of("Dest"),PDFArray).get(0), doc.getPage(1).ref);
+  assert.equal(firstChapter.lookup(PDFName.of("Next"),PDFDict).lookup(PDFName.of("Dest"),PDFArray).get(0), doc.getPage(7).ref);
+  console.log("PASS front and back PNG readback, 14-page restored PDF and shifted outline destinations.");
   console.log("PASS mobile contact sheet, undo, cancel, saved placements, CBZ byte order, fresh restore and PDF page order.");
   // Change just one placement in a test copy. Never silently omit the
   // new page or publish the custom sequence against the wrong inventory.
@@ -599,6 +631,17 @@ try {
   assert.ok(await button(restored, "Export PDF").isEnabled());
   await button(restored, "Save volume").click();
   assert.equal(JSON.parse((await snapshot(restored)).studio)[0].items[0].pageOrder, undefined);
+  await button(restored, "Export history").click();
+  const history = restored.getByRole("list", {name:"Recent exports"});
+  await history.getByText(/PDF.*Download requested/).first().waitFor();
+  assert.equal(await history.getByRole("listitem").count(), 5);
+  assert.equal(await history.getByText(/Direct write completed/).count(), 1);
+  restored.once("dialog", dialog => dialog.accept());
+  await button(restored, "Clear history").click();
+  await restored.getByText("No exports recorded.").waitFor();
+  assert.deepEqual((await snapshot(restored)).pages, state.pages);
+  await button(restored, "Close history").click();
+  console.log("PASS output history distinguishes ZIP64 completion from browser requests, skips failures, restores and clears.");
   await button(restored, "Close Studio").click();
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();

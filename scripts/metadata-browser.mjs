@@ -194,6 +194,8 @@ try {
     );
   };
   await field("Alternate title").fill("Ironblade");
+  await field("Edition label").fill("Colour hardcover");
+  await field("Alternate edition of").selectOption("s2");
   await field("Author").fill("Lucia Alvarez");
   await field("Artist").fill("Indigo Chen");
   await field("Tags").fill("Swordplay, #Drama, swordplay");
@@ -227,6 +229,7 @@ try {
   const search = p.locator("#search");
   for (const term of [
     "title:ironblade",
+    "edition:hardcover",
     "author:lucia",
     "artist:chen",
     "#Drama",
@@ -295,10 +298,89 @@ try {
     await restored.locator(".vt-chapter .truncate").allTextContents(),
     ["Chapter 2", "Chapter 4"],
   );
+  const family = restored.getByRole("navigation",{name:"Other editions"});
+  await button(family,"The Blue Orchard").click();
+  assert.equal(await restored.locator(".vt-chapter").count(),8);
+  await button(restored,"Series details").click();
+  assert.equal(await restored.getByLabel("Alternate edition of").isDisabled(),true);
+  await button(restored,"Cancel").click();
+  await button(family,"Ash & Iron · Colour hardcover").click();
+  assert.equal(await restored.locator(".vt-chapter").count(),8);
+  await button(restored,"Series details").click();
+  await restored.getByLabel("Alternate edition of").selectOption("");
+  await button(restored,"Save details").click();
+  await restored.getByRole("dialog").waitFor({state:"hidden"});
+  assert.equal(await family.count(),0);
+  assert.equal(await restored.locator(".vt-chapter").count(),8);
   assert.deepEqual(errors, []);
   console.log(
-    "PASS series metadata and arc membership restored to a clean profile through a downloaded backup.",
+    "PASS series metadata, edition search, separate shelves, arc membership, restored links and safe unlink.",
   );
+  const current = JSON.parse(await preferences(restored));
+  const originalRefs = current.s1.arcs[0].chapters;
+  assert.deepEqual(originalRefs.map(ch=>ch.referenceVersion), [2,2]);
+  assert.deepEqual(originalRefs.map(ch=>ch.anchor), ["1-2-1","1-4-1"]);
+  const legacy = structuredClone(current);
+  legacy.s1.arcs[0].chapters = originalRefs.map(({key,label})=>({key,label}));
+  legacy.s1.arcs[0].chapters[1].key = "removed-release";
+  const replaceRefs = async records => {
+    await restored.evaluate(data=>localStorage.setItem("vitrine-series-meta-v1",JSON.stringify(data)),records);
+    await restored.reload();
+    await restored.locator("#search").fill("arc:harbour watch");
+  };
+  await replaceRefs(legacy);
+  const results = restored.locator(".vt-chapter .truncate");
+  assert.deepEqual(await results.allTextContents(),["Chapter 2"]);
+  assert.deepEqual(JSON.parse(await preferences(restored)),legacy);
+  await button(restored,"Series details").click();
+  await button(restored,"Story arcs (1)").click();
+  await button(restored,"Update saved references (1)").click();
+  const missing = restored.getByLabel("Relink Chapter 4");
+  assert.equal(await missing.inputValue(),"");
+  await missing.selectOption({index:4});
+  await button(restored,"Save details").click();
+  await restored.getByRole("dialog").waitFor({state:"hidden"});
+  const upgraded = JSON.parse(await preferences(restored));
+  assert.deepEqual(upgraded.s1.arcs[0].chapters,originalRefs);
+  upgraded.s1.arcs[0].chapters[0].key = "renumbered-release";
+  await replaceRefs(upgraded);
+  assert.deepEqual(await results.allTextContents(),["Chapter 2","Chapter 4"]);
+  assert.deepEqual(errors,[]);
+  console.log("PASS legacy arc upgrade, explicit missing chapter relink and anchored search after chapter key change.");
+
+  const readVolumes = () => restored.evaluate(()=>JSON.parse(localStorage.getItem("vitrine-studio-v1")));
+  const setVolumes = async volumes => {
+    await restored.evaluate(data=>localStorage.setItem("vitrine-studio-v1", JSON.stringify(data)),volumes);
+    await restored.reload();
+    await button(restored,"Studio").click();
+  };
+  const order = [6,5,4,3,2,1].map(number=>"1-2-"+number);
+  const oldVolume = {id:"legacy",shelfId:"s1",title:"Old order",items:[
+    {key:originalRefs[0].key,label:"Chapter 2",pageOrder:order},
+    {key:"unknown",label:"Chapter 4"}
+  ]};
+  await restored.setViewportSize({width:320,height:700});
+  await setVolumes([oldVolume]);
+  assert.deepEqual(await readVolumes(),[oldVolume]);
+  assert.equal(await button(restored,"Export PDF").isDisabled(),true);
+  await restored.getByLabel("Relink Chapter 4").selectOption({index:4});
+  assert.ok(await restored.locator(".vs-window").evaluate(el=>el.scrollWidth<=el.clientWidth));
+  assert.equal(await button(restored,"Export PDF").isEnabled(),true);
+  await button(restored,"Save volume").click();
+  const migrated = await readVolumes();
+  assert.deepEqual(migrated[0].items.map(item=>item.anchor),["1-2-1","1-4-1"]);
+  assert.deepEqual(migrated[0].items[0].pageOrder,order);
+  migrated[0].items[0].key = "former chapter key";
+  await setVolumes(migrated);
+  await restored.getByText(/Save volume to update 1 chapter/).waitFor();
+  assert.equal(await button(restored,"Export PDF").isEnabled(),true);
+  await button(restored,"Save volume").click();
+  const saved = (await readVolumes())[0].items;
+  assert.equal(saved[0].key,originalRefs[0].key);
+  assert.deepEqual(saved[0].pageOrder,order);
+  assert.deepEqual(errors,[]);
+  console.log("PASS legacy volume relink at 320px, blocked export, versioned chapter refresh and retained page order.");
+
 } finally {
   try {
     await browser?.close();

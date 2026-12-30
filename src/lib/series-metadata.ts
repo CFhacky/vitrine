@@ -1,4 +1,10 @@
-import type { Chapter, Series } from "./library.ts";
+import {
+  referenceFor,
+  resolveChapterReferences,
+  validReference,
+  type ChapterReference,
+} from "./chapter-reference.ts";
+import type { Series } from "./library.ts";
 import { parseTags } from "./notebook.ts";
 
 export const SERIES_METADATA_KEY = "vitrine-series-meta-v1";
@@ -12,10 +18,12 @@ export const STATUSES = [
 export type StoryArc = {
   id: string;
   name: string;
-  chapters: Pick<Chapter, "key" | "label">[];
+  chapters: ChapterReference[];
 };
 export type SeriesMetadata = {
   alternateTitle: string;
+  edition?: string;
+  editionOf?: string;
   author: string;
   artist: string;
   tags: string[];
@@ -52,6 +60,8 @@ function validRecord(record: SeriesMetadata): boolean {
     [record.alternateTitle, record.author, record.artist, record.notes].every(
       (v) => typeof v === "string",
     ) &&
+    (record.edition === undefined || validString(record.edition)) &&
+    (record.editionOf === undefined || validString(record.editionOf)) &&
     STATUSES.includes(record.status) &&
     Array.isArray(record.tags) &&
     record.tags.every(validString) &&
@@ -64,7 +74,11 @@ function validRecord(record: SeriesMetadata): boolean {
         Array.isArray(arc.chapters) &&
         arc.chapters.length > 0 &&
         arc.chapters.every(
-          (ch) => ch && validString(ch.label) && validString(ch.key),
+          (ch) =>
+            ch &&
+            validString(ch.label) &&
+            validString(ch.key) &&
+            validReference(ch),
         ) &&
         new Set(arc.chapters.map((ch) => ch.key)).size === arc.chapters.length,
     ) &&
@@ -84,7 +98,36 @@ export function decodeSeriesRecords(raw: string | null): SeriesRecords {
     throw Error(
       "Cannot read saved series details. Restore a trusted backup before editing.",
     );
+  checkEditionLinks(records);
   return records;
+}
+
+// Each group points directly to one shelf. Never infer relationships from
+// matching series names or release numbers. A removed shelf can return later.
+function checkEditionLinks(records: SeriesRecords) {
+  for (const [id, record] of Object.entries(records)) {
+    const root = record.editionOf;
+    if (root && (id === root || records[root]?.editionOf)) {
+      throw Error(
+        "An edition group must point directly to one primary series.",
+      );
+    }
+  }
+}
+
+export function editionIndex(library: Series[], records: SeriesRecords) {
+  const primary = library.filter((book) => !records[book.shelfId]?.editionOf);
+  const linked = new Set(
+    Object.values(records).flatMap((item) => item.editionOf ?? []),
+  );
+  const families = new Map<string, Series[]>();
+  for (const book of library) {
+    const root = records[book.shelfId]?.editionOf ?? book.shelfId;
+    const siblings = families.get(root) ?? [];
+    siblings.push(book);
+    families.set(root, siblings);
+  }
+  return { primary, linked, families };
 }
 
 export function cleanMetadata(
@@ -99,6 +142,8 @@ export function cleanMetadata(
   const next = {
     ...draft,
     alternateTitle: draft.alternateTitle.trim(),
+    edition: draft.edition?.trim() || undefined,
+    editionOf: draft.editionOf || undefined,
     author: draft.author.trim(),
     artist: draft.artist.trim(),
     tags: parseTags(tags),
@@ -123,16 +168,32 @@ export function saveSeriesRecord(
     );
   if (!validRecord(next)) throw Error("Could not save these series details.");
   const result = { ...records, [shelfId]: next };
+  checkEditionLinks(result);
   storage.setItem(SERIES_METADATA_KEY, JSON.stringify(result));
   return result;
 }
 
-export function arcChapters(arc: StoryArc, series: Series) {
-  const ids = new Set(arc.chapters.map((ch) => ch.key));
-  const available = series.chapters.filter((ch) => ids.has(ch.key));
-  const found = new Set(available.map((ch) => ch.key));
-  const missing = arc.chapters.filter((ch) => !found.has(ch.key));
-  return { available, missing };
+export function arcChapters(
+  arc: StoryArc,
+  series: Series,
+  visibleId?: (id: string) => string,
+) {
+  const resolved = resolveChapterReferences(arc.chapters, series, visibleId);
+  const found = new Set(resolved);
+  const available = series.chapters.filter((ch) => found.has(ch));
+  const missing = arc.chapters.filter((_, index) => !resolved[index]);
+  let changes = 0;
+  const updated = arc.chapters.map((ref, index) => {
+    const match = resolved[index];
+    if (
+      !match ||
+      (ref.anchor && ref.key === match.key && ref.label === match.label)
+    )
+      return ref;
+    changes++;
+    return { ...referenceFor(match), anchor: ref.anchor ?? match.pieces[0].id };
+  });
+  return { available, missing, updated, changes };
 }
 
 // Search metadata at series level and arc names at chapter level. Never rebuild
@@ -142,16 +203,19 @@ export function filterSeries(
   records: SeriesRecords,
   query: string,
   matches: ReadonlySet<string>,
+  visibleId?: (id: string) => string,
 ): Series[] {
   const q = fold(query);
   if (!q) return library;
-  const scope = /^(title|author|artist|tag|status|notes|arc):\s*(.+)$/.exec(q);
+  const scope =
+    /^(title|author|artist|tag|status|notes|arc|edition):\s*(.+)$/.exec(q);
   const term = (scope?.[2] ?? q).replace(/^#/, "");
   const field = scope?.[1] ?? (q.startsWith("#") ? "tag" : "");
   return library.flatMap((series) => {
     const info = records[series.shelfId] ?? emptyMetadata();
     const fields: Record<string, string[]> = {
       title: [series.name, info.alternateTitle],
+      edition: [info.edition ?? ""],
       author: [info.author],
       artist: [info.artist],
       tag: info.tags,
@@ -169,7 +233,8 @@ export function filterSeries(
     if (term && (!field || field === "arc")) {
       for (const arc of info.arcs)
         if (fold(arc.name).includes(term))
-          for (const ch of arc.chapters) arcKeys.add(ch.key);
+          for (const ch of arcChapters(arc, series, visibleId).available)
+            arcKeys.add(ch.key);
     }
     const chapters = series.chapters.filter(
       (ch) =>

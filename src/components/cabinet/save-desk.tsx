@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { recordExport } from "@/lib/record-export";
 import { streamZip64 } from "@/lib/stream-archive";
 import { Button } from "@/components/cabinet/button";
 import {
@@ -68,6 +69,7 @@ export function SaveDesk({
       const name = "Vitrine-" + new Date().toISOString().replace(/[:.]/g,"-") + "-" + crypto.randomUUID().slice(0,8);
       const destination = await directory.getDirectoryHandle(name, {create:true});
       await writeDirectory(destination, files, (done, total) => setNote(`Writing ${done} of ${total}`));
+      recordExport({title:label, format:"Folder", count:files.length, outcome:"written"});
       onWritten?.();
       setNote(`Wrote ${files.length} files into ${name}, in scan order (with ComicInfo.xml + manifest.json).`);
     } catch (error) {
@@ -91,6 +93,7 @@ export function SaveDesk({
       const handle = await picker.showSaveFilePicker({suggestedName:zipName});
       await streamZip64(files, () => handle.createWritable(), controller.signal,
         (done,total) => setNote("Writing ZIP64 · " + done + " of " + total));
+      recordExport({title:label, format:"ZIP64", count:files.length, outcome:"written"});
       onWritten?.();
       setNote("Wrote ZIP64 · " + files.length + " files. Check the archive before deleting originals.");
     } catch (error) {
@@ -159,7 +162,10 @@ export function SaveDesk({
         )}
         {archiveHref ? (
           <a
-            onClick={() => setNote("Download requested. Check your downloads for the saved file.")}
+            onClick={() => {
+              recordExport({ title: label, format: archiveName.endsWith(".cbz") ? "CBZ" : "ZIP", count: files.length, outcome: "requested" });
+              setNote("Download requested. Check your downloads for the saved file.");
+            }}
             href={archiveHref}
             download={archiveName}
             className="inline-flex h-11 items-center justify-center rounded-md border border-brass bg-brass px-4 text-sm font-medium text-on-accent hover:opacity-90"

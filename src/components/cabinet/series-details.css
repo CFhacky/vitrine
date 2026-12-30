@@ -233,3 +233,8 @@
     font-size: 0.9rem;
   }
 }
+
+.vm-editions { display:flex; flex-wrap:wrap; align-items:center; gap:.25rem 1rem; margin-top:.25rem; }
+.vm-editions span { font-size:.85rem; color:var(--color-muted); }
+.vm-editions button { min-height:44px; text-align:left; color:var(--color-brass); font-weight:600; }
+.vm-editions button:hover { text-decoration:underline; text-underline-offset:.2em; }

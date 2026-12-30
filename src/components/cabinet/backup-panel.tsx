@@ -1,3 +1,4 @@
+import { PdfOriginals } from "./pdf-originals";
 import { restoreCabinetCopy } from "@/lib/restore-recovery";
 import { validateBackupPreferences } from "@/lib/backup-preferences";
 import { inspectRawRecords } from "@/lib/audit-storage";
@@ -14,7 +15,7 @@ import { encodeBackup, decodeBackup, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
 type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
-const keys = ["vitrine-series-meta-v1","vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
+const keys = ["vitrine-export-history-v1","vitrine-series-meta-v1","vitrine-waiting-v1","vitrine-studio-v1","vitrine-notebook-v1","vitrine-progress","vitrine-covers","vitrine-theme","vitrine-blocked-hashes"];
 export function BackupPanel({disabled=false, onRepair}: {
  disabled?: boolean;
  onRepair?: (url: string) => void;
@@ -55,6 +56,12 @@ export function BackupPanel({disabled=false, onRepair}: {
      if(!(piece.blob instanceof Blob)){
        findings.push({severity:"error", detail:"Missing image: "+where});
        continue;
+     }
+     if(piece.pdfSource) {
+       try {
+         if(await pageDigest(piece.pdfSource.blob)!==piece.pdfSource.digest)
+           findings.push({severity:"error",detail:"Original PDF checksum mismatch: "+where});
+       } catch { findings.push({severity:"error",detail:"Unreadable original PDF: "+where}); }
      }
      const active = raw.pages[index];
      const damage: string[]=[];
@@ -202,6 +209,7 @@ export function BackupPanel({disabled=false, onRepair}: {
      </li>)}
    </ol>
  </details>}
+ <PdfOriginals pages={cabinet.pieces}/>
  <Button disabled={busy} onClick={()=>void run(backup)}>Download backup</Button>
  <label>Verify a trusted backup
  <input type="file" className="block max-w-full p-2 border border-line" accept=".vitrine" onChange={e=>{

@@ -1,0 +1,118 @@
+import { getDocument, GlobalWorkerOptions, AnnotationMode } from "pdfjs-dist";
+import worker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { addPiecesBatch, ensureShelf, type PieceInput } from "./cabinet-store";
+import { chapterLabel, seriesTitle } from "./library";
+import { pageDigest } from "./page-digest";
+
+const MiB = 1024 * 1024;
+
+// Read local bytes only. Keep scripts, dynamic forms and external codecs off.
+export async function importPdf(
+  file: File,
+  signal: AbortSignal,
+  progress: (page: number, total: number) => void,
+) {
+  if (!file.size || file.size > 128 * MiB) throw Error("Choose a PDF up to 128 MiB.");
+  const data = await file.arrayBuffer();
+  if (!new TextDecoder().decode(data.slice(0, 1024)).includes("%PDF-"))
+    throw Error("Invalid PDF header.");
+  const original = new Blob([data], { type: "application/pdf" });
+  const digest = await pageDigest(original);
+  signal.throwIfAborted();
+  GlobalWorkerOptions.workerSrc = worker;
+  const loader = getDocument({
+    data,
+    stopAtErrors: true,
+    useWasm: false,
+    useWorkerFetch: false,
+    enableXfa: false,
+    disableWorkerRendering: true,
+    useSystemFonts: true,
+    canvasMaxAreaInBytes: 48 * MiB,
+  });
+  const cancel = () => {
+    void loader.destroy().catch(() => {});
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  const pages: Omit<PieceInput, "shelfId">[] = [];
+  const base = file.name.replace(/\.pdf$/i, "").trim() || "PDF book";
+  const label = chapterLabel(base) ?? "Chapter 1";
+  const sourcePage = "archive://local/" + digest + "/" + encodeURIComponent(label);
+  let totalBytes = 0;
+  try {
+    const pdf = await loader.promise;
+    if (!pdf.numPages || pdf.numPages > 300) throw Error("Choose a PDF with 1–300 pages.");
+    for (let i = 1; i <= pdf.numPages; i++) {
+      signal.throwIfAborted();
+      progress(i, pdf.numPages);
+      const page = await pdf.getPage(i);
+      const canvas = document.createElement("canvas");
+      try {
+        const size = page.getViewport({ scale: 1 });
+        const scale = Math.min(
+          2,
+          6000 / size.width,
+          6000 / size.height,
+          Math.sqrt(12_000_000 / (size.width * size.height)),
+        );
+        if (!Number.isFinite(scale) || scale <= 0) throw Error("Invalid PDF page size.");
+        const viewport = page.getViewport({ scale });
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        if (!canvas.width || !canvas.height) throw Error("Invalid PDF page dimensions.");
+        await page.render({
+          canvas,
+          viewport,
+          annotationMode: AnnotationMode.DISABLE,
+          background: "#fff",
+        }).promise;
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/png"),
+        );
+        if (!blob?.size || blob.size > 32 * MiB)
+          throw Error("PDF page output exceeds 32 MiB or cannot be encoded.");
+        totalBytes += blob.size;
+        if (totalBytes > 256 * MiB)
+          throw Error("Rendered pages exceed 256 MiB. Use a smaller PDF.");
+        pages.push({
+          title: label + " Page " + i,
+          artist: "",
+          notes: "Rendered from PDF page " + i,
+          sourcePage,
+          imageUrl: sourcePage + "/" + i,
+          host: "This device",
+          tags: ["local", "PDF render"],
+          order: i,
+          width: canvas.width,
+          height: canvas.height,
+          mime: blob.type,
+          blob,
+          sourceDigest: await pageDigest(blob),
+          ...(i === 1 ? { pdfSource: { blob: original, name: file.name, digest } } : {}),
+        });
+      } finally {
+        canvas.width = canvas.height = 0;
+        page.cleanup();
+      }
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof Error && error.name === "PasswordException")
+      throw Error("Password-protected PDFs cannot be imported.");
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    await loader.destroy().catch(() => {});
+  }
+  // Do not change the cabinet until every page has rendered successfully.
+  signal.throwIfAborted();
+  const title = seriesTitle(base) || base;
+  const shelf = await ensureShelf(title.toLowerCase() === "unsorted" ? "Unsorted (PDF)" : title);
+  const saved = await addPiecesBatch(pages.map((page) => ({ ...page, shelfId: shelf.id })));
+  return {
+    title: shelf.name,
+    chapters: 1,
+    saved: saved.length,
+    skipped: pages.length - saved.length,
+  };
+}

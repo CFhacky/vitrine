@@ -31,6 +31,7 @@ async function decode(blob: Blob) {
 // stay in the cabinet. Read one original at a time, in the planned output order.
 export async function reviewVolume({
   chapters,
+  pageOffset = 0,
   print,
   minimumPpi,
   original,
@@ -39,6 +40,7 @@ export async function reviewVolume({
   dimensions = decode,
 }: {
   chapters: StudioChapter[];
+  pageOffset?: number;
   print?: PrintPreset;
   minimumPpi: number;
   original: (id: string) => { blob: Blob | null; digest?: string };
@@ -52,7 +54,7 @@ export async function reviewVolume({
     for (const [j, piece] of chapter.pieces.entries()) {
       signal.throwIfAborted();
       const row: Finding = {
-        page: rows.length + 1,
+        page: pageOffset + rows.length + 1,
         section: i + 1,
         position: j + 1,
         issues: [],

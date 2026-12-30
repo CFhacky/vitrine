@@ -5,13 +5,16 @@ import { watchWaiting, changeWaiting, clearWithQueue, runLocalImport, runWaiting
 import { type WaitingImport } from "@/lib/waiting-imports";
 import { pageDigest } from "@/lib/page-digest";
 import type { StudioChapter } from "@/lib/studio";
+import { createMatterPage, MATTER_WIDTH, MATTER_HEIGHT, type Matter } from "@/lib/volume-matter";
 import { editedStill } from "@/lib/page-rotation";
 import { Studio } from "./studio";
 import { isBookArchive, importBookArchive } from "@/lib/book-import";
 import { ReadView } from "./reader";
 import { ReleasePreview } from "./release-preview";
 import { FolderImport } from "./folder-import";
-import { SeriesDetails, useSeriesMetadata, filterSeries } from "./series-details";
+import { SeriesDetails } from "./series-details";
+import { useSeriesMetadata } from "./use-series-metadata";
+import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
 import { holdPage, readImportArchive, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -41,6 +44,7 @@ import { EdgeReviewView } from "@/components/cabinet/edge-review";
 import { Inspector } from "@/components/cabinet/inspector";
 import { KeysSheet } from "@/components/cabinet/keys-sheet";
 import { PdfExportDialog, type PdfMode, type PdfQuality } from "@/components/cabinet/pdf-dialog";
+import { recordExport } from "@/lib/record-export";
 import { SaveDesk } from "@/components/cabinet/save-desk";
 import { appPath } from "@/lib/app-path";
 import {
@@ -245,10 +249,12 @@ function triggerBlobDownload(blob: Blob, fileName: string) {
 
 async function savePdfBlob(blob: Blob, fileName: string) {
   try {
-    await fileSave(blob, { fileName, extensions: [".pdf"], mimeTypes: ["application/pdf"] });
+    const handle = await fileSave(blob, { fileName, extensions: [".pdf"], mimeTypes: ["application/pdf"] });
+    return handle ? "written" as const : "requested" as const;
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     triggerBlobDownload(blob, fileName);
+    return "requested" as const;
   }
 }
 
@@ -502,12 +508,12 @@ function ReadyCabinet() {
     () => buildLibrary(cabinet.pieces, cabinet.shelves, seen, UNSORTED_ID),
     [cabinet.pieces, cabinet.shelves, seen],
   );
-  const metadata = useSeriesMetadata();
+  const metadata = useSeriesMetadata(fullLibrary);
   const seriesList = useMemo(() => {
     if (!query.trim()) return fullLibrary;
     const matches = new Set(filteredPieces.map(p => p.id));
-    return filterSeries(fullLibrary, metadata.records, query, matches);
-  }, [query, filteredPieces, fullLibrary, metadata.records]);
+    return filterSeries(fullLibrary, metadata.records, query, matches, visibleId);
+  }, [query, filteredPieces, fullLibrary, metadata.records, visibleId]);
   const readingOrder = useMemo(() => fullLibrary.flatMap(s => s.chapters), [fullLibrary]);
 
   const unsortedPieces = useMemo(
@@ -1244,33 +1250,42 @@ function ReadyCabinet() {
   }
 
   async function saveFiles(files: File[]) {
-    const books = files.filter(file => isBookArchive(file));
+    const isPdf = (file:File) => /\.pdf$/i.test(file.name);
+    const books = files.filter(file => isBookArchive(file) || isPdf(file));
     if (books.length) {
+      setShowImports(true);
       if (busy.current) { toast.message("Finish the active import before adding a book."); return; }
       busy.current = true;
       stopImport.current = false;
       setImporting(true);
+      const abort = new AbortController();
+      importAbortRef.current = abort;
       try {
         for (const file of books) {
           setImportStatus("Opening " + file.name);
           setImportDetail("");
           try {
-            const result = await importBookArchive(file);
-            const report = result.title + " / " + result.chapters + " chapters / " + result.saved + " pages saved / " + result.skipped + " skipped";
+            const result = isPdf(file)
+              ? await (await import("@/lib/pdf-import")).importPdf(file, abort.signal,
+                  (index,total) => setImportStatus("Rendering PDF page " + index + " of " + total))
+              : await importBookArchive(file);
+            const report = result.title + " / " + result.chapters + (result.chapters === 1 ? " chapter" : " chapters") + " / " + result.saved + (result.saved === 1 ? " page saved" : " pages saved") + " / " + result.skipped + " skipped";
             setImportStatus(report);
             toast.message(report);
           } catch(error) {
-            const report = errorMessage(error, "Could not read book.");
+            const report = abort.signal.aborted ? "PDF import cancelled" : errorMessage(error, "Could not read book.");
             setImportStatus(report);
             toast.error(report);
           }
           if (stopImport.current) break;
         }
       } finally {
+        importAbortRef.current = null;
         busy.current = false;
         setImporting(false);
       }
-      files = files.filter(file => !isBookArchive(file));
+      if (stopImport.current) return;
+      files = files.filter(file => !isBookArchive(file) && !isPdf(file));
       if (!files.length) return;
     }
     const accepted = files.filter((file) => LOCAL_TYPES.has(file.type) && file.size <= 12 * 1024 * 1024);
@@ -1316,7 +1331,7 @@ function ReadyCabinet() {
     if (skipped > 0) toast.error(`${skipped} file${skipped === 1 ? "" : "s"} skipped.`);
   }
 
-  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false): Promise<NamedFile[]> {
+  async function archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter): Promise<NamedFile[]> {
     // A stored chapter can span multiple source URLs. Keep Studio's exact
     // boundaries and page order, including custom placements.
     const placements = new Map<string, StudioChapter>();
@@ -1348,9 +1363,23 @@ function ReadyCabinet() {
       sequence++;
       const folder = (assembly ? String(sequence).padStart(4,"0") + "-" : "") + chapterFolder(number, release);
       const manifestPages: ManifestPage[] = [];
+      async function addTextPage(side: "front" | "back") {
+        const text = matter?.[side].trim();
+        if (!text) return;
+        const blob = await createMatterPage(text);
+        const index = manifestPages.length;
+        const file = archivePath(series, folder, pageFile(index, blob.type));
+        files.push({ name:file, blob });
+        manifestPages.push({
+          index:index+1, file, title:side === "front" ? "Front matter" : "Back matter",
+          width:MATTER_WIDTH, height:MATTER_HEIGHT, mime:blob.type, bytes:blob.size,
+          sha256:await pageDigest(blob), sourceUrl:"", generated:side,
+        });
+      }
+      if (sequence === 1 && matter?.front) await addTextPage("front");
 
-      for (let index = 0; index < ordered.length; index += 1) {
-        const piece = ordered[index];
+      for (const piece of ordered) {
+        const index = manifestPages.length;
         if (!piece) continue;
         const original = pieceBlob(piece.id);
         if (!original) throw new Error("Stored image missing. Repair this chapter before exporting.");
@@ -1381,13 +1410,13 @@ function ReadyCabinet() {
         });
       }
 
-      const cover = ordered[0];
-      if (!cover) continue;
+      if (sequence === groups.size && matter?.back) await addTextPage("back");
+      if (!manifestPages.length) continue;
       const xml = comicInfo({
         series,
         number,
         title: folder,
-        pageCount: ordered.length,
+        pageCount: manifestPages.length,
         web: publicationAddress(source, includeAddresses),
         pageWidth: manifestPages[0].width,
         pageHeight: manifestPages[0].height,
@@ -1430,11 +1459,11 @@ function ReadyCabinet() {
       " selected chapters have unresolved imports. Export available pages anyway?");
   }
 
-  async function openSave(list: Piece[], label: string, assembly?: StudioChapter[], includeAddresses = false) {
+  async function openSave(list: Piece[], label: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter) {
     if (!allowPartialExport(list)) return;
     let files: NamedFile[];
     try {
-      files = await archiveFilesForPieces(list, "Vitrine", assembly, includeAddresses);
+      files = await archiveFilesForPieces(list, "Vitrine", assembly, includeAddresses, matter);
       if (new Set(files.map(f=>f.name.toLowerCase())).size !== files.length)
         throw new Error("Duplicate output paths. Save these chapters individually.");
     } catch(error) {
@@ -1467,7 +1496,7 @@ function ReadyCabinet() {
     window.addEventListener("message", onMessage);
   }
 
-  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: StudioChapter[]; title: string; print?: PdfOptions["print"] }) {
+  async function exportChaptersPdf(chosenKeys: Set<string>, mode: PdfMode, quality: PdfQuality, volume?: { chapters: StudioChapter[]; title: string; print?: PdfOptions["print"]; matter?: Matter }) {
     const chosen = volume ? volume.chapters.map(ch => ({...ch,seriesName:volume.title})) : allChapters
       .filter((item) => chosenKeys.has(item.key))
       .sort((a, b) => {
@@ -1514,6 +1543,14 @@ function ReadyCabinet() {
           toast.message("Selected chapters have no stored pages.");
           return;
         }
+        for (const side of ["front","back"] as const) {
+          const text = volume?.matter?.[side].trim();
+          if (!text) continue;
+          const blob = await createMatterPage(text);
+          const page = { mime:blob.type, bytes:new Uint8Array(await blob.arrayBuffer()) };
+          if (side === "front") pages.unshift(page);
+          else pages.push(page);
+        }
         const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title: volume?.title ?? chosen[0]?.seriesName});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
@@ -1521,7 +1558,8 @@ function ReadyCabinet() {
           firstNum !== null && firstNum !== undefined && lastNum !== null && lastNum !== undefined
             ? `${seriesSlug}-ch-${firstNum}-${lastNum}.pdf`
             : `${seriesSlug}-chapters.pdf`;
-        await savePdfBlob(pdf, fileName);
+        const outcome = await savePdfBlob(pdf, fileName);
+        recordExport({title:volume?.title ?? fileName, format:"PDF", count:pages.length, outcome});
         toast.success(`Requested save of ${pages.length} pages to ${fileName}.`);
       } else {
         const chunkSize = mode === "per-chapter" ? 1 : 10;
@@ -1548,6 +1586,7 @@ function ReadyCabinet() {
         const zipBlob = await zipStored(files);
         const zipName = `${seriesSlug}-pdfs.zip`;
         triggerBlobDownload(zipBlob, zipName);
+        recordExport({ title:zipName, format:"PDF ZIP", count:files.length, outcome:"requested" });
         toast.success(`Requested download of ${files.length} PDF${files.length === 1 ? "" : "s"} in ${zipName}.`);
       }
       setPdfDialogOpen(false);
@@ -2121,7 +2160,7 @@ function ReadyCabinet() {
               <input
                 ref={fileRef}
                 type="file"
-                accept=".cbz,.zip,image/jpeg,image/png,image/gif,image/webp,image/avif,image/bmp"
+                accept=".cbz,.zip,.pdf,image/jpeg,image/png,image/gif,image/webp,image/avif,image/bmp"
                 multiple
                 className="sr-only"
                 onChange={(event) => {
@@ -2301,8 +2340,8 @@ function ReadyCabinet() {
               {fullLibrary.length > 0 && <ReadLater series={fullLibrary} selected={selectedChapters}
                 visibleId={visibleId} onRead={(chapter, list) => openChapterReader(chapter, false, list)} />}
               {fullLibrary.length > 0 && <Studio series={fullLibrary} busy={makingPdf || importing || folderBusy}
-                onPdf={(chapters,title,print) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title,print})}
-                onSave={(chapters,title,includeAddresses) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,chapters,includeAddresses)}
+                onPdf={(chapters,title,print,matter) => exportChaptersPdf(new Set(), "combined", "original", {chapters,title,print,matter})}
+                onSave={(chapters,title,includeAddresses,matter) => openSave(chapters.flatMap(ch=>ch.pieces.map(p=>pieceById.get(p.id)!)),title,chapters,includeAddresses,matter)}
               />}
               <div className="vt-modes">
                 <button type="button" aria-label="Gallery view" title="Gallery view" aria-pressed={showGallery} onClick={() => changeView(true)}><LayoutGrid size={19}/></button>
@@ -2400,7 +2439,7 @@ function ReadyCabinet() {
                 onInspect={(id) => setOpenPieceId(id)}
               />
             ) : (
-              showGallery ? <CoverGallery series={seriesList} history={visibleHistory} bookmarks={progress.bookmarks.map(visibleId)}
+              showGallery ? <CoverGallery series={seriesList} records={metadata.records} history={visibleHistory} bookmarks={progress.bookmarks.map(visibleId)}
                 order={shelfOrder} covers={covers}
                 onRead={(key,id) => { setReadingChapterKey(key); setCursorPieceId(id); }}
                 onOpen={(id) => changeView(true, id)}/> :
@@ -2465,7 +2504,7 @@ function ReadyCabinet() {
                     </div>
 
                   <SeriesDetails series={fullLibrary.find(s => s.shelfId === series.shelfId) ?? series}
-                    metadata={metadata} onRead={ch => openChapterReader(ch, false)} />
+                    metadata={metadata} visibleId={visibleId} onEdition={id => changeView(true, id)} onRead={ch => openChapterReader(ch, false)} />
                   <ul className="divide-y divide-line">
                     {series.chapters.map((item) => {
                       const checked = selectedChapters.has(item.key);

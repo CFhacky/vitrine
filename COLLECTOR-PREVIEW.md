@@ -87,3 +87,11 @@ Use **Smart collection** in the gallery to narrow the shelves. **Reading history
 Studio crops the original pixel margins before applying quarter turns. Cropped or rotated exports are still images, even for animated originals. Run **Check pages** to review problems before export. Archive metadata omits source addresses by default. Opting in includes web paths for that export. Check names, paths and embedded image metadata before sharing.
 
 **Stream ZIP64** writes directly to a file in browsers with a save picker. Use it for large sets after checking the destination reader. Smaller sets can use the classic ZIP or CBZ download. Vitrine's local book importer still expects a classic archive.
+
+## Editions, PDF books and publishing
+
+Link alternate editions in series details. Each edition keeps its own pages and progress. Review unresolved chapters in saved arcs and Studio assemblies before exporting. Relink them manually when more than one chapter could match.
+
+Choose a local, unencrypted PDF up to 128 MiB and 300 pages. Vitrine renders PNGs at up to twice the page dimensions, 12 megapixels and 6,000 pixels per side. Limits are 32 MiB per render and 256 MiB combined. Annotations and interactive forms are excluded. Check unusual fonts and artwork against your original. **Keep your own PDF.** Original PDFs in the backup panel recovers the source attached to the first page. Deleting that page can remove the attachment.
+
+Studio can add a front and back page of text rendered as images using local fonts. Export history keeps up to 50 entries, can be cleared and is included in backups. Check the downloads folder for requested downloads.

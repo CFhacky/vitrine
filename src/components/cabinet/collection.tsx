@@ -64,8 +64,9 @@ export function ReadingSpotlight({ chapter, pageId, isResume, onRead, coverId }:
 
 export type { ShelfOrder } from "@/lib/gallery";
 
-export function CoverGallery({ series, history, bookmarks, onRead, onOpen, order, covers }: {
+export function CoverGallery({ series, records, history, bookmarks, onRead, onOpen, order, covers }: {
   series: Series[];
+  records: Record<string, { edition?: string }>;
   history: string[];
   bookmarks: string[];
   onRead: (chapterKey: string, pageId: string) => void;
@@ -119,6 +120,7 @@ export function CoverGallery({ series, history, bookmarks, onRead, onOpen, order
             </span>
             <strong>{book.name}</strong>
             <span className="text-sm text-muted">
+              {records[book.shelfId]?.edition && <span className="block">{records[book.shelfId].edition}</span>}
               {position || (count + (count === 1 ? " chapter" : " chapters"))}
               {book.unread === 0 ? " · Read" : null}
             </span>

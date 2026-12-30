@@ -83,3 +83,14 @@
 
 .vs-addresses { display:flex; align-items:center; gap:.6rem; font-size:.875rem; }
 .vs-window .vs-addresses input { width:20px; height:20px; flex:none; }
+
+.vs-entry > div { min-width:0; }
+.vs-entry select { margin-top:.35rem; }
+.vs-matter { display:grid; grid-template-columns:1fr 1fr; gap:1rem; flex:1; min-height:0; }
+.vs-matter label { display:block; margin-bottom:1rem; }
+.vs-matter textarea { width:100%; display:block; padding:.5rem; border:1px solid var(--color-line); background:var(--color-surface); }
+.vs-matter canvas { width:100%; max-height:100%; min-height:0; object-fit:contain; }
+@media(max-width:700px) {
+  .vs-matter { display:flex; flex-direction:column; flex:none; }
+  .vs-matter canvas { height:40dvh; }
+}

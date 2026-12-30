@@ -2,10 +2,12 @@ import { strict as assert } from "node:assert";
 import test from "node:test";
 import type { Chapter, Series } from "./library.ts";
 import { rotatePage, type Rotation } from "./page-rotation.ts";
-import { addChapters, moveChapter, movePage, newVolume, readVolumes, resolveVolume, setPageOrder } from "./studio.ts";
+import { addChapters, moveChapter, movePage, newVolume, readVolumes, resolveVolume, relinkVolumeChapter, setPageOrder } from "./studio.ts";
 
 const chapter = (key: string, count: number) => ({
-  key, label: "Chapter " + key, shelfId:"s", pieces: Array(count).fill({}),
+  key, label: "Chapter " + key, shelfId:"s", pieces: Array.from({length:count}, (_,i) => ({
+    id: key === "12" ? String.fromCharCode(97+i) : key+"-"+i,
+  })),
 }) as Chapter;
 const chapters=[chapter("12",2),chapter("12.5",3),chapter("13",1)];
 const series={shelfId:"s",name:"Orchid",chapters} as Series;
@@ -139,4 +141,33 @@ test("invalid crop boxes fail validation before a backup can be restored", () =>
     const item = { ...custom.items[0], crops:[["a",invalid]] };
     assert.throws(() => readVolumes(JSON.stringify([{ ...custom, items:[item], id:"v" }])));
   }
+});
+
+test("legacy Studio references upgrade without writes and follow IDs across key changes", () => {
+  const legacy = {...custom,items:custom.items.map(({key,label,pageOrder})=>({key,label,pageOrder}))};
+  const before = structuredClone(legacy);
+  const {updated, changes} = resolveVolume(legacy,withPages(original));
+  assert.deepEqual(legacy,before);
+  assert.equal(changes,3);
+  assert.equal(updated.items[0].anchor,"a");
+  const renamed = {...original,key:"new chapter",label:"Chapter XII"};
+  const matched = resolveVolume(updated,withPages(renamed));
+  assert.equal(matched.changes,1);
+  assert.equal(matched.updated.items[0].key,"new chapter");
+  assert.deepEqual(matched.chapters[0].pieces.map(p=>p.id),["c","a","b"]);
+  assert.equal(resolveVolume(legacy,withPages(renamed)).missing,1);
+  const missing = resolveVolume(updated,withPages(placed(["x","b","c"])));
+  assert.equal(missing.missing,1);
+  assert.deepEqual(missing.chapters,[]);
+});
+
+test("explicit relinking preserves custom edits and rejects a conflicting placement",()=>{
+  const placedAgain = placed(["x","b","c"]);
+  const changed = relinkVolumeChapter(custom,0,placedAgain);
+  assert.deepEqual(changed.items[0].pageOrder,custom.items[0].pageOrder);
+  assert.equal(resolveVolume(changed,withPages(placedAgain)).conflicts,1);
+  assert.deepEqual(resolveVolume(changed,withPages(placedAgain)).chapters,[]);
+  assert.throws(()=>relinkVolumeChapter(custom,0,series.chapters[1]));
+  assert.throws(()=>relinkVolumeChapter(custom,0,{...original,shelfId:"other"}));
+  assert.throws(()=>readVolumes(JSON.stringify([{...custom,id:"saved",items:[{...custom.items[0],referenceVersion:3}]}])));
 });

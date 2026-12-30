@@ -5,10 +5,10 @@ import type { StudioChapter, Volume } from "@/lib/studio";
 import { reviewVolume } from "@/lib/volume-review";
 import { Button } from "./button";
 
-type Props = { chapters: StudioChapter[]; print: Volume["print"] };
+type Props = { chapters: StudioChapter[]; print: Volume["print"]; pageOffset: number };
 type Report = Awaited<ReturnType<typeof reviewVolume>>;
 
-export function VolumeReview({ chapters, print }: Props) {
+export function VolumeReview({ chapters, print, pageOffset }: Props) {
   return (
     <Dialog.Root>
       <Dialog.Trigger asChild>
@@ -19,14 +19,14 @@ export function VolumeReview({ chapters, print }: Props) {
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/60" />
         <Dialog.Content className="vs-window vs-sheet" onKeyDown={(e) => e.stopPropagation()}>
-          <CheckPages chapters={chapters} print={print} />
+          <CheckPages chapters={chapters} print={print} pageOffset={pageOffset} />
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
   );
 }
 
-function CheckPages({ chapters, print }: Props) {
+function CheckPages({ chapters, print, pageOffset }: Props) {
   const [report, setReport] = useState<Report>();
   const [minimum, setMinimum] = useState(150);
   const [count, setCount] = useState<number>();
@@ -48,6 +48,7 @@ function CheckPages({ chapters, print }: Props) {
       );
       const result = await reviewVolume({
         chapters,
+        pageOffset,
         print,
         minimumPpi: minimum,
         signal: controller.signal,
@@ -77,7 +78,7 @@ function CheckPages({ chapters, print }: Props) {
     <>
       <Dialog.Title className="vt-heading">Check volume pages</Dialog.Title>
       <Dialog.Description>
-        Review {total} pages in export order. Checks the current originals for unreadable images,
+        Review {total} artwork pages in export order, excluding generated text pages. Checks the current originals for unreadable images,
         repeated bytes and changed checksums. No pages are removed.
       </Dialog.Description>
       {print && (
