@@ -10,7 +10,7 @@ export async function checkSeriesExport(freshCabinet, snapshot) {
   await checkReleases(freshCabinet, snapshot, ["12", "12A", "12B", ...releases], true, true);
   // The natural importer treats .2 and .10 as 2 and 10. The library
   // orders by numeric chapter first, so 12.10 appears before 12.2.
-  await checkReleases(freshCabinet, snapshot, ["12.1", "12.10", "12.2", "1000"], true);
+  await checkReleases(freshCabinet, snapshot, ["12.1", "12.10", "12.2", "13", "1000"], true);
   await checkReleases(freshCabinet, snapshot, ["12", "12.1", "12.1"], true);
   console.log(
     "PASS Save series CBZ preserved whole, lettered and decimal releases through 1000 by path, manifest, ComicInfo and reimport.",
@@ -34,7 +34,9 @@ async function checkReleases(freshCabinet, snapshot, releases, prefixed, checkFo
         b.toString(16).padStart(2, "0"),
       ).join("");
       const series = releases.indexOf(release) === index ? "ink" : "alternate";
-      const sourcePage = "https://example.org/" + series + "/chapter-" + release + "/";
+      // A stale source address on chapter 13 must not merge it into 12.10.
+      const address = release === "13" ? "12.10" : release;
+      const sourcePage = "https://example.org/" + series + "/chapter-" + address + "/";
       rows.push({
         id: "release-" + index,
         shelfId: "s",
@@ -44,7 +46,7 @@ async function checkReleases(freshCabinet, snapshot, releases, prefixed, checkFo
         tags: [],
         sourcePage,
         sourceDigest,
-        imageUrl: sourcePage + "original.png",
+        imageUrl: sourcePage + release + ".png",
         host: "example.org",
         width: 12,
         height: 12,

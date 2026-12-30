@@ -96,6 +96,7 @@ import {
 } from "@/lib/keys";
 import {
   archivePath,
+  groupArchivePages,
   buildLibrary,
   canonicalPage,
   chapterFolder,
@@ -1510,26 +1511,14 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   }
 
   async function* archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter, signal?: AbortSignal, readBlob = pieceBlob): AsyncGenerator<NamedFile> {
-    // A stored chapter can span multiple source URLs. Keep Studio's exact
-    // boundaries and page order, including custom placements.
     const spreads = spreadLookup(assembly ?? []);
-    const placements = new Map<string, StudioChapter>();
-    for (const chapter of assembly ?? [])
-      for (const page of chapter.pieces) placements.set(page.id, chapter);
-    const groups = new Map<string, Piece[]>();
-    for (const piece of list) {
-      const key = placements.get(piece.id)?.key ?? `${piece.shelfId}\n${piece.sourcePage || piece.id}`;
-      const group = groups.get(key);
-      if (group) group.push(piece);
-      else groups.set(key, [piece]);
-    }
+    const groups = groupArchivePages<Piece, StudioChapter>(list, assembly ?? readingOrder);
     const bySeries = new Map<string, ManifestChapter[]>();
 
     // A series can cross 999 even when only two chapters were selected.
     const widths = new Map<string, number>();
-    const sections = Array.from(groups, ([key, group]) => {
+    const sections = Array.from(groups, ([key, { chapter, group }]) => {
       signal?.throwIfAborted();
-      const chapter = placements.get(group[0].id);
       const ordered = chapter ? group : [...group].sort((a, b) => {
         const left = pageIndex(a.title);
         const right = pageIndex(b.title);

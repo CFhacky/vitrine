@@ -1197,3 +1197,61 @@ test("incompatible full and delta indexes fail before touching either payload", 
   assert.equal(await result.data.pages[0].blob.text(), "changed");
   assert.equal(payloadBytes, 6 + 8 + 6 + 7);
 });
+
+test("a wrong full manifest stops before either payload, even with identical images", async () => {
+  let payloadReads = 0;
+  class Observed extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      if (start !== undefined && start > 68) payloadReads++;
+      return super.slice(start, end, type);
+    }
+  }
+  const full = await encodeBackup(source);
+  const other = new Observed([await encodeBackup({ ...source, preferences: {} })]);
+  const changed = structuredClone(source);
+  changed.pages[0].blob = new Blob(["edited"]);
+  const delta = new Observed([await encodeBackup(changed, full)]);
+  const events: BackupProgress[] = [];
+  await assert.rejects(
+    decodeBackup(delta, other, { onProgress: (event) => events.push(event) }),
+    /different full/,
+  );
+  assert.equal(payloadReads, 0);
+  assert.deepEqual(events, []);
+
+  // The right index is necessary but insufficient. Check even the old image
+  // that was entirely replaced by this update before accepting the pair.
+  const first = 68 + new DataView(await full.slice(0, 4).arrayBuffer()).getUint32(0);
+  const damaged = new Blob([full.slice(0, first), "!", full.slice(first + 1)]);
+  await assert.rejects(decodeBackup(delta, damaged), /damaged/);
+  const restored = await decodeBackup(delta, new Observed([full]));
+  assert.equal(payloadReads, 4);
+  assert.equal(await restored.pages[0].blob.text(), "edited");
+});
+
+test("reused parts must match both digest and size in the verified full index before scanning", async () => {
+  const full = await encodeBackup(source);
+  const delta = await encodeBackup(source, full);
+  const length = new DataView(await delta.slice(0, 4).arrayBuffer()).getUint32(0);
+  const parsed = JSON.parse(await delta.slice(68, 68 + length).text());
+  const last = parsed.images.at(-1);
+  assert.equal(last.fromBase, true);
+  let reads = 0;
+  class Medium extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      if (start !== undefined && start > 68) reads++;
+      return super.slice(start, end, type);
+    }
+  }
+  const medium = new Medium([full]);
+  for (const change of [{ hash: "a".repeat(64) }, { size: last.size + 1 }]) {
+    const index = structuredClone(parsed);
+    Object.assign(index.images.at(-1), change);
+    const broken = archive(Buffer.from(JSON.stringify(index)), delta.slice(68 + length));
+    await assert.rejects(decodeBackup(broken, medium), /damaged/);
+    assert.equal(reads, 0);
+  }
+  const restored = await decodeBackup(delta, medium);
+  assert.equal(reads, 3);
+  assert.equal(await restored.journal.quarantine[0].input.blob.text(), "review");
+});

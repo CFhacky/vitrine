@@ -69,6 +69,8 @@ try {
       acceptDownloads: true,
     });
     page.setDefaultTimeout(10000);
+    // Keep the 10 s interaction limit. A new renderer may need longer for startup.
+    page.setDefaultNavigationTimeout(30000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());

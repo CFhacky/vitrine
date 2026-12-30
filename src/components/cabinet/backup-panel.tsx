@@ -3,6 +3,7 @@ import { captureWithPreferences } from "@/lib/backup-snapshot";
 import { restoreCabinetCopy, withImportAccess } from "@/lib/restore-recovery";
 import { backupKeys as keys, validateBackupPreferences } from "@/lib/backup-preferences";
 import { pageDigest } from "@/lib/page-digest";
+import { stageExport as waitForCheck } from "@/lib/export-stage";
 import { auditCabinet, type AuditFinding } from "@/lib/cabinet-audit";
 import { readProgress } from "@/lib/progress";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -98,24 +99,38 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  }
  const [issues,setIssues]=useState<ReviewIssue[]>([]);
  const [replacement,setReplacement] = useState<{page: Piece; hash:string; file:File} | null>(null);
- const [cancel] = useState(()=>({requested:false}));
+ const [verification,setVerification] = useState<AbortController | null>(null);
  const edited = cabinet.pieces.filter(p => p.imageHistory?.length);
  async function verify(){
-   cancel.requested=false;
+   const controller = new AbortController();
+   setVerification(controller);
+   try {
+     await checkImages(controller.signal);
+   } catch (error) {
+     if (!controller.signal.aborted) throw error;
+     setMessage("Verification cancelled. No data changed.");
+   } finally {
+     setVerification(null);
+   }
+ }
+ async function checkImages(signal: AbortSignal){
    setIssues([]);
    setReplacement(null);
-   const [{jobs,quarantine},raw] = await Promise.all([readImportArchive(),readRawCabinet()]);
+   const [{jobs,quarantine},raw] = await waitForCheck(
+     Promise.all([readImportArchive(), readRawCabinet()]), signal,
+   );
    const findings:ReviewIssue[]=[...raw.issues, ...auditCabinet({
      pages:raw.pages, shelves:raw.shelves, jobs, held:quarantine, bookmarks:readProgress().bookmarks
    })];
-   let legacy=0, checked=0;
+   let legacy=0;
    const inputs: PieceInput[] = [...raw.pages, ...quarantine.map(q=>q.input)];
    const visited = new Set<PieceInput>();
    for (let index=0; index<inputs.length; index++){
-     if(cancel.requested){ setMessage("Verification cancelled. No data changed."); return; }
+     signal.throwIfAborted();
      const piece=inputs[index];
      if(visited.has(piece)) continue;
      visited.add(piece);
+     if(index%10===0) setMessage("Checking image "+(index+1)+" of "+inputs.length);
      if(piece.originals) inputs.push(...piece.originals);
      const where=(raw.shelves.find(s=>s.id===piece.shelfId)?.name ?? "Unknown shelf")+" / "+piece.title;
      if(!(piece.blob instanceof Blob)){
@@ -124,10 +139,11 @@ export function BackupPanel({disabled=false, held, onRepair}: {
      }
      if(piece.pdfSource) {
        try {
-         if(await pageDigest(piece.pdfSource.blob)!==piece.pdfSource.digest)
+         if(await waitForCheck(pageDigest(piece.pdfSource.blob), signal)!==piece.pdfSource.digest)
            findings.push({severity:"error",detail:"Original PDF checksum mismatch: "+where});
        } catch { findings.push({severity:"error",detail:"Unreadable original PDF: "+where}); }
      }
+     signal.throwIfAborted();
      const active = raw.pages[index];
      const damage: string[]=[];
      let hash:string | undefined;
@@ -136,29 +152,35 @@ export function BackupPanel({disabled=false, held, onRepair}: {
      else {
        if(piece.sourceDigest) {
          try {
-           hash=await pageDigest(piece.blob);
+           hash=await waitForCheck(pageDigest(piece.blob), signal);
            if(hash!==piece.sourceDigest) damage.push("Checksum mismatch");
          } catch { findings.push({severity:"warning",detail:"Could not check digest: "+where}); }
        }
+       signal.throwIfAborted();
        try {
-         const image=await createImageBitmap(piece.blob);
-         image.close();
+         // A native decode may finish after Stop. Dispose of the bitmap
+         // even when a new verification is already running.
+         await waitForCheck(createImageBitmap(piece.blob).then(image => image.close()), signal);
        } catch { damage.push("Unreadable image"); }
      }
+     signal.throwIfAborted();
      if(damage.length){
        // Offer replacement only for a current stored row, never its embedded
        // originals or a held page with a matching image address.
        if(active && !hash) {
-         try {hash=await pageDigest(active.blob);} catch { /* Keep unreadable bytes intact. */ }
+         try {
+           hash=await waitForCheck(pageDigest(active.blob), signal);
+         } catch {
+           signal.throwIfAborted();
+         }
        }
        findings.push({
          severity:"error", detail:damage.join(" · ")+": "+where,
          replacement: active && hash ? {page:active,hash} : undefined,
        });
      }
-     checked++;
-     if(checked%10===0) setMessage("Checking image "+checked+" of "+inputs.length);
    }
+   signal.throwIfAborted();
    setIssues(findings);
    setMessage("Checked "+raw.pages.length+" pages and "+(inputs.length-raw.pages.length)+
      " held or original images. "+findings.length+" findings. "+legacy+" without an original checksum.");
@@ -247,7 +269,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  // to that picker even when verification found several damaged pages.
  const result = <p ref={status} tabIndex={-1} role="status" className="text-base">{message}</p>;
  return <Dialog.Root onOpenChange={open=>{
-   if(!open){cancel.requested=true;setRetryPage(null);setReplacement(null);setVerified(null);setFull(null);setIssues([]);setMessage("");return}
+   if(!open){verification?.abort();setRetryPage(null);setReplacement(null);setVerified(null);setFull(null);setIssues([]);setMessage("");return}
    navigator.storage?.estimate?.().then(({usage,quota})=>{
      if(quota) setStorage(formatBytes(usage??0)+" used of "+formatBytes(quota)+" browser allowance");
    }).catch(()=>{});
@@ -264,7 +286,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>
  <Button disabled={busy} onClick={()=>void run(verify)}>Verify cabinet</Button>
- {busy && message.startsWith("Checking image") && <Button tone="quiet" onClick={()=>{cancel.requested=true}}>Stop verification</Button>}
+ {verification && <Button tone="quiet" autoFocus onClick={()=>verification.abort()}>Stop verification</Button>}
  {issues.length>0 && <ol className="text-sm space-y-2">
   {issues.map(({severity,detail,repairUrl,replacement:target},index)=>(
     <li key={index} className="break-words">

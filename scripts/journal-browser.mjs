@@ -214,8 +214,28 @@ try {
     /ConstraintError|constraint|already exists/i,
   );
   assert.deepEqual(await snapshot(b), empty);
-  assert.deepEqual(errors, []);
   console.log("PASS duplicate-key abort left both stores empty.");
+
+  await a.evaluate(() => window.journal.replaceImportArchive({
+    jobs: [{ url: "saved" }],
+    quarantine: [window.held("saved", "original")],
+  }));
+  const before = await snapshot(b);
+  for (const duplicate of [true, false]) {
+    await assert.rejects(b.evaluate((duplicate) =>
+      window.journal.replaceImportArchive({
+        jobs: [{ url: "incoming" }],
+        quarantine: [
+          window.held("saved", "new"),
+          duplicate ? window.held("saved", "duplicate") : window.held(undefined, "missing key"),
+        ],
+      }), duplicate));
+    assert.deepEqual(await snapshot(a), before);
+  }
+  await clear();
+  assert.deepEqual(await snapshot(a), empty);
+  assert.deepEqual(errors, []);
+  console.log("PASS duplicate and missing hold keys rolled back deletes, images and jobs.");
 } finally {
   await browser.close();
 }

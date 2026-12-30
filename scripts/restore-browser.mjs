@@ -3,7 +3,7 @@
 // Set VITRINE_BROWSER=webkit or firefox for the non-CDP cases.
 // Pass --crash to additionally terminate disposable Chromium processes via CDP.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +33,10 @@ const engine =
   channel === "firefox" ? firefox : channel === "webkit" ? webkit : chromium;
 if (process.argv.includes("--crash") && engine !== chromium)
   throw Error("--crash requires Chromium");
+// Exercise WebKit's IndexedDB rewrite behavior with a compatibility user
+// agent and a suppressed vendor string, as on privacy-filtered clients.
+const masked = process.argv.includes("--masked-webkit");
+if (masked && engine !== webkit) throw Error("--masked-webkit requires WebKit");
 const origin = "https://vitrine.test/";
 const root = await mkdtemp(join(tmpdir(), "vitrine-restore-"));
 const originalCovers = JSON.stringify({ unsorted: "x".repeat(128 * 1024) });
@@ -59,8 +63,14 @@ try {
     cases.splice(0, cases.length, ...["source", "full", "delta"].map((boundary) => ({ mode: "text", boundary })));
   }
   const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);
+  const illustrated = process.argv.includes("--illustrated");
+  if (illustrated && !profile) throw Error("--illustrated requires --profile=COUNT");
   if (profile !== undefined) {
-    assert.ok(Number.isInteger(Number(profile)) && Number(profile) >= 2 && Number(profile) <= 255);
+    assert.ok(
+      Number.isInteger(Number(profile)) &&
+        Number(profile) >= (illustrated ? 3 : 2) &&
+        Number(profile) <= (illustrated ? 1024 : 255),
+    );
     cases.splice(0, cases.length, ...["full", "delta"].map((boundary) => ({ mode: "profile", boundary })));
   }
   if (process.argv.includes("--pdf-editions"))
@@ -71,6 +81,9 @@ try {
       context = await engine.launchPersistentContext(
         join(root, mode + "-" + boundary),
         {
+          userAgent: masked
+            ? "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+            : undefined,
           channel: engine === chromium ? channel : undefined,
           args:
             mode === "crash"
@@ -82,6 +95,10 @@ try {
               : [],
         },
       );
+      if (masked)
+        await context.addInitScript(() => {
+          Object.defineProperty(navigator, "vendor", { value: "" });
+        });
       context.on("page", (tab) =>
         tab.on("pageerror", (err) => errors.push(err.message)),
       );
@@ -124,7 +141,7 @@ try {
       await profileRestore(await open(), root, Number(profile), boundary, async () => {
         await launch();
         return open();
-      });
+      }, illustrated);
       assert.deepEqual(errors, []);
       await context.close();
       continue;
@@ -138,6 +155,21 @@ try {
         await checkStorage(await open(), cycle, Number(repeat));
         await context.close();
         assert.deepEqual(errors, []);
+        if (repairs && process.argv.includes("--round-trip") && engine === webkit) {
+          // Measure only our closed disposable WebKit profile. A clear()
+          // regression can pass every checksum but leak a full copy per run.
+          const files = (await readdir(root, { recursive: true })).filter((file) =>
+            file.endsWith(".blob"),
+          );
+          if (files.length) {
+            let bytes = 0;
+            for (const file of files) bytes += (await stat(join(root, file))).size;
+            console.log("WebKit retained", files.length, "blob files,", bytes, "bytes");
+            // 24 x 512px PNGs plus two revisions need under 24 MiB.
+            // Leave room for a second generation awaiting cleanup.
+            assert.ok(bytes < 72 * 1024 * 1024, "Unbounded file growth after clear and restore");
+          } else console.log("WebKit blob layout unavailable, skipped file growth check");
+        }
       }
       continue;
     }
