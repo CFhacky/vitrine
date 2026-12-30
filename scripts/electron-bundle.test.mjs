@@ -126,3 +126,31 @@ test(
     assert.doesNotMatch(invalid.stderr, /private-|\.mjs/);
   },
 );
+
+test(
+  "the Windows Electron fixture rejects extra state, hardlinked files and changed code",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "vitrine-bundle-win-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    for (const name of ["main.cjs", "preload.cjs", "index.html", "reader.js"])
+      await writeFile(join(dir, name), "original");
+    const extra = join(dir, "catalog.sqlite");
+    const reader = join(dir, "reader.js");
+    await writeFile(extra, "state");
+    await assert.rejects(withReadOnlyBundle(dir, assert.fail), /unexpected.*contents/i);
+    await unlink(extra);
+    await unlink(reader);
+    await link(join(dir, "main.cjs"), reader);
+    await assert.rejects(withReadOnlyBundle(dir, assert.fail), /regular bundle file/i);
+    await unlink(reader);
+    await writeFile(reader, "original");
+    await assert.rejects(
+      withReadOnlyBundle(dir, async (check) => {
+        await check();
+        await writeFile(reader, "modified");
+      }),
+      /bundle file changed/i,
+    );
+  },
+);

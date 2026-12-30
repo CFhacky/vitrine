@@ -52,6 +52,8 @@ try {
     ...process.env,
     VITRINE_ELECTRON_STATE: state,
     HOME: state,
+    APPDATA: state,
+    LOCALAPPDATA: state,
     XDG_CONFIG_HOME: state,
     XDG_CACHE_HOME: state,
     XDG_DATA_HOME: state,
@@ -64,7 +66,7 @@ try {
       const result = spawnSync(
         executable,
         [
-          "--ozone-platform=headless",
+          ...(process.platform === "win32" ? [] : ["--ozone-platform=headless"]),
           "--disable-gpu",
           "--user-data-dir=" + join(state, "profile"),
           join(app, "main.mjs"),
