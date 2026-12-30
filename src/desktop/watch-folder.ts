@@ -3,7 +3,7 @@ import { ignoreObserverRejection } from "./observer.ts";
 import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { openLocalLibrary } from "./local-library.ts";
+import { checkCatalogPin, openLocalLibrary, pinCatalog } from "./local-library.ts";
 
 export type ScanResult = { saved: number; missing: string[]; failed: string[] };
 
@@ -29,6 +29,7 @@ export async function watchFolder(
   // reconcileImage, so independently verify the watched folder before reporting loss.
   // stat follows a junction back to a moved directory. Match the canonical
   // path used by the catalog binding as well as the underlying directory.
+  const pin = options.existingOnly ? pinCatalog(directory) : undefined;
   const approved = await realpath(source).catch(throwSourceUnavailable);
   const identity = await stat(approved, { bigint: true }).catch(throwSourceUnavailable);
   async function checkSource() {
@@ -49,6 +50,7 @@ export async function watchFolder(
     approved,
     options.existingOnly ? "resume" : "open",
     identity,
+    pin,
   );
   const controller = new AbortController();
   const { signal } = controller;
@@ -71,6 +73,7 @@ export async function watchFolder(
     do {
       pending = false;
       await checkSource();
+      if (pin) checkCatalogPin(directory, pin);
       const tree = await scan?.();
       const files = tree?.files ?? (await readdir(approved, { withFileTypes: true }).catch(throwSourceUnavailable))
         .filter((file) => file.isFile() && watchedImage(file.name))
@@ -98,6 +101,7 @@ export async function watchFolder(
       }
       await checkSource();
       await tree?.checkFolders();
+      if (pin) checkCatalogPin(directory, pin);
       if (!signal.aborted) ignoreObserverRejection(report({ saved, missing, failed }));
     } while (pending && !signal.aborted);
   }

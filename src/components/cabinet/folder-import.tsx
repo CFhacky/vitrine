@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { formatBytes } from "@/lib/format";
 import {
+  FolderDrafts,
   folderSelection,
   planFolder,
   prepareFolder,
@@ -34,6 +35,7 @@ export function FolderImport({
   const input = useRef<HTMLInputElement>(null);
   const controller = useRef<AbortController | null>(null);
   const selection = useRef<FolderFile[]>([]);
+  const drafts = useRef<FolderDrafts | null>(null);
   const [stage, setStage] = useState<Stage>("idle");
   const [plan, setPlan] = useState<FolderPlan | null>(null);
   const [notice, setNotice] = useState("");
@@ -108,6 +110,7 @@ export function FolderImport({
     const abort = new AbortController();
     controller.current = abort;
     selection.current = [];
+    if (!mode) drafts.current = new FolderDrafts();
     regrouping.current = !!mode;
     setArchive(Array.isArray(source) ? !!source[0]?.archive : true);
     setView("");
@@ -125,11 +128,20 @@ export function FolderImport({
         : await (await import("@/lib/archive-selection")).archiveFiles(source, abort.signal);
       const next = await planFolder(files, mode, abort.signal);
       if (!abort.signal.aborted) {
+        if (mode) drafts.current?.restore(next);
         selection.current = files;
         setPlan(next);
       }
     } catch (error) {
-      if (!abort.signal.aborted) setIssue(errorText(error));
+      if (!abort.signal.aborted) {
+        // Regrouping reads metadata again. A failed read must leave the
+        // original selection editable, without carrying it to another pick.
+        if (mode && plan && Array.isArray(source)) {
+          selection.current = source;
+          setPlan(plan);
+          setIssue("Could not regroup these chapters. Your previous selection is still available.");
+        } else setIssue(errorText(error));
+      }
     } finally {
       if (controller.current === abort) {
         controller.current = null;
@@ -156,6 +168,7 @@ export function FolderImport({
     controller.current?.abort();
     controller.current = null;
     selection.current = [];
+    drafts.current = null;
     setStage("idle");
     setArchive(false);
     setView("");
@@ -181,6 +194,7 @@ export function FolderImport({
       const { saved, skipped } = await runLocalImport(() => saveFolder(books));
       setPlan(null);
       selection.current = [];
+      drafts.current = null;
       setNotice(
         saved + (saved === 1 ? " page" : " pages") + " added · " + skipped + " already saved",
       );
@@ -332,6 +346,7 @@ export function FolderImport({
                             onChange={(event) =>
                               edit(i, (group) => {
                                 group.title = event.target.value;
+                                drafts.current?.rememberTitle(group);
                               })
                             }
                           />
@@ -387,6 +402,7 @@ export function FolderImport({
                             onChange={(event) =>
                               edit(i, (g) => {
                                 g.chapters[j].label = event.target.value;
+                                drafts.current?.rememberLabel(g.chapters[j]);
                               })
                             }
                           />

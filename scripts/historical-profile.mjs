@@ -14,7 +14,8 @@ import { build } from "vite";
 const revision = "307861a8e00cbe4066ad87cae5a2f58dab02aa5e";
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "vitrine-history-"));
-const engine = { chromium, firefox, webkit }[process.env.VITRINE_BROWSER || "chromium"];
+const browserName = process.env.VITRINE_BROWSER || "chrome";
+const engine = { chrome: chromium, msedge: chromium, chromium, firefox, webkit }[browserName];
 const origin = "https://history.invalid/";
 
 // Pin the first cabinet's actual storage, ordering, grouping and reading
@@ -57,7 +58,7 @@ async function bundle(entry, src) {
 async function launch(profile, script, operation) {
   const context = await engine.launchPersistentContext(join(root, profile), {
     headless: true,
-    channel: engine === chromium ? "chromium" : undefined,
+    channel: engine === chromium ? browserName : undefined,
   });
   try {
     await context.route("**/*", (route) =>

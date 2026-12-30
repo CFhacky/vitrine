@@ -596,6 +596,10 @@ async function exercise() {
   await button(p, "Reading settings").press("Enter");
   await p.getByLabel("Layout").selectOption("scroll");
   await button(p, "Done").press("Enter");
+  // Radix restores the Reading settings trigger asynchronously after unmount.
+  // Wait for that focus handoff before moving focus to Next page.
+  await p.getByRole("dialog", { name: "Reading settings" }).waitFor({ state: "hidden" });
+  await p.locator('button[aria-label="Reading settings"]:focus').waitFor({ timeout: 3000 });
   const previous = button(p, "Previous page");
   const next = button(p, "Next page");
   async function atPage(control, chapter, index) {

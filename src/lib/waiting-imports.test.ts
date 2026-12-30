@@ -83,3 +83,18 @@ test("restored extension fields stay attached even when a peer moves an equivale
   assert.deepEqual(latest, [right, left]);
   assert.deepEqual(editWaiting(latest, left, "remove", first.key), [right]);
 });
+
+test("recovery drill: reject repeated selections without rejecting distinct printed releases", () => {
+  const url = "https://example.org/chapter-12.1";
+  const other = "https://example.org/chapter-12.10";
+  const job = { url, from: "", to: "", selected: [url, other] };
+  assert.deepEqual(readWaiting(JSON.stringify([job])), [job]);
+  for (const selected of [
+    [url, url],
+    [url, other, other],
+  ]) {
+    assert.throws(() => readWaiting(JSON.stringify([{ ...job, selected }])), {
+      message: "Could not read the saved import queue.",
+    });
+  }
+});

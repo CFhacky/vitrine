@@ -125,6 +125,7 @@ test("flat book digest matches the original image, not the ZIP or filename", asy
   );
 });
 import {
+  FolderDrafts,
   folderSelection,
   planFolder,
   prepareFolder,
@@ -216,6 +217,77 @@ test("same file in same folder is skipped, changed copies are flagged", async ()
     () => newPages(book, [{ ...saved, title: "Chapter 1 Page 2" }]),
     /changed/,
   );
+});
+
+test("folder edits follow paths and exact series membership across regrouping", async () => {
+  const metadata = (series: string, artist: string) =>
+    `<ComicInfo><Series>${series}</Series><Writer>${artist}</Writer></ComicInfo>`;
+  const files = [
+    fileAt("Volumes/ComicInfo.xml", metadata("Collected", "Editor")),
+    fileAt("Volumes/A/ComicInfo.xml", metadata("First", "A")),
+    fileAt("Volumes/B/ComicInfo.xml", metadata("Second", "B")),
+    fileAt("Volumes/A/Chapter 1/1.png"),
+    fileAt("Volumes/B/Chapter 1/1.png"),
+  ];
+  const drafts = new FolderDrafts();
+  const library = await planFolder(files, "library");
+  const [first, second] = library.series;
+  first.title = "Volume A";
+  second.title = "Volume B";
+  drafts.rememberTitle(first);
+  drafts.rememberTitle(second);
+  first.chapters[0].label = "Chapter 9";
+  drafts.rememberLabel(first.chapters[0]);
+
+  const merged = await planFolder(files, "series");
+  drafts.restore(merged);
+  const [group] = merged.series;
+  assert.equal(group.title, "Collected");
+  assert.deepEqual(
+    group.chapters.map((chapter) => [chapter.label, chapter.artist]),
+    [
+      ["Chapter 9", "Editor"],
+      ["Chapter 1", "Editor"],
+    ],
+  );
+  group.chapters[1].selected = false;
+  group.title = "Bundle";
+  drafts.rememberTitle(group);
+
+  const split = await planFolder(files, "library");
+  drafts.restore(split);
+  assert.deepEqual(
+    split.series.map(({ title, chapters: [ch] }) => [title, ch.label, ch.artist]),
+    [
+      ["Volume A", "Chapter 9", "A"],
+      ["Volume B", "Chapter 1", "B"],
+    ],
+  );
+  const again = await planFolder(files, "series");
+  again.series[0].chapters.reverse();
+  drafts.restore(again);
+  assert.equal(again.series[0].title, "Bundle");
+  const fresh = await planFolder(files, "library");
+  new FolderDrafts().restore(fresh);
+  assert.equal(fresh.series[0].title, "First");
+  assert.equal(fresh.series[0].chapters[0].label, "Chapter 1");
+});
+
+test("blank folder drafts stay blank for validation", async () => {
+  const files = [fileAt("Book/Chapter 3/1.png")];
+  const drafts = new FolderDrafts();
+  const [series] = (await planFolder(files)).series;
+  series.title = "";
+  series.chapters[0].label = "";
+  drafts.rememberTitle(series);
+  drafts.rememberLabel(series.chapters[0]);
+  const regrouped = await planFolder(files, "library");
+  drafts.restore(regrouped);
+  assert.equal(regrouped.series[0].title, "");
+  assert.equal(regrouped.series[0].chapters[0].label, "");
+  assert.throws(() => folderSelection(regrouped), /series name/);
+  regrouped.series[0].title = "Book";
+  assert.throws(() => folderSelection(regrouped), /different label/);
 });
 
 test("malformed, oversized, empty or cancelled folder imports produce no page batch", async () => {

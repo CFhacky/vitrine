@@ -31,6 +31,7 @@ export function readWaiting(raw: string | null): WaitingImport[] {
             !row.selected.length ||
             row.selected.length > 500 ||
             row.selected[0] !== row.url ||
+            new Set(row.selected).size !== row.selected.length ||
             row.selected.some(
               (url: unknown) => typeof url !== "string" || !/^https?:\/\//i.test(url),
             ))),

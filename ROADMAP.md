@@ -810,3 +810,38 @@ Branch `antigravity/vitrine-1-0`, isolated worktree `I:\repos\vitrine-1-0`, base
   - Windows Chrome `159.0.8154.113` browser suites: **18/19 passed** (`import-regression`, `queue` standalone after a transient `queue-restart.mjs:355` timeout during full verify, `library`, `book --native`, `notebook` `27/27`, `audit`, `metadata`, `journal`, `versionchange`, `restore`, `shelf-removal`, `stitch`, `ocr`, `text-search`, `accessibility`, `visual`, `backup-snapshot` `6/6`, `offline-book`).
   - `privacy-browser.mjs`: **6 unexpected GETs** observed in both Chrome and Edge, **all** injected by host-installed AdGuard Desktop (`http://local.adguard.org/...`, 2 per `goto` × 3 navigations); **zero** unexpected requests from Vitrine. Test kept strict without allowlisting AdGuard.
 - **Still open**: Physical removable drives, physical touch devices, manual screen readers, clean Windows installer/upgrades/rollback, Electron binary on this host (not installed), and independent release review. Next: selective ports from sibling Codex branches (`178e4c6`, `a58d9a6`/`a39c75b`, `9621f58`, `a1d1fa8`), large backup/recovery/ZIP64 runs, and the 6-fixture Windows startup matrix.
+
+### Selective Codex ports, large recovery & Windows startup matrix · checkpoint 2 · 2026-12-30 UTC
+
+Continued on `antigravity/vitrine-1-0` (`I:\repos\vitrine-1-0`) from [d1890f6](https://github.com/CFhacky/vitrine/commit/d1890f6b47fc70c2ce546f54bf88cf2f20bd646a). Fetched `origin`: `origin/codex/vitrine-collector-preview` had only two owner-pause `ROADMAP.md` commits (`d02ed9c`, `e52a3c0`).
+
+- **Selective Codex ports integrated** (zero `codex/*` branch edits, zero overlap with `offline-resume.ts`):
+  - `178e4c6` + `e38fe79`: Reject duplicate release URLs within each restored waiting selection in [waiting-imports.ts](src/lib/waiting-imports.ts) (+ regression test in [waiting-imports.test.ts](src/lib/waiting-imports.test.ts)).
+  - `a39c75b`: Wired `pinCatalog`/`checkCatalogPin` into [watch-folder.ts](src/desktop/watch-folder.ts), closed child watchers in `sanitize()` in [watch-tree.ts](src/desktop/watch-tree.ts), and added [watch-tree-cleanup.test.ts](src/desktop/watch-tree-cleanup.test.ts).
+  - `a1d1fa8`: Added `FolderDrafts` and failed-regroup preview restore in [folder-import.ts](src/lib/folder-import.ts), [folder-import.tsx](src/components/cabinet/folder-import.tsx), and [book-import.test.ts](src/lib/book-import.test.ts).
+  - `9621f58`: Retired faulted idle OCR workers in [ocr-worker.ts](src/lib/ocr-worker.ts) (+ test), generalized `createBitmapDecoder` with 90 s bounded visual decode slot in [ocr-decode.ts](src/lib/ocr-decode.ts) / [visual-match.ts](src/lib/visual-match.ts) (+ test), added per-field `updatePiece(..., expected)`, `fallbackShelves`/`storedPlacement`, `placementChanged` reload, and `tagPieces` length guard in [cabinet-store.ts](src/lib/cabinet-store.ts), plus `useDraft` in [inspector.tsx](src/components/cabinet/inspector.tsx).
+  - `a58d9a6`: Clear-all staleness guard in [import-coordinator.ts](src/lib/import-coordinator.ts), [app.tsx](src/components/cabinet/app.tsx), and [cabinet-store.ts](src/lib/cabinet-store.ts) (preserving `c0cecc9`'s `detachStoredBlobs()` per-key deletion loop), wired [stale-clear.mjs](scripts/stale-clear.mjs) into [queue-browser.mjs](scripts/queue-browser.mjs) + [queue-fixture.tsx](scripts/queue-fixture.tsx), and added cross-tab stale-clear assertions in [shelf-removal.mjs](scripts/shelf-removal.mjs).
+- **Windows test & focus fixes**:
+  - [text-search-browser.mjs](scripts/text-search-browser.mjs): Fixed the exact continuous-reader focus failure recorded in Codex paused commit `a037e27` by waiting for Radix `Reading settings` focus handoff before moving focus to `Next page` (`3/3` consecutive passes).
+  - [queue-restart.mjs](scripts/queue-restart.mjs): Also wait for `vitrine-import-worker` lock release alongside `vitrine-restore` before asserting the peer page-ID conflict refusal.
+  - [historical-profile.mjs](scripts/historical-profile.mjs): Launch `process.env.VITRINE_BROWSER || "chrome"` via `channel` when using Chromium-family browsers (`5/5` passed on Windows Chrome).
+- **Verification results** (Windows x64, Node `22.16.0`, Chrome `159.0.8154.113`, Python `3.13.4`):
+  - `npm run typecheck`, scoped ESLint (`16` source/test files + `7` script files), `npm run build` (`1.27s` client, `1.09s` Nitro): all exit `0`.
+  - `npm test`: **`657/657` pass, `0` fail, `11` skipped** (`97.9s`, +8 tests).
+  - Chrome suites: `shelf-removal` (`7/7`), `queue-browser` (`21/21` incl. `staleClear`), `book-browser --native`, `ocr-browser`, `visual-browser`, `notebook-browser` (`27/27`), `text-search-browser` (`3/3` consecutive), `historical-profile` (`5/5`).
+  - `npm run test:recovery`: PASS (`97.7s`).
+  - `restore-browser.mjs --profile=1024 --illustrated`: PASS (`38.1s`; full `62,111,619` B verify `1,127 ms` / restore `1,633 ms`; delta `636,335` B verify `2,470 ms` / restore `1,554 ms`; `1,024/1,024` SHA & pixel ordinals decoded).
+  - `restore-browser.mjs --crash`: PASS (`38.3s`, all three crash boundaries).
+  - `zip64-check.mjs --large`: PASS (`21.7s`; `1,025` entries, `4,299,350,136` B, write `14,341 ms`, writer RSS `174 MiB`, Python `3.13.4` CRC & SHA-256 readback).
+  - `book-browser.mjs --large`: PASS (`27.5s`; `4,295,156,158` B ZIP64 selective last-chapter pick in `374 ms`).
+
+#### Windows startup baseline (`scripts/startup-browser.mjs`, Chrome `159.0.8154.113`, medians)
+
+| Fixture | Pages | Seed bytes | Store read | Gallery | First readable | Next page | Longest task | JS heap MiB | Working set MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| compact | 50 | 3,120,714 | 4 ms | 720 ms | 995 ms | 25 ms | 63 ms | 5 | 509 |
+| scan | 50 | 26,466,995 | 3 ms | 716 ms | 1,102 ms | 75 ms | 60 ms | 5 | 539 |
+| scan | 1,000 | 529,339,900 | 77 ms | 898 ms | 1,187 ms | 75 ms | 58 ms | 6 | 595 |
+| scan | 5,000 | 2,646,699,500 | 304 ms | 1,390 ms | 1,702 ms | 75 ms | 77 ms | 9 | 686 |
+
+`1,000 compact` timed out during seeding on Windows Chrome (the `compact` harness skips the 50-template cache used by `scan` and calls `canvas.toBlob` `1,000` times synchronously); `5,000 compact` was not run after `1,000 compact` stalled. `restore-browser.mjs --profile=2048` is rejected by this branch's `<= 1024` assertion.

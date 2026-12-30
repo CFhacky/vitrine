@@ -335,7 +335,7 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
         const { held } = await navigator.locks.query();
         return (
           localStorage.getItem("vitrine-waiting-v1") === "[]" &&
-          !held.some((lock) => lock.name === "vitrine-restore")
+          !held.some((lock) => lock.name === "vitrine-restore" || lock.name === "vitrine-import-worker")
         );
       });
       assert.deepEqual(requests, [first.slice(2)], "reimport downloaded a transferred original");
