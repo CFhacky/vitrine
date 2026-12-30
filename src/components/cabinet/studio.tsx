@@ -66,6 +66,7 @@ export function Studio({series, busy, onPdf, onSave}: {
   const sources = useRef<HTMLDivElement>(null);
   const order = useRef<HTMLOListElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  const volumePicker = useRef<HTMLSelectElement>(null);
   const pendingFocus = useRef<number | "sources" | null>(null);
 
   // Adding a chapter disables its source button. Moves at either edge
@@ -122,6 +123,7 @@ export function Studio({series, busy, onPdf, onSave}: {
       setProjects(next);
       load(value);
       setNote(message);
+      return true;
     } catch {
       setNote("Could not save. Check available browser storage.");
     }
@@ -133,7 +135,10 @@ export function Studio({series, busy, onPdf, onSave}: {
   function forget() {
     if (!window.confirm("Delete this saved volume? Chapters stay in your library.")) return;
     const remaining = projects.filter(p => p.id !== project.id);
-    persist(remaining, remaining[0] ?? newVolume(series[0]), "Volume deleted.");
+    // Delete disappears with the last volume. Return to the picker even
+    // when another volume remains, so a second Enter cannot delete it.
+    if (persist(remaining, remaining[0] ?? newVolume(series[0]), "Volume deleted."))
+      volumePicker.current?.focus();
   }
   async function exportVolume(kind: "files" | "pdf") {
     if (!ready) return;
@@ -172,7 +177,7 @@ export function Studio({series, busy, onPdf, onSave}: {
         </header>
         <div className="vs-fields">
           <label>Saved volumes
-            <select value={project.id} onChange={e => {
+            <select ref={volumePicker} value={project.id} onChange={e => {
               if (draft && !window.confirm("Discard unsaved changes?")) return;
               load(projects.find(p => p.id === e.target.value) ?? newVolume(series[0]));
             }}>

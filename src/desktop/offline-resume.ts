@@ -148,6 +148,11 @@ export async function openResumableBook(directory: string) {
       }
       return { status: "unavailable" };
     },
+    // Host only. Do not add catalog identities to renderer messages.
+    transferPosition() {
+      const saved = this.resume();
+      return saved.status === "ready" ? book.identity(saved.ordinal) : null;
+    },
     async read(ordinal: number, signal?: AbortSignal) {
       const turn = ++generation;
       lastRead = undefined;

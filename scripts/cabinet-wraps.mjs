@@ -87,9 +87,24 @@ export async function checkCabinetWraps(page) {
         el.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
     }), String(control) + " lost visible focus after resizing to " + width);
   };
-  await print("PDF paper").selectOption("B5");
-  await print("Duplex binding").focus();
-  await print("Duplex binding").selectOption("right");
+  const checkChoice = async (name, value) => {
+    const field = print(name);
+    await field.selectOption(value);
+    assert.ok(await field.evaluate((el) => {
+      const readout = el.nextElementSibling;
+      const rect = readout.getBoundingClientRect();
+      return document.activeElement === el && readout.innerText === el.selectedOptions[0].text &&
+        rect.height > 0 && rect.top >= -1 && rect.bottom <= innerHeight + 1 &&
+        readout.scrollWidth <= readout.clientWidth;
+    }), name + " should show the complete selection at 200% text");
+  };
+  await print("PDF paper").focus();
+  await checkChoice("PDF paper", "B5");
+  await page.keyboard.press("Tab"); // Minimum margin
+  await page.keyboard.press("Tab");
+  await checkChoice("Orientation", "auto");
+  await page.keyboard.press("Tab");
+  await checkChoice("Duplex binding", "right");
   await page.keyboard.press("Tab");
   const gutter = print("Extra inner margin");
   await checkResize(gutter, 568, 320);
@@ -138,6 +153,18 @@ export async function checkCabinetWraps(page) {
   console.log(
     "PASS fifteen nested Escape returns including desktop, mobile and Studio breakpoint changes.",
   );
+  await resize(320, 240, 200);
+  await open("Save volume");
+  const saved = print("Saved volumes");
+  await button("Delete volume").waitFor();
+  page.once("dialog", (confirm) => confirm.accept());
+  await open("Delete volume");
+  await page.getByText("Volume deleted.").waitFor();
+  assert.equal(await saved.inputValue(), "");
+  await checkResize(saved, 320, 240);
+  await page.keyboard.press("Tab");
+  assert.ok(await print("Series").evaluate(el => el === document.activeElement));
+  console.log("PASS Studio returns to the visible volume picker after deleting the last saved volume.");
 }
 
 // A partially visible text input matches :focus-visible even on a mouse

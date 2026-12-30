@@ -1,3 +1,5 @@
+import { buildLibrary, type LibraryPiece } from "./library.ts";
+import { PROGRESS_KEY } from "./progress.ts";
 import { uniqueJsonNames } from "./backup-json.ts";
 import { EXPORT_HISTORY_KEY, readExports } from "./export-history.ts";
 import { validReadingList } from "./read-later.ts";
@@ -7,11 +9,15 @@ import { SERIES_METADATA_KEY, decodeSeriesRecords } from "./series-metadata.ts";
 import { STUDIO_KEY, readVolumes } from "./studio.ts";
 import { WAITING_KEY, readWaiting } from "./waiting-imports.ts";
 
+// A desktop position carries one confirmed page, never a replacement for
+// the browser's entire progress record. It is neither stored nor recaptured.
+export const TRANSFER_POSITION_KEY = "vitrine-transfer-position-v1";
+
 // Keep capture, restore and startup recovery on the same set of keys.
 // Shelf-specific reader settings are collected separately by shelf ID.
 export const backupKeys: readonly string[] = [
   EXPORT_HISTORY_KEY, SERIES_METADATA_KEY, WAITING_KEY, STUDIO_KEY, NOTEBOOK_KEY,
-  "vitrine-progress", "vitrine-covers", "vitrine-theme", "vitrine-blocked-hashes",
+  PROGRESS_KEY, "vitrine-covers", "vitrine-theme", "vitrine-blocked-hashes",
 ];
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -55,6 +61,49 @@ function progress(value: unknown) {
   });
 }
 
+function invalidPosition(): never {
+  throw Error("Invalid transfer position. Restore cancelled.");
+}
+
+function transferPosition(values: Record<string, string | null>) {
+  const raw = values[TRANSFER_POSITION_KEY];
+  if (Object.keys(values).length !== 1 || typeof raw !== "string") invalidPosition();
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    invalidPosition();
+  }
+  if (
+    !record(value) || Object.keys(value).length !== 3 || !uniqueJsonNames(raw) ||
+    !Array.isArray(value.seen) || value.seen.length !== 1 ||
+    !Array.isArray(value.history) || value.history.length !== 1 ||
+    !record(value.page) || Object.keys(value.page).length !== 1
+  ) invalidPosition();
+  const [[chapter, page]] = Object.entries(value.page);
+  if (
+    !id(chapter) || typeof page !== "string" || !id(page) ||
+    value.seen[0] !== page || value.history[0] !== page
+  ) invalidPosition();
+  return { chapter, page };
+}
+
+// Only active pages can be opened. Resolve the one announced page using
+// the reader's grouping rules, without indexing a second copy of the book.
+export function validateTransferPosition(
+  values: Record<string, string | null>,
+  pages: LibraryPiece[],
+  shelves: { id: string; name: string }[],
+) {
+  if (!Object.hasOwn(values, TRANSFER_POSITION_KEY)) return;
+  const { chapter, page } = transferPosition(values);
+  const target = pages.find((row) => row.id === page);
+  const shelf = shelves.find((row) => row.id === target?.shelfId);
+  if (!target || !shelf ||
+      buildLibrary([target], [shelf], new Set(), "unsorted")[0]?.chapters[0]?.key !== chapter)
+    invalidPosition();
+}
+
 function reader(value: unknown) {
   return (
     record(value) &&
@@ -95,7 +144,7 @@ function validate(key: string, raw: string) {
     case WAITING_KEY:
       readWaiting(raw);
       break;
-    case "vitrine-progress":
+    case PROGRESS_KEY:
       if (!progress(JSON.parse(raw))) return false;
       break;
     case "vitrine-covers":
@@ -119,6 +168,10 @@ export function validateBackupPreferences(
   values: Record<string, string | null>,
 ): void {
   if (!record(values)) throw new Error("Invalid backup preferences.");
+  if (Object.hasOwn(values, TRANSFER_POSITION_KEY)) {
+    transferPosition(values);
+    return;
+  }
   for (const [key, raw] of Object.entries(values)) {
     if (raw === null) continue;
     // Unknown extension names and reader shelf IDs may contain private
@@ -144,6 +197,23 @@ export function preferenceChanges(
   storage: Pick<Storage, "getItem">,
 ) {
   validateBackupPreferences(values);
+  if (Object.hasOwn(values, TRANSFER_POSITION_KEY)) {
+    if (!allowed.includes(PROGRESS_KEY)) return [];
+    const { chapter, page } = transferPosition(values);
+    const before = storage.getItem(PROGRESS_KEY);
+    // Refuse to overwrite unreadable browser data or duplicate JSON fields.
+    validateBackupPreferences({ [PROGRESS_KEY]: before });
+    const prior = JSON.parse(before ?? "{}");
+    const seen: string[] = prior.seen ?? [];
+    const history: string[] = prior.history ?? [];
+    const after = JSON.stringify({
+      ...prior,
+      seen: seen.includes(page) ? seen : [...seen, page],
+      history: [page, ...history.filter((id) => id !== page)].slice(0, 60),
+      page: { ...prior.page, [chapter]: page },
+    });
+    return before === after ? [] : [{ key: PROGRESS_KEY, before, after }];
+  }
   return [...new Set(allowed)]
     .filter((key) => Object.hasOwn(values, key))
     .map((key) => ({ key, before: storage.getItem(key), after: values[key] }))

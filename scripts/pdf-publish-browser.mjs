@@ -1,7 +1,9 @@
 // Run from the repo root after npm ci: node scripts/pdf-publish-browser.mjs [page count] [lazy|array]
+// Add --readers for a marked run with Python 3, PyMuPDF and Poppler pdftoppm.
 // Synthetic, local browser benchmark. PDF encoder and browser download only.
 // Excludes app startup, file imports and any physical printer.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +12,7 @@ import { PDFDocument, PDFDict, PDFName } from "pdf-lib";
 import { build } from "vite";
 import { heap, measure } from "./publish-memory.mjs";
 
+const readers = process.argv.includes("--readers");
 const count = Number(process.argv[2] ?? 48);
 const mode = process.argv[3] ?? "lazy";
 assert.ok(Number.isSafeInteger(count) && count >= 1 && count <= 500);
@@ -24,7 +27,7 @@ try {
     entry,
     `
     import {chapterPdf} from "../src/lib/chapter-pdf";
-    window.makePdf = async ({count,mode}) => {
+    window.makePdf = async ({count,mode,readers}) => {
       const source = [];
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
@@ -39,6 +42,17 @@ try {
         ctx.fillStyle="black";
         ctx.font="bold 96px serif";
         ctx.fillText(String(n+1),76,422);
+        if (readers) {
+          // Explicit ordinals at both edges distinguish a repeated, clipped,
+          // rotated or reversed page from an intact page of the same size.
+          for (let bit = 0; bit < 12; bit++) {
+            const set = (0xA00 | (n + 1)) & (1 << bit);
+            ctx.fillStyle = set ? "black" : "white";
+            ctx.fillRect(bit * 64, 0, 64, 64);
+            ctx.fillStyle = set ? "white" : "black";
+            ctx.fillRect(bit * 64, 960, 64, 64);
+          }
+        }
         const image=await new Promise(resolve=>canvas.toBlob(resolve,"image/png"));
         if (!image) throw Error("Could not encode a test page");
         source.push(image);
@@ -47,6 +61,28 @@ try {
       async function* inputs() {
         for (const [i,blob] of source.entries())
           yield { bytes:new Uint8Array(await blob.arrayBuffer()),mime:blob.type,chapter:i%12===0?"Chapter "+(i/12+1):undefined };
+      }
+      if (readers) {
+        const stop = new AbortController();
+        let requested = 0, closed = false;
+        async function* cancelDuringRead() {
+          try {
+            for (const blob of source) {
+              const pending = blob.arrayBuffer();
+              if (++requested === Math.min(count, 2)) stop.abort();
+              yield {bytes:new Uint8Array(await pending), mime:blob.type};
+            }
+          } finally {
+            closed = true;
+          }
+        }
+        try {
+          await chapterPdf(cancelDuringRead(), undefined, { signal:stop.signal });
+          throw Error("Cancelled PDF reached serialization");
+        } catch (error) {
+          if (error.name !== "AbortError" || !closed || requested !== Math.min(count, 2))
+            throw error;
+        }
       }
       // Start sampling after generating the fixture. Array mode also works
       // on builds that predate support for iterators.
@@ -105,12 +141,20 @@ try {
   });
   const [download, result] = await Promise.all([
     page.waitForEvent("download", { timeout: 180000 }),
-    page.evaluate((options) => window.makePdf(options), { count, mode }),
+    page.evaluate((options) => window.makePdf(options), { count, mode, readers }),
   ]);
   running = false;
   await polling;
   samples.push(await measure(browserCdp));
   heapSamples.push(await heap(renderer));
+  if (readers) {
+    console.log("PASS Stop during a pending browser image read closed the source before retry.");
+    execFileSync(
+      process.platform === "win32" ? "python" : "python3",
+      [join(root, "scripts/check-published-pages.py"), await download.path(), String(count)],
+      { stdio: "inherit" },
+    );
+  }
   const bytes = await readFile(await download.path());
   assert.equal(bytes.length, result.outputBytes);
   const doc = await PDFDocument.load(bytes);

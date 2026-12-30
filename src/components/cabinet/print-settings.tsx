@@ -2,6 +2,10 @@ import type { StudioChapter as Chapter } from "@/lib/studio";
 import { outputPages } from "@/lib/volume-spreads";
 import { MARGINS_MM, PAPERS, GUTTERS, printPlacement, type PrintPreset } from "@/lib/print-layout";
 
+const paperLabels = { image: "Image size · 1 pt per pixel", ...PAPERS };
+const orientations = { portrait: "Portrait", landscape: "Landscape", auto: "Match each image" };
+const bindings = { none: "No gutter", left: "Left on first page", right: "Right on first page" };
+
 function printEstimate(chapters: Chapter[], print: PrintPreset) {
   let min = Infinity;
   for (const chapter of chapters) {
@@ -40,13 +44,13 @@ export function PrintSettings({
               );
             }}
           >
-            <option value="image">Image size · 1 pt per pixel</option>
-            {Object.entries(PAPERS).map(([key, name]) => (
+            {Object.entries(paperLabels).map(([key, name]) => (
               <option key={key} value={key}>
                 {name}
               </option>
             ))}
           </select>
+          <span aria-hidden="true">{paperLabels[print?.paper ?? "image"]}</span>
         </label>
         {print && (
           <>
@@ -76,10 +80,11 @@ export function PrintSettings({
                   onChange({ ...print, orientation: e.target.value as PrintPreset["orientation"] })
                 }
               >
-                <option value="portrait">Portrait</option>
-                <option value="landscape">Landscape</option>
-                <option value="auto">Match each image</option>
+                {Object.entries(orientations).map(([value, name]) => (
+                  <option key={value} value={value}>{name}</option>
+                ))}
               </select>
+              <span aria-hidden="true">{orientations[print.orientation]}</span>
             </label>
             <label>
               Duplex binding
@@ -96,10 +101,11 @@ export function PrintSettings({
                   });
                 }}
               >
-                <option value="none">No gutter</option>
-                <option value="left">Left on first page</option>
-                <option value="right">Right on first page</option>
+                {Object.entries(bindings).map(([value, name]) => (
+                  <option key={value} value={value}>{name}</option>
+                ))}
               </select>
+              <span aria-hidden="true">{bindings[print.binding?.side ?? "none"]}</span>
             </label>
             {print.binding && (
               <label>

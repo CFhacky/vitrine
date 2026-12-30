@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { preferenceChanges, validateBackupPreferences as check } from "./backup-preferences.ts";
+import { backupKeys, preferenceChanges, TRANSFER_POSITION_KEY, validateTransferPosition, validateBackupPreferences as check } from "./backup-preferences.ts";
 import { emptyMetadata } from "./series-metadata.ts";
 
 test("preflight accepts current preferences without mutating them", () => {
@@ -176,4 +176,113 @@ test("known JSON settings reject duplicate names without logging the key or prio
     "vitrine-future": raw,
     "vitrine-progress": JSON.stringify({ seen: [String.raw`{ "a":1, "a":2 } \\`], page: { seen: "p" } }),
   });
+});
+
+const chapter = "s\nseries";
+const position = { seen: ["p"], history: ["p"], page: { [chapter]: "p" } };
+const transfer = { [TRANSFER_POSITION_KEY]: JSON.stringify(position) };
+const key = "vitrine-progress";
+
+test("a single transfer visit merges into browser progress without storing a transfer key", () => {
+  const prior = {
+    seen: ["a"],
+    history: ["a", "p", "b"],
+    page: { earlier: "a", [chapter]: "b" },
+    rtl: false,
+    fit: "height",
+    bookmarks: ["a"],
+    exported: ["earlier"],
+    readLater: [{ anchor: "b", shelf: "s", series: "Story", chapter: "Next" }],
+    future: { detail: "kept" },
+  };
+  const before = JSON.stringify(prior, null, 2);
+  const reads: string[] = [];
+  const storage = {
+    getItem(k: string) {
+      reads.push(k);
+      return before;
+    },
+  };
+  const changes = preferenceChanges(transfer, backupKeys, storage);
+  assert.deepEqual(reads, [key]);
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].key, key);
+  assert.equal(changes[0].before, before);
+  const after = changes[0].after!;
+  assert.deepEqual(JSON.parse(after), {
+    ...prior,
+    seen: ["a", "p"],
+    history: ["p", "a", "b"],
+    page: { earlier: "a", [chapter]: "p" },
+  });
+  assert.deepEqual(preferenceChanges(transfer, backupKeys, { getItem: () => after }), []);
+  assert.deepEqual(preferenceChanges(transfer, [], storage), []);
+  assert.equal(backupKeys.includes(TRANSFER_POSITION_KEY), false);
+  assert.deepEqual(preferenceChanges(transfer, backupKeys, { getItem: () => null }), [
+    { key, before: null, after: JSON.stringify(position) },
+  ]);
+  // A real full backup still replaces progress instead of merging it.
+  assert.deepEqual(preferenceChanges({ [key]: JSON.stringify(position) }, backupKeys, storage), [
+    { key, before, after: JSON.stringify(position) },
+  ]);
+});
+
+test("transfer rejects ambiguous position settings and unreadable progress without reporting private values", () => {
+  const rejects = (error: unknown) => error instanceof Error && !error.message.includes("private");
+  for (const value of [
+    null,
+    {},
+    { ...position, fit: "page" },
+    { ...position, history: [] },
+    { ...position, history: ["other"] },
+    { ...position, seen: ["p", "q"] },
+    { ...position, seen: ["x"] },
+    { ...position, page: { a: "p", b: "p" } },
+    { ...position, page: { a: "x" } },
+    { ...position, page: { "": "p" } },
+  ])
+    assert.throws(
+      () => check({ [TRANSFER_POSITION_KEY]: JSON.stringify(value) }),
+      /Invalid transfer position/,
+    );
+  for (const raw of [
+    null,
+    "private",
+    '{"seen":["private"],"seen":["p"],"history":["p"],"page":{"a":"p"}}',
+  ]) {
+    assert.throws(() => check({ [TRANSFER_POSITION_KEY]: raw }), rejects);
+  }
+  for (const raw of [null, "{}", JSON.stringify(position)])
+    assert.throws(() => check({ ...transfer, [key]: raw }), /Invalid transfer position/);
+  for (const raw of ["private", '{"seen":["private"],"seen":[]}', '{"readLater":[null]}']) {
+    assert.throws(() => preferenceChanges(transfer, backupKeys, { getItem: () => raw }), rejects);
+  }
+});
+
+test("position must resolve to an active page in its actual chapter", () => {
+  const page = {
+    id: "p",
+    shelfId: "s",
+    title: "Image",
+    sourcePage: "series",
+    host: "",
+    savedAt: 0,
+    order: 0,
+    mime: "image/png",
+    width: 1,
+    height: 1,
+  };
+  const shelves = [{ id: "s", name: "Volume" }];
+  validateTransferPosition(transfer, [page], shelves);
+  for (const pages of [
+    [],
+    [{ ...page, id: "other" }],
+    [{ ...page, sourcePage: "other" }],
+    [{ ...page, shelfId: "unsorted" }],
+  ])
+    assert.throws(
+      () => validateTransferPosition(transfer, pages, shelves),
+      /Invalid transfer position/,
+    );
+  assert.throws(() => validateTransferPosition(transfer, [page], []), /Invalid transfer position/);
 });

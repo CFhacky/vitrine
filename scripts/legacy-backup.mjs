@@ -438,3 +438,143 @@ export async function restoreSparsePage(open) {
     "PASS malformed metadata refused, aborted v1 restore rolled back, retry retained tag and order defaults through split, relink, repair, Undo and reload.",
   );
 }
+
+// A one-page desktop handoff is a patch to reading progress. The next
+// incremental backup must instead be a complete snapshot of the browser.
+export async function restorePosition(open) {
+  const marker = "vitrine-transfer-position-v1";
+  const progress = "vitrine-progress";
+  const file = archive((copy) => {
+    copy.preferences = {
+      [marker]: JSON.stringify({ seen: ["p"], history: ["p"], page: { [key]: "p" } }),
+    };
+  });
+  const prior = {
+    seen: ["retired"],
+    page: { earlier: "retired" },
+    history: ["retired"],
+    rtl: false,
+    fit: "height",
+    bookmarks: ["retired"],
+    readLater: [{ anchor: "retired", shelf: "s", series: "Ash", chapter: "11" }],
+  };
+  const before = {
+    [progress]: JSON.stringify(prior, null, 2),
+    "vitrine-notebook-v1": JSON.stringify(
+      [
+        {
+          id: "retired",
+          series: "Ash",
+          chapter: "11",
+          page: 1,
+          text: "Keep this.",
+          tags: [],
+          changed: "2026-12-30",
+        },
+      ],
+      null,
+      2,
+    ),
+    "vitrine-reader:s": '{"mode":"spread"}',
+    "vitrine-theme": "mono",
+  };
+  const owner = await open();
+  const result = await owner.evaluate(
+    async ({ bytes, before, progress, marker }) => {
+      const api = window.vitrine;
+      const full = new Blob([new Uint8Array(bytes)]);
+      const copy = await api.decodeBackup(full);
+      const keys = [...api.backupKeys, "vitrine-reader:s"];
+      const restore = () => api.restoreCabinetCopy(copy, keys);
+      const snapshot = () => Object.fromEntries(Object.entries(localStorage));
+      for (const [key, value] of Object.entries(before)) localStorage.setItem(key, value);
+      const add = IDBObjectStore.prototype.add;
+      let interrupted = false;
+      IDBObjectStore.prototype.add = function (...args) {
+        const req = add.apply(this, args);
+        if (this.name === "pieces")
+          req.addEventListener("success", () => {
+            interrupted = JSON.parse(localStorage.getItem(progress)).history[0] === "p";
+            this.transaction.abort();
+          });
+        return req;
+      };
+      let failed = false;
+      try {
+        await restore();
+      } catch {
+        failed = true;
+      } finally {
+        IDBObjectStore.prototype.add = add;
+      }
+      const rollback = [
+        interrupted,
+        failed,
+        await api.recoverInterruptedRestore(),
+        (await api.readRawCabinet()).pages.length,
+        snapshot(),
+      ];
+      await restore();
+      const { library, journal, preferences } = await api.captureWithPreferences(
+        api.readRawCabinet,
+        { keys: api.backupKeys, storage: localStorage },
+      );
+      const delta = await api.encodeBackup(
+        { pages: library.pages, shelves: library.shelves, journal, preferences },
+        full,
+      );
+      const index = new DataView(await delta.slice(0, 4).arrayBuffer()).getUint32(0);
+      const saved = snapshot();
+      const stop = new AbortController();
+      const cancelled = await api
+        .decodeBackup(delta, full, {
+          signal: stop.signal,
+          onProgress: ({ phase, completed }) => {
+            if (phase === "verify" && completed) stop.abort();
+          },
+        })
+        .then(
+          () => false,
+          (error) => error.name === "AbortError",
+        );
+      const restored = await api.decodeBackup(delta, full);
+      if (Object.hasOwn(restored.preferences, marker))
+        throw Error("Transfer key leaked into incremental backup");
+      // Restore into a second empty cabinet in this disposable profile.
+      await api.refreshForImport();
+      await api.clearAllPieces();
+      localStorage.clear();
+      await api.restoreCabinetCopy(restored, keys);
+      return { rollback, saved, cancelled, payload: delta.size - 68 - index };
+    },
+    { bytes: Array.from(file), before, progress, marker },
+  );
+  assert.deepEqual(result.rollback, [true, true, "none", 0, before]);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.payload, 0);
+  assert.deepEqual(result.saved, {
+    ...before,
+    [progress]: JSON.stringify({
+      ...prior,
+      seen: ["retired", "p"],
+      page: { earlier: "retired", [key]: "p" },
+      history: ["p", "retired"],
+    }),
+  });
+  await owner.close();
+  const reopened = await open();
+  assert.deepEqual(
+    await reopened.evaluate(async () => {
+      const { pages } = await window.vitrine.readRawCabinet();
+      return [
+        Object.fromEntries(Object.entries(localStorage)),
+        pages[0].id,
+        Array.from(new Uint8Array(await pages[0].blob.arrayBuffer())),
+      ];
+    }),
+    [result.saved, "p", Array.from(png)],
+  );
+  console.log(
+    "PASS desktop position rollback, retained notebook and settings, cancelled verification, incremental restore and exact page bytes.",
+  );
+}

@@ -90,7 +90,8 @@ try {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
       "base64",
     );
-    const nativeOnly = process.argv.includes("--native-only");
+    const carry = process.argv.includes("--native-position");
+    const nativeOnly = carry || process.argv.includes("--native-only");
     if (nativeOnly || process.argv.includes("--native")) {
       const { openLocalLibrary } = await import("../src/desktop/local-library.ts");
       const nativeRoot = join(dir, "catalog");
@@ -154,12 +155,23 @@ try {
       assert.equal(run("check", nativeRoot).verified, 6);
       const transfer = join(dir, "test.vitrine");
       const detached = join(dir, "detached.vitrine");
-      const receipt = run("transfer", nativeRoot, transfer, title);
+      if (carry) {
+        const { openResumableBook } = await import("../src/desktop/offline-resume.ts");
+        const book = await openResumableBook(nativeRoot);
+        try {
+          assert.equal(book.resume().status, "none");
+          assert.deepEqual((await book.read(5)).bytes, images[4]);
+          book.remember(5);
+        } finally {
+          book.close();
+        }
+      }
+      const receipt = run(carry ? "transfer-position" : "transfer", nativeRoot, transfer, title);
       assert.equal(receipt.state, "transferred");
       assert.equal(receipt.bytes, (await readFile(transfer)).length);
       const target = await freshPage();
       const action = (name) => target.getByRole("button", { name, exact: true });
-      // Transfers omit browser preferences. Even the original spelling
+      // Ordinary transfers omit browser preferences. Even the original spelling
       // of an existing notebook must survive the restore and the next delta.
       await target.evaluate(() => localStorage.setItem("vitrine-notebook-v1", "[ ]"));
       await action("Cabinet backup").click();
@@ -193,11 +205,23 @@ try {
       await target.locator(".vt-volume").filter({ hasText: title }).waitFor();
       await target.reload();
       assert.equal(await target.evaluate(() => localStorage.getItem("vitrine-notebook-v1")), "[ ]");
-      await action("Start reading").click();
+      if (carry) {
+        await target.locator(".vt-feature").getByText(/Page 2 of 3/).waitFor();
+        assert.equal(await target.evaluate(() => localStorage.getItem("vitrine-transfer-position-v1")), null);
+      }
+      await action(carry ? "Resume" : "Start reading").click();
       await target
         .locator(".vr-stage img")
         .first()
         .evaluate((img) => img.decode());
+      if (carry) {
+        const pixel = await target.locator(".vr-stage img").first().evaluate((img) => {
+          const ctx = document.createElement("canvas").getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          return Array.from(ctx.getImageData(1, 1, 1, 1).data);
+        });
+        assert.deepEqual(pixel, [170, 40, 90, 255]);
+      }
       const readPages = async () => {
         const c = window.cabinet;
         const pages = c
@@ -292,6 +316,16 @@ try {
         ),
         true,
       );
+      if (carry) {
+        await fresh.locator(".vt-feature").getByText(/Page 2 of 3/).waitFor();
+        const position = await fresh.evaluate(() => {
+          const { history, seen } = JSON.parse(localStorage.getItem("vitrine-progress"));
+          const saved = window.cabinet.getCabinetSnapshot().pieces.find(p => p.id === history[0]);
+          return [history.length, seen.length, saved.notes];
+        });
+        assert.deepEqual(position, [1, 1, title + "/" + names[4]]);
+        console.log("PASS one desktop position resumed at the expected chapter, page and pixel and survived a fresh incremental restore.");
+      }
       await fresh.context().close();
       assert.deepEqual(errors, []);
       console.log(

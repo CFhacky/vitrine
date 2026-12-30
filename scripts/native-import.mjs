@@ -151,7 +151,19 @@ async function transfer(db, directory, name, title) {
   const { parent, check } = await destinationParent(path);
   requireOutside(await realpath(directory), parent);
   const file = join(parent, basename(path));
-  const data = await previewTransfer(db, title, signal);
+  let position;
+  if (action === "transfer-position") {
+    const { openResumableBook } = await import("../src/desktop/offline-resume.ts");
+    const book = await openResumableBook(directory);
+    try {
+      position = book.transferPosition();
+      if (!position)
+        throw new Guidance("No current reading position. Confirm the page or use transfer without progress.");
+    } finally {
+      book.close();
+    }
+  }
+  const data = await previewTransfer(db, title, signal, position);
   signal.throwIfAborted();
   const pending = join(parent, ".vitrine-export-" + randomUUID());
   check();
@@ -278,10 +290,11 @@ try {
     ["check", 1],
     ["snapshot", 2],
     ["transfer", 3],
+    ["transfer-position", 3],
   ]);
   if (usage.get(action) !== args.length || args.some((value) => !value.trim()))
     throw new Guidance(
-      "Use stage or reference INPUT NEW_CATALOG, resume, watch-copy, watch-reference or check-source INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer CATALOG NEW.vitrine TITLE.",
+      "Use stage or reference INPUT NEW_CATALOG, resume, watch-copy, watch-reference or check-source INPUT CATALOG, check CATALOG, snapshot CATALOG PARENT or transfer[-position] CATALOG NEW.vitrine TITLE.",
     );
   if (action === "stage" || action === "reference") await stage(...args);
   else if (action === "check-source") await checkSource(...args);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
+import { pdfPartName, parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
 
 test("a chapter title becomes the series, and the number stays a number", () => {
   assert.equal(seriesTitle("Record of Ragnarok Chapter 10"), "Record of Ragnarok");
@@ -160,4 +160,12 @@ test("reusing parsed sources preserves each page's host and title correction", (
     const chapter = series?.chapters.find(item => item.pieces.some(p => p.id === page.id));
     assert.equal(chapter?.track, storedChapterId(page));
   }
+});
+
+test("mixed PDF names preserve both the ordinal and range on UTF-8 filesystems", () => {
+  const name = pdfPartName(10001, "𠮷".repeat(64), "-Chapter-012.10");
+  assert.ok(Buffer.byteLength(name) <= 255);
+  assert.match(name, /^10001-𠮷+-Chapter-012\.10\.pdf$/u);
+  assert.equal(pdfPartName(3, "", "Chapter-015"), "0003-Chapter-015.pdf");
+  assert.equal(pdfPartName(1, "The Sea", "-ch-1-10"), "0001-The-Sea-ch-1-10.pdf");
 });

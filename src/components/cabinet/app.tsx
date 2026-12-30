@@ -110,6 +110,7 @@ import {
   isCreditInsert,
   pageFile,
   pageIndex,
+  pdfPartName,
   safeSegment,
   seriesTitle,
   storedChapterId,
@@ -1702,10 +1703,10 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     // Keep each file's metadata tied to its own chapters.
     const mixed = chosen.some(item => item.shelfId !== chosen[0].shelfId);
     const collectionTitle = "Vitrine collection";
-    const seriesSlug = mixed ? "vitrine-collection" : (chosen[0]?.seriesName || "vitrine")
+    const seriesSlug = mixed ? "vitrine-collection" : safeSegment((chosen[0]?.seriesName || "vitrine")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "") || "vitrine";
+      .replace(/^-|-$/g, "") || "vitrine");
     const spreads = spreadLookup(volume?.chapters ?? []);
     const rotations = new Map(volume?.chapters.flatMap(ch => [...(ch.rotations ?? [])]));
     const crops = new Map(volume?.chapters.flatMap(ch => [...(ch.crops ?? [])]));
@@ -1783,7 +1784,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       if (mode === "combined") {
         const pages = loadPages(chosen,volume?.matter);
         const title = mixed ? collectionTitle : chosen[0].seriesName;
-        const pdf = await chapterPdf(pages, undefined, {...options, print: volume?.print, title});
+        const pdf = await chapterPdf(pages, undefined, {...options, signal, print: volume?.print, title});
         const firstNum = chosen[0]?.number;
         const lastNum = chosen.at(-1)?.number;
         const fileName = volume ? safeSegment(volume.title) + ".pdf" :
@@ -1813,17 +1814,17 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
             const pages = loadPages(slice);
             const mixedPart = slice.some(item => item.shelfId !== slice[0].shelfId);
             const title = mixedPart ? collectionTitle : slice[0].seriesName;
-            const pdf = await chapterPdf(pages, undefined, {...options, title});
-            const prefix = mixed ? safeSegment(title) : seriesSlug;
+            const pdf = await chapterPdf(pages, undefined, {...options, signal, title});
+            const prefix = mixed ? title : seriesSlug;
             const first = slice[0]?.number;
             const last = slice.at(-1)?.number;
-            const name =
-              slice.length === 1 && first != null
-                ? (mixed ? prefix + "-" : "") + safeSegment(chapterFolder(first, slice[0].label)) + ".pdf"
-                : !mixedPart && first != null && last != null
-                  ? `${prefix}-ch-${first}-${last}.pdf`
-                  : `${prefix}-part-${Math.floor(i / chunkSize) + 1}.pdf`;
-            yield { name: String(i + 1).padStart(4, "0") + "-" + name, blob: pdf };
+            const single = slice.length === 1 && first != null;
+            const ending = single
+              ? (mixed ? "-" : "") + safeSegment(chapterFolder(first, slice[0].label))
+              : !mixedPart && first != null && last != null
+                ? `-ch-${first}-${last}`
+                : `-part-${Math.floor(i / chunkSize) + 1}`;
+            yield { name: pdfPartName(i + 1, single && !mixed ? "" : prefix, ending), blob: pdf };
           }
         }
         const files = { length: Math.ceil(chapters.length / chunkSize), produce: parts };
