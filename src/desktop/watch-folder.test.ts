@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { writeFileSync } from "node:fs";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -114,4 +115,85 @@ test("all concurrent closes wait until the in-flight scan has stopped", async (t
   assert.equal(watcher.rescan(), undefined);
   assert.deepEqual(reports, []);
   assert.deepEqual(errors, []);
+});
+
+test("a nonrecursive watch reports only missing images inside its scope", async (t) => {
+  const { source, output, bytes, open, reports, errors } = await fixture(t);
+  await mkdir(join(source, "nested"));
+  const names = ["nested/a.png", ".hidden.png", "panel.bin", "gone.PNG"];
+  const db = await openLocalLibrary(output, source);
+  try {
+    for (const name of names) await writeFile(join(source, name), bytes);
+    await db.ingest(names, "copy");
+  } finally {
+    db.close();
+  }
+  await unlink(join(source, "gone.PNG"));
+  const active = await open();
+  try {
+    await active.rescan();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reports.at(-1), { saved: 0, missing: ["gone.PNG"], failed: [] });
+  } finally {
+    await active.close();
+  }
+});
+
+test("a replacement folder at the same path must not report the original inventory missing", async (t) => {
+  const { source, output, bytes, open, reports, errors } = await fixture(t);
+  await writeFile(join(source, "original.png"), bytes);
+  const active = await open();
+  try {
+    await active.rescan();
+    reports.length = 0;
+    await rename(source, source + "-offline");
+    await mkdir(source);
+    await active.rescan();
+    assert.deepEqual(reports, []);
+    assert.ok(errors.some((error) => /source.*changed/i.test(String(error))));
+  } finally {
+    await active.close();
+  }
+  const offline = await openLocalLibrary(output);
+  try {
+    assert.equal(offline.list().length, 1);
+    assert.deepEqual(await offline.read(1), bytes);
+  } finally {
+    offline.close();
+  }
+});
+
+test("a catalog write error stops the scan without mislabelling images and restart retries", async (t) => {
+  const { source, output, bytes, open, reports, errors } = await fixture(t);
+  for (const name of ["a.png", "b.png"]) await writeFile(join(source, name), bytes);
+  const init = await openLocalLibrary(output, source);
+  init.close();
+  const sql = new DatabaseSync(join(output, "catalog.sqlite"));
+  try {
+    // Force SQLite itself to reject publication, independently of the image reader.
+    sql.exec(
+      "CREATE TRIGGER refuse BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'catalog unavailable'); END",
+    );
+    const watcher = await open();
+    try {
+      await watcher.rescan();
+      assert.deepEqual(reports, []);
+      assert.ok(errors.some((error) => String(error).includes("catalog unavailable")));
+      assert.equal(sql.prepare("SELECT count(*) AS n FROM history").get()?.n, 0);
+    } finally {
+      await watcher.close();
+    }
+    sql.exec("DROP TRIGGER refuse");
+  } finally {
+    sql.close();
+  }
+  errors.length = 0;
+  const retry = await open();
+  try {
+    await retry.rescan();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reports[0], { saved: 2, missing: [], failed: [] });
+  } finally {
+    await retry.close();
+  }
 });

@@ -62,8 +62,8 @@ try {
     headless: true,
   });
   const errors = [];
-  async function freshCabinet() {
-    const page = await browser.newPage({
+  async function freshCabinet(profile) {
+    const page = profile ? await profile.newPage() : await browser.newPage({
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
     });
@@ -145,7 +145,24 @@ try {
   }
   if (process.env.VITRINE_SPLIT_BENCH) {
     const { splitStudy } = await import("./split-study.mjs");
-    await splitStudy(await freshCabinet(), Number(process.env.VITRINE_SPLIT_BENCH));
+    const count = Number(process.env.VITRINE_SPLIT_BENCH);
+    if (process.argv.includes("--disk-profile")) {
+      // Use an isolated persistent profile with the normal disk quota. Never
+      // select an existing profile or modify browser storage limits.
+      const profile = await chromium.launchPersistentContext(join(dir, "profile"), {
+        channel: process.env.VITRINE_BROWSER || "chrome",
+        headless: true,
+        viewport: { width: 1280, height: 844 },
+        acceptDownloads: true,
+      });
+      try {
+        await splitStudy(await freshCabinet(profile), count);
+      } finally {
+        await profile.close();
+      }
+    } else {
+      await splitStudy(await freshCabinet(), count);
+    }
   }
   if (process.env.VITRINE_STUDIO_BENCH) {
     const {studioZip64} = await import("./studio-zip64.mjs");

@@ -1717,6 +1717,8 @@ function ReadyCabinet() {
               if (written === count) setPdfProgress({done:total,total});
             });
           } catch (error) {
+            if (error instanceof DOMException && error.name === "QuotaExceededError")
+              throw Error("Not enough space to save ZIP64. Check the destination, free space or export fewer chapters to a new file.");
             if (!signal.aborted && error instanceof DOMException && error.name === "AbortError")
               throw Error("ZIP64 write interrupted. Check the destination before retrying.");
             throw error;

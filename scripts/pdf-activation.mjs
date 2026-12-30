@@ -1,9 +1,11 @@
 import { strict as assert } from "node:assert";
 import { PDFDocument } from "pdf-lib";
+import { checkSplitControls } from "./pdf-controls.mjs";
 
 // Hold a generated cover until Chromium's actual transient activation expires.
 // Do not mock userActivation. The test picker writes only to a temporary origin.
 export async function checkPdfActivation(page, snapshot) {
+  await checkSplitControls(page);
   const button = (name) => page.getByRole("button", { name, exact: true });
   const baseline = await snapshot(page);
   const downloads = [];

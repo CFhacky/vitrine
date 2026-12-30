@@ -1,8 +1,14 @@
 // One snapshot per host invocation. Only the desktop host supplies roots.
 import { Worker, parentPort, workerData, isMainThread } from "node:worker_threads";
+import { storageFailure } from "./storage-failure.ts";
 import { openLocalLibrary } from "./local-library.ts";
 
-type Result = { id: string; state: "saved" | "pending" | "removed"; pages: number };
+type Result = {
+  id: string;
+  state: "saved" | "pending" | "removed";
+  pages: number;
+  blockedBy?: ReturnType<typeof storageFailure>;
+};
 type Task = { directory: string; source: string };
 
 async function drain({ directory, source }: Task, signal: AbortSignal) {
@@ -15,13 +21,17 @@ async function drain({ directory, source }: Task, signal: AbortSignal) {
       try {
         const pages = await catalog.resumeCopy(id, signal);
         result = { id, state: "saved", pages };
-      } catch {
+      } catch (error) {
         // Never retry a failed item in a tight loop. A competing worker
         // or explicit cancellation may already have removed it.
         const remains = catalog.hasPendingCopy(id);
         result = { id, state: remains ? "pending" : "removed", pages: 0 };
+        const blockedBy = storageFailure(error);
+        if (blockedBy) result.blockedBy = blockedBy;
       }
       parentPort!.postMessage(result);
+      // Leave the remaining jobs in their original order for the next run.
+      if (result.blockedBy) break;
     }
   } finally {
     catalog.close();

@@ -2,6 +2,9 @@
 // Add --stream-pdfs to measure ZIP64 writes to a disposable origin-private file instead.
 // Add --python-reader to verify one PDF at a time with Python 3 and PyMuPDF
 // (tested with 1.26.6). Set PYTHON to override the python3 executable.
+// --disk-profile uses a temporary persistent Chromium profile.
+// --quota-retry tests an actual failed overwrite between saves (2–12 chapters,
+// --stream-pdfs, same destination, no trace wrapper).
 // Add --ten-first to reverse the grouping schedule (ten chapters, one, ten).
 // With --stream-pdfs, --fresh-destinations removes each verified OPFS file
 // before using a new name. --trace-splits logs live PSS, progress and I/O
@@ -212,9 +215,22 @@ export async function splitStudy(page, count) {
   await click("Select all");
   const cdp = await browser.newBrowserCDPSession();
   const direct = process.argv.includes("--stream-pdfs");
+  const storage = process.argv.includes("--trace-splits")
+    ? await page.context().newCDPSession(page)
+    : null;
+  async function capacity(run, stage) {
+    if (!storage) return;
+    const { usage, quota, overrideActive } = await storage.send("Storage.getUsageAndQuota", {
+      origin: new URL(page.url()).origin,
+    });
+    console.log(JSON.stringify({ run: run + 1, stage, cdpUsage: usage, cdpQuota: quota, overrideActive }));
+  }
   const settle = !direct && process.argv.includes("--settle-downloads");
   const fresh = process.argv.includes("--fresh-destinations");
   const trace = process.argv.includes("--trace-splits");
+  const pressure = process.argv.includes("--quota-retry");
+  if (pressure) assert.ok(direct && !fresh && !trace && count >= 2 && count <= 12,
+    "Use --quota-retry with --stream-pdfs, 2–12 chapters, no --trace-splits or --fresh-destinations");
   const sizes = process.argv.includes("--ten-first") ? [100, 10, 100] : [10, 100, 10];
   assert.ok(!fresh || direct, "--fresh-destinations requires --stream-pdfs");
   if (trace) {
@@ -250,9 +266,14 @@ export async function splitStudy(page, count) {
   for (const [run, size] of sizes.entries()) {
     if (direct && (run === 0 || fresh || trace))
       await page.evaluate(prepareDestination, { fresh, trace, run: run + 1 });
+    await capacity(run, "before export");
     await click("PDF (" + count + ")");
     const mode = size === 10 ? "One PDF per chapter (ZIP)" : "Split every 10 chapters (ZIP)";
     await page.getByLabel(mode, { exact: true }).check();
+    if (pressure && run === 1) {
+      const { checkQuotaRetry } = await import("./split-quota.mjs");
+      await checkQuotaRetry(page);
+    }
     const samples = [await measure(cdp)];
     const start = performance.now();
     const report = (stage) => {
@@ -287,6 +308,11 @@ export async function splitStudy(page, count) {
         await page
           .getByRole("progressbar", { name: "PDF pages prepared" })
           .waitFor({ state: "hidden", timeout: 240000 });
+        if (await page.getByRole("dialog").count())
+          console.log(
+            "Export result",
+            await page.evaluate(() => window.exportMessages().slice(-1)),
+          );
         assert.equal(
           await page.getByRole("dialog").count(),
           0,
@@ -303,6 +329,7 @@ export async function splitStudy(page, count) {
       report("saved");
     } catch (error) {
       report("failed");
+      await capacity(run, "after failure");
       throw error;
     } finally {
       running = false;
@@ -324,6 +351,7 @@ export async function splitStudy(page, count) {
       download = copy;
     }
     const result = await verify(download, hashes, size, direct);
+    await capacity(run, "verified");
     if (fresh) await page.evaluate(() => window.removeStudy());
     await page.waitForFunction(
       (n) => JSON.parse(localStorage.getItem("vitrine-export-history-v1") ?? "[]").length === n,
@@ -363,6 +391,7 @@ export async function splitStudy(page, count) {
       JSON.stringify({ revokeMs: delays, afterRevoke, afterThreeSeconds: await measure(cdp) }),
     );
   }
+  await storage?.detach();
   await cdp.detach();
   await page.close();
 }
