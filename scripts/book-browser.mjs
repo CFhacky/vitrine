@@ -23,6 +23,8 @@ try {
     join(dir, "entry.tsx"),
     `
     import "../src/styles.css";
+    import * as cabinet from "../src/lib/cabinet-store";
+    window.cabinet=cabinet;
     import {createRoot} from "react-dom/client";
     import {CabinetApp} from "../src/components/cabinet/app";
     createRoot(document.getElementById("root")!).render(<CabinetApp/>);
@@ -123,8 +125,8 @@ try {
     );
     // Select an actual directory in a local browser profile via the visible control.
     const shelfDir = join(dir, "Stories");
-    const bookRows = async () =>
-      page.evaluate(async () => {
+    const bookRows = async (tag = "folder") =>
+      page.evaluate(async (tag) => {
         const db = await new Promise((resolve, reject) => {
           const r = indexedDB.open("vitrine");
           r.onsuccess = () => resolve(r.result);
@@ -138,7 +140,7 @@ try {
           });
           return Promise.all(
             items
-              .filter((item) => item.tags.includes("folder"))
+              .filter((item) => item.tags.includes(tag))
               .sort((a, b) => a.order - b.order)
               .map(async (row) => ({
                 name: row.notes,
@@ -150,7 +152,7 @@ try {
         } finally {
           db.close();
         }
-      });
+      }, tag);
     for (const label of ["Chapter 10", "Chapter 2"]) {
       const destination = join(shelfDir, label);
       await mkdir(destination, { recursive: true });
@@ -358,6 +360,116 @@ try {
     console.log(
       "PASS offline PDF import, rendered pixels, dimensions, duplicate rejection, bad header and original PDF byte readback after reload.",
     );
+
+    const ownership = await page.evaluate(async () => {
+      const { getCabinetSnapshot, pieceBlob, removePieces, restorePieces } = window.cabinet;
+      const pages = () => getCabinetSnapshot().pieces.filter((p) => p.tags.includes("PDF render"));
+      const first = pages().find((p) => p.pdfSource);
+      const row = { piece: first, blob: pieceBlob(first.id) };
+      const state = () => [pages().length, pages().filter((p) => p.pdfSource).length];
+      const states = [];
+      const update = IDBCursor.prototype.update;
+      IDBCursor.prototype.update = function (...args) {
+        const result = update.apply(this, args);
+        this.source.transaction.abort();
+        return result;
+      };
+      try {
+        await removePieces([first.id]);
+        throw Error("Expected abort");
+      } catch (error) {
+        if (error.message === "Expected abort") throw error;
+      } finally {
+        IDBCursor.prototype.update = update;
+      }
+      states.push(state());
+      await removePieces([first.id]);
+      states.push(state());
+      await restorePieces([row]);
+      states.push(state());
+      await removePieces([first.id]);
+      states.push(state());
+      return states;
+    });
+    assert.deepEqual(ownership, [
+      [2, 1],
+      [1, 1],
+      [2, 1],
+      [1, 1],
+    ]);
+    await page.reload();
+    await button("Cabinet backup").click();
+    await page.getByText("Original PDFs (1)").click();
+    const [retained] = await Promise.all([
+      page.waitForEvent("download"),
+      button("Save original PDF").click(),
+    ]);
+    assert.deepEqual(await readFile(await retained.path()), book.buffer);
+    await button("Close").click();
+    await page.evaluate(async () => {
+      const c = window.cabinet;
+      await c.removePieces(
+        c
+          .getCabinetSnapshot()
+          .pieces.filter((p) => p.tags.includes("PDF render"))
+          .map((p) => p.id),
+      );
+    });
+    await page.reload();
+    await button("Cabinet backup").click();
+    assert.equal(await page.getByText(/Original PDFs/).count(), 0);
+    await button("Close").click();
+    console.log(
+      "PASS PDF original transfer abort, deletion, undo, byte-exact reload and final removal.",
+    );
+    const { ZipWriter, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
+    const { createWriteStream } = await import("node:fs");
+    const { Writable } = await import("node:stream");
+    const { stat, statfs } = await import("node:fs/promises");
+    const zipPath = join(dir, "Longbook.zip");
+    const large = process.argv.includes("--large");
+    const { bsize, bavail } = await statfs(dir);
+    if (large && bsize * bavail < 6 * 1024 ** 3) throw Error("Need 6 GiB free");
+    const writer = new ZipWriter(Writable.toWeb(createWriteStream(zipPath, { flags: "wx" })), {
+      level: 0,
+      zip64: true,
+      useWebWorkers: false,
+      bufferedWrite: false,
+    });
+    await writer.add("Chapter 1/1.png", new BlobReader(new Blob([bytes])));
+    if (large) {
+      const padding = new Blob([new Uint8Array(4 * 1024 * 1024)]);
+      for (let i = 0; i < 1024; i++)
+        await writer.add("other/" + i + ".bin", new BlobReader(padding));
+    }
+    await writer.add("Chapter 2/2.png", new BlobReader(new Blob([bytes])));
+    await writer.close();
+    const { size } = await stat(zipPath);
+    if (large) assert.ok(size > 2 ** 32);
+    if (!(await button("Large ZIP").isVisible())) await button("Add titles").click();
+    const [picker] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      button("Large ZIP").click(),
+    ]);
+    const start = performance.now();
+    await picker.setFiles(zipPath);
+    const panel = page.getByRole("dialog");
+    await panel.getByRole("checkbox").first().uncheck();
+    await button("Preview Longbook/Chapter 2").click();
+    await panel.getByAltText("Preview of 2.png").waitFor();
+    await button("Import selected").click();
+    await button("Done").click();
+    await page.reload();
+    const selected = await bookRows("archive");
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0].name, "Longbook/Chapter 2/2.png");
+    assert.deepEqual(selected[0].bytes, Array.from(bytes));
+    assert.equal(selected[0].digest, createHash("sha256").update(bytes).digest("hex"));
+    assert.deepEqual(errors, []);
+    console.log("PASS ZIP64 picker, selected last chapter only, preview, reload and exact bytes.", {
+      size,
+      ms: Math.round(performance.now() - start),
+    });
   }
 } finally {
   try {

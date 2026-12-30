@@ -12,9 +12,13 @@ import { chapterLabel, seriesTitle } from "./library.ts";
 import { pageDigest } from "./page-digest.ts";
 import type { Piece } from "./cabinet-store.ts";
 
+export type FolderFile = Pick<File, "name" | "size" | "webkitRelativePath" | "arrayBuffer"> & {
+  archive?: boolean;
+};
+
 type ChapterPlan = {
   path: string;
-  files: File[];
+  files: FolderFile[];
   label: string;
   artist: string;
   selected: boolean;
@@ -31,13 +35,12 @@ function compare(a: string, b: string) {
 }
 
 export async function planFolder(
-  files: File[],
+  files: FolderFile[],
   mode?: FolderPlan["layout"],
 ): Promise<FolderPlan> {
-  if (files.length > MAX_ENTRIES)
-    throw Error("Select a smaller folder with at most 4,096 files.");
-  const byFolder = new Map<string, File[]>();
-  const info = new Map<string, File>();
+  if (files.length > MAX_ENTRIES) throw Error("Select a smaller folder with at most 4,096 files.");
+  const byFolder = new Map<string, FolderFile[]>();
+  const info = new Map<string, FolderFile>();
   const seen = new Set<string>();
   let root = "",
     ignored = 0;
@@ -49,9 +52,7 @@ export async function planFolder(
       parts.some((p) => !p || p === "." || p === ".." || /[\\:\0]/.test(p)) ||
       parts.at(-1) !== file.name.normalize("NFC")
     )
-      throw Error(
-        "Can't read the folder structure. Choose a folder of images.",
-      );
+      throw Error("Can't read the folder structure. Choose a folder of images.");
     if (!root) root = parts[0];
     if (parts[0] !== root) throw Error("Choose one root folder at a time.");
     if (
@@ -66,8 +67,7 @@ export async function planFolder(
     seen.add(key);
     const dir = parts.slice(0, -1).join("/");
     if (!picture.test(path)) {
-      if (file.size > 256 * 1024)
-        throw Error("ComicInfo file exceeds 256 KiB: " + path);
+      if (file.size > 256 * 1024) throw Error("ComicInfo file exceeds 256 KiB: " + path);
       info.set(dir, file);
       continue;
     }
@@ -82,24 +82,16 @@ export async function planFolder(
   const dirs = [...byFolder.keys()].sort(compare);
   const looksLibrary = dirs.every((dir) => {
     const parts = dir.split("/");
-    return (
-      parts.length >= 3 &&
-      !/^(?:vol(?:ume)?|book|part)[._\s-]*\d/i.test(parts[1])
-    );
+    return parts.length >= 3 && !/^(?:vol(?:ume)?|book|part)[._\s-]*\d/i.test(parts[1]);
   });
   const layout = mode ?? (looksLibrary ? "library" : "series");
   const groups = new Map<string, FolderPlan["series"][number]>();
-  const metaCache = new Map<
-    File,
-    Promise<Awaited<ReturnType<typeof readComicInfo>>>
-  >();
+  const metaCache = new Map<FolderFile, Promise<Awaited<ReturnType<typeof readComicInfo>>>>();
   for (const dir of dirs) {
     const parts = dir.split("/");
     const leaf = parts.at(-1)!;
     const seriesRoot =
-      layout === "library" && parts.length > 1
-        ? parts.slice(0, 2).join("/")
-        : root;
+      layout === "library" && parts.length > 1 ? parts.slice(0, 2).join("/") : root;
     const xml = info.get(dir) ?? info.get(seriesRoot);
     if (xml && !metaCache.has(xml))
       metaCache.set(
@@ -115,9 +107,7 @@ export async function planFolder(
     const label =
       chapterLabel(leaf) ??
       (number ? chapterLabel("Chapter " + number) : null) ??
-      (/^\d{1,5}(?:\.\d+)?$/.test(leaf) && dir !== seriesRoot
-        ? "Chapter " + leaf
-        : null) ??
+      (/^\d{1,5}(?:\.\d+)?$/.test(leaf) && dir !== seriesRoot ? "Chapter " + leaf : null) ??
       "Chapter " + (group.chapters.length + 1);
     const ordered = byFolder.get(dir)!.sort((a, b) => compare(a.name, b.name));
     group.chapters.push({
@@ -147,11 +137,8 @@ export function folderSelection(plan: FolderPlan) {
     if (!active.length) continue;
     const name = group.title.trim().replace(/\s+/g, " ").toLowerCase();
     if (!name || name.length > 40 || name === "unsorted")
-      throw Error(
-        "Enter a series name of 1–40 characters other than Unsorted.",
-      );
-    if (titles.has(name))
-      throw Error("Use distinct series names or select one series.");
+      throw Error("Enter a series name of 1–40 characters other than Unsorted.");
+    if (titles.has(name)) throw Error("Use distinct series names or select one series.");
     titles.add(name);
     const labels = new Set<string>();
     for (const ch of active) {
@@ -166,9 +153,7 @@ export function folderSelection(plan: FolderPlan) {
       chapters++;
       for (const f of ch.files) {
         if (!f.size || f.size > MAX_IMAGE)
-          throw Error(
-            "Empty image or file over 32 MiB: " + f.webkitRelativePath,
-          );
+          throw Error("Empty image or file over 32 MiB: " + f.webkitRelativePath);
         bytes += f.size;
         count++;
       }
@@ -176,9 +161,7 @@ export function folderSelection(plan: FolderPlan) {
   }
   if (!count) throw Error("Choose at least one chapter.");
   if (bytes > MAX_BOOK)
-    throw Error(
-      "Select up to 256 MiB at a time. Deselect chapters to import in batches.",
-    );
+    throw Error("Select up to 256 MiB at a time. Deselect chapters to import in batches.");
   return { count, bytes, chapters };
 }
 
@@ -187,11 +170,7 @@ type Progress = (done: number, total: number) => void;
 
 // Browsers can retain the original file handle. Snapshot bytes instead,
 // so future edits to a file on disk cannot alter the archived page.
-export async function prepareFolder(
-  plan: FolderPlan,
-  signal?: AbortSignal,
-  onProgress?: Progress,
-) {
+export async function prepareFolder(plan: FolderPlan, signal?: AbortSignal, onProgress?: Progress) {
   const { count } = folderSelection(plan);
   const books: Prepared[] = [];
   let done = 0;
@@ -201,13 +180,26 @@ export async function prepareFolder(
       if (!ch.selected) continue;
       const label = chapterLabel(ch.label)!;
       const folderKey = await pageDigest(new Blob([ch.path]));
+      const archive = ch.files[0]?.archive;
+      const position =
+        archive &&
+        ch.path
+          .split("/")
+          .at(-1)
+          ?.match(/^(\d{4})-/)?.[1];
+      const key = archive
+        ? "zip-" + (await pageDigest(new Blob([plan.root])))
+        : "folder-" + folderKey;
       const sourcePage =
-        "archive://local/folder-" + folderKey + "/" + encodeURIComponent(label);
+        "archive://local/" +
+        key +
+        "/" +
+        (position ? "position-" + position + "/" : "") +
+        encodeURIComponent(label);
       for (const [index, file] of ch.files.entries()) {
         signal?.throwIfAborted();
         const bytes = new Uint8Array(await file.arrayBuffer());
-        if (bytes.length !== file.size)
-          throw Error("File changed during import: " + file.name);
+        if (bytes.length !== file.size) throw Error("File changed during import: " + file.name);
         const { mime, blob, size, sourceDigest } = await validatePage(
           bytes,
           file.webkitRelativePath,
@@ -216,8 +208,7 @@ export async function prepareFolder(
           title: label + " Page " + (index + 1),
           artist: ch.artist,
           notes: file.webkitRelativePath,
-          imageUrl:
-            sourcePage + "/" + encodeURIComponent(file.name.normalize("NFC")),
+          imageUrl: sourcePage + "/" + encodeURIComponent(file.name.normalize("NFC")),
           sourcePage,
           host: "This device",
           sourceDigest,
@@ -225,13 +216,12 @@ export async function prepareFolder(
           blob,
           ...size,
           order: pages.length,
-          tags: ["local", "folder"],
+          tags: ["local", archive ? "archive" : "folder"],
         });
         onProgress?.(++done, count);
       }
     }
-    if (pages.length)
-      books.push({ title: group.title.trim().replace(/\s+/g, " "), pages });
+    if (pages.length) books.push({ title: group.title.trim().replace(/\s+/g, " "), pages });
   }
   signal?.throwIfAborted();
   return books;
@@ -251,9 +241,7 @@ export function newPages(book: Prepared, existing: Piece[]) {
       incoming.title !== piece.title ||
       piece.originals?.length
     )
-      throw Error(
-        "This chapter has changed. Enter another series name to preserve both editions.",
-      );
+      throw Error("This chapter has changed. Enter another series name to preserve both editions.");
     planned.delete(piece.imageUrl);
   }
   return [...planned.values()];
@@ -267,9 +255,7 @@ export async function saveFolder(books: Prepared[]) {
   if (snapshot.error) throw Error(snapshot.error);
   let skipped = 0;
   const pending = books.map((book) => {
-    const shelf = snapshot.shelves.find(
-      (s) => s.name.toLowerCase() === book.title.toLowerCase(),
-    );
+    const shelf = snapshot.shelves.find((s) => s.name.toLowerCase() === book.title.toLowerCase());
     const pages = newPages(
       book,
       snapshot.pieces.filter((p) => p.shelfId === shelf?.id),

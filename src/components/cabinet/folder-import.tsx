@@ -11,6 +11,7 @@ import {
   prepareFolder,
   saveFolder,
   type FolderPlan,
+  type FolderFile,
 } from "@/lib/folder-import";
 import { Button } from "./button";
 
@@ -27,16 +28,17 @@ export function FolderImport({
   onBusyChange?: (busy: boolean) => void;
 }) {
   const [view, setView] = useState("");
+  const archiveInput = useRef<HTMLInputElement>(null);
+  const [archive, setArchive] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const controller = useRef<AbortController | null>(null);
-  const selection = useRef<File[]>([]);
+  const selection = useRef<FolderFile[]>([]);
   const [stage, setStage] = useState<Stage>("idle");
   const [plan, setPlan] = useState<FolderPlan | null>(null);
   const [notice, setNotice] = useState("");
   const [issue, setIssue] = useState("");
   const [done, setDone] = useState(0);
-  const busy =
-    stage === "planning" || stage === "checking" || stage === "saving";
+  const busy = stage === "planning" || stage === "checking" || stage === "saving";
   const summary = useMemo(() => {
     if (!plan) return null;
     try {
@@ -46,7 +48,7 @@ export function FolderImport({
     }
   }, [plan]);
 
-  async function preview(files: File[], mode?: FolderPlan["layout"]) {
+  async function preview(files: FolderFile[], mode?: FolderPlan["layout"]) {
     setView("");
     selection.current = files;
     setPlan(null);
@@ -62,10 +64,21 @@ export function FolderImport({
       setNotice("");
     }
   }
-  function edit(
-    index: number,
-    update: (group: FolderPlan["series"][number]) => void,
-  ) {
+  async function openArchive(file: File) {
+    setArchive(true);
+    setIssue("");
+    setNotice("Reading archive directory…");
+    setStage("planning");
+    try {
+      const { archiveFiles } = await import("@/lib/archive-selection");
+      await preview(await archiveFiles(file));
+    } catch (error) {
+      setIssue(errorText(error));
+      setNotice("");
+      setStage("preview");
+    }
+  }
+  function edit(index: number, update: (group: FolderPlan["series"][number]) => void) {
     if (!plan || busy) return;
     const series = [...plan.series];
     const copy = {
@@ -82,14 +95,14 @@ export function FolderImport({
     if (busy) return;
     selection.current = [];
     setStage("idle");
+    setArchive(false);
     setView("");
     setPlan(null);
     setNotice("");
     setIssue("");
   }
   async function start() {
-    if (!plan || !summary || typeof summary === "string" || busy || disabled)
-      return;
+    if (!plan || !summary || typeof summary === "string" || busy || disabled) return;
     const abort = new AbortController();
     controller.current = abort;
     setIssue("");
@@ -105,18 +118,13 @@ export function FolderImport({
       setPlan(null);
       selection.current = [];
       setNotice(
-        saved +
-          (saved === 1 ? " page" : " pages") +
-          " added · " +
-          skipped +
-          " already saved",
+        saved + (saved === 1 ? " page" : " pages") + " added · " + skipped + " already saved",
       );
       setStage("done");
       setView("");
     } catch (error) {
       setStage("preview");
-      if (abort.signal.aborted)
-        setNotice("Cancelled before saving. Your cabinet is unchanged.");
+      if (abort.signal.aborted) setNotice("Cancelled before saving. Your cabinet is unchanged.");
       else setIssue(errorText(error));
     } finally {
       controller.current = null;
@@ -130,12 +138,8 @@ export function FolderImport({
         tone="quiet"
         disabled={disabled || busy}
         onClick={() => {
-          if (input.current && "webkitdirectory" in input.current)
-            input.current.click();
-          else
-            toast.error(
-              "Folder selection is unavailable. Use Files to open a CBZ or ZIP.",
-            );
+          if (input.current && "webkitdirectory" in input.current) input.current.click();
+          else toast.error("Folder selection is unavailable. Use Files to open a CBZ or ZIP.");
         }}
       >
         <FolderOpen className="size-4" />
@@ -154,6 +158,26 @@ export function FolderImport({
           const files = Array.from(event.currentTarget.files ?? []);
           event.currentTarget.value = "";
           if (files.length) void preview(files);
+        }}
+      />
+      <Button
+        type="button"
+        tone="quiet"
+        disabled={disabled || busy}
+        onClick={() => archiveInput.current?.click()}
+      >
+        Large ZIP
+      </Button>
+      <input
+        type="file"
+        hidden
+        ref={archiveInput}
+        aria-label="Choose ZIP or ZIP64"
+        accept="application/zip,application/vnd.comicbook+zip,.zip"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void openArchive(file);
         }}
       />
       <Dialog.Root
@@ -175,18 +199,19 @@ export function FolderImport({
             <div className="flex items-start justify-between gap-2">
               <div>
                 <Dialog.Title className="font-display text-2xl">
-                  {stage === "done" ? "Import complete" : "Import a folder"}
+                  {stage === "done"
+                    ? "Import complete"
+                    : archive
+                      ? "Import from archive"
+                      : "Import a folder"}
                 </Dialog.Title>
                 <Dialog.Description className="text-sm text-muted">
-                  Images stay on this device. Original files are copied without
-                  resizing.
+                  {archive &&
+                    "Select chapters up to 256 MiB. Reopen the same archive to import another batch. "}
+                  Images stay on this device. Original files are copied without resizing.
                 </Dialog.Description>
               </div>
-              <Dialog.Close
-                aria-label="Close folder import"
-                disabled={busy}
-                className="p-2"
-              >
+              <Dialog.Close aria-label="Close folder import" disabled={busy} className="p-2">
                 <X size={20} />
               </Dialog.Close>
             </div>
@@ -194,8 +219,7 @@ export function FolderImport({
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <span className="break-all">
-                    {plan.root} · {plan.ignored}{" "}
-                    {plan.ignored === 1 ? "file" : "files"} ignored
+                    {plan.root} · {plan.ignored} {plan.ignored === 1 ? "file" : "files"} ignored
                   </span>
                   <label>
                     Group as{" "}
@@ -203,10 +227,7 @@ export function FolderImport({
                       disabled={busy}
                       value={plan.layout}
                       onChange={(event) =>
-                        void preview(
-                          selection.current,
-                          event.target.value as FolderPlan["layout"],
-                        )
+                        void preview(selection.current, event.target.value as FolderPlan["layout"])
                       }
                       className="rounded border border-line bg-raised p-2"
                     >
@@ -240,12 +261,8 @@ export function FolderImport({
                           disabled={busy}
                           onClick={() =>
                             edit(i, (group) => {
-                              const all = group.chapters.every(
-                                (ch) => ch.selected,
-                              );
-                              group.chapters.forEach(
-                                (ch) => (ch.selected = !all),
-                              );
+                              const all = group.chapters.every((ch) => ch.selected);
+                              group.chapters.forEach((ch) => (ch.selected = !all));
                             })
                           }
                         >
@@ -274,12 +291,9 @@ export function FolderImport({
                             <span className="min-w-0 break-all text-sm">
                               {ch.path}
                               <small className="block text-muted">
-                                {ch.files.length}{" "}
-                                {ch.files.length === 1 ? "page" : "pages"} ·{" "}
+                                {ch.files.length} {ch.files.length === 1 ? "page" : "pages"} ·{" "}
                                 {ch.files[0].name}
-                                {ch.files.length > 1
-                                  ? " → " + ch.files.at(-1)?.name
-                                  : ""}
+                                {ch.files.length > 1 ? " → " + ch.files.at(-1)?.name : ""}
                               </small>
                             </span>
                           </label>
@@ -300,9 +314,7 @@ export function FolderImport({
                             aria-expanded={view === ch.path}
                             disabled={busy}
                             aria-label={"Preview " + ch.path}
-                            onClick={() =>
-                              setView(view === ch.path ? "" : ch.path)
-                            }
+                            onClick={() => setView(view === ch.path ? "" : ch.path)}
                             className="text-sm text-brass underline p-2"
                           >
                             {view === ch.path ? "Hide preview" : "Preview"}
@@ -322,8 +334,7 @@ export function FolderImport({
             ) : (
               summary && (
                 <div className="text-sm">
-                  {summary.chapters}{" "}
-                  {summary.chapters === 1 ? "chapter" : "chapters"} ·{" "}
+                  {summary.chapters} {summary.chapters === 1 ? "chapter" : "chapters"} ·{" "}
                   {summary.count} {summary.count === 1 ? "page" : "pages"} ·{" "}
                   {formatBytes(summary.bytes)}
                   {stage === "checking" && (
@@ -348,16 +359,11 @@ export function FolderImport({
               </p>
             )}
             {(notice || stage === "saving") && (
-              <p role="status">
-                {stage === "saving" ? "Saving originals…" : notice}
-              </p>
+              <p role="status">{stage === "saving" ? "Saving originals…" : notice}</p>
             )}
             <div className="flex flex-wrap justify-end gap-2">
               {stage === "checking" ? (
-                <Button
-                  tone="quiet"
-                  onClick={() => controller.current?.abort()}
-                >
+                <Button tone="quiet" onClick={() => controller.current?.abort()}>
                   Cancel import
                 </Button>
               ) : (
@@ -369,9 +375,7 @@ export function FolderImport({
               )}
               {plan && (
                 <Button
-                  disabled={
-                    disabled || busy || !summary || typeof summary === "string"
-                  }
+                  disabled={disabled || busy || !summary || typeof summary === "string"}
                   onClick={() => void start()}
                 >
                   Import selected
@@ -385,7 +389,7 @@ export function FolderImport({
   );
 }
 
-function PagePreview({ files }: { files: File[] }) {
+function PagePreview({ files }: { files: FolderFile[] }) {
   const [index, setIndex] = useState(0);
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
@@ -397,10 +401,7 @@ function PagePreview({ files }: { files: File[] }) {
     setError("");
     async function load() {
       if (file.size > MAX_IMAGE) throw Error("Above 32 MiB.");
-      const page = await validatePage(
-        new Uint8Array(await file.arrayBuffer()),
-        file.name,
-      );
+      const page = await validatePage(new Uint8Array(await file.arrayBuffer()), file.name);
       if (active) {
         preview = URL.createObjectURL(page.blob);
         setUrl(preview);

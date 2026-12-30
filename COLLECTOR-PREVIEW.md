@@ -92,7 +92,7 @@ Studio crops the original pixel margins before applying quarter turns. Cropped o
 
 Link alternate editions in series details. Each edition keeps its own pages and progress. Review unresolved chapters in saved arcs and Studio assemblies before exporting. Relink them manually when more than one chapter could match.
 
-Choose a local, unencrypted PDF up to 128 MiB and 300 pages. Vitrine renders PNGs at up to twice the page dimensions, 12 megapixels and 6,000 pixels per side. Limits are 32 MiB per render and 256 MiB combined. Annotations and interactive forms are excluded. Check unusual fonts and artwork against your original. **Keep your own PDF.** Original PDFs in the backup panel recovers the source attached to the first page. Deleting that page can remove the attachment.
+Choose a local, unencrypted PDF up to 128 MiB and 300 pages. Vitrine renders PNGs at up to twice the page dimensions, 12 megapixels and 6,000 pixels per side. Limits are 32 MiB per render and 256 MiB combined. Annotations and interactive forms are excluded. Check unusual fonts and artwork against your original. **Keep your own PDF.** Use Original PDFs in the backup panel to recover the source. Deleting a rendered page keeps the complete original while another page remains. Removing the last page can remove the attachment. Keep a separate copy.
 
 Studio can add a front and back page of text rendered as images using local fonts. Export history keeps up to 50 entries, can be cleared and is included in backups. Check the downloads folder for requested downloads.
 
@@ -111,3 +111,7 @@ Open linked editions from series details to align two chapters manually. Compare
 Use **Review seams** before stitching to inspect adjacent edges at full resolution. Uniform margins can be inconclusive. In Studio, insert or replace pages from another chapter of the same series. Keep donor pages in the library and resolve missing placements before exporting.
 
 If a source changes its page count or ordering during recovery, Vitrine keeps the recorded inventory. Choose Retry when the original returns. A busy host may temporarily pause imports. Allow time before retrying.
+
+## Large archives
+
+Choose **Large ZIP** for a single-volume unencrypted ZIP or CBZ up to 8 GiB including ZIP64. The directory must fit in 8 MiB with at most 4,096 entries. Choose chapters totalling up to 256 MiB per import. Deselect all, tick the chapters you want, check their order and preview a page. Reopen the same file to import another batch using the same title. A single chapter over the batch limit must be split first. Only selected images are checked. A successful partial import does not verify the rest of the archive.

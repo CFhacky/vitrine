@@ -37,8 +37,8 @@ export function PdfOriginals({ pages }: { pages: Piece[] }) {
     <details>
       <summary className="cursor-pointer">Original PDFs ({originals.size})</summary>
       <p className="text-sm my-2">
-        Each original is attached to its first rendered page. Keep a separate copy before deleting
-        pages. Original documents may contain private information.
+        Keep a separate copy. Deleting the last rendered page removes the attached PDF.
+        An original can still include pages deleted from the reader. Original documents may contain private information.
       </p>
       {[...originals.values()].map((source) => (
         <div key={source.digest} className="flex flex-wrap gap-2 items-center my-2">
