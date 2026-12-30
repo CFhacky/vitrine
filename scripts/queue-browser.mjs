@@ -1,7 +1,7 @@
 // One isolated origin. Only discovery and image downloads are mocked.
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { partialChapterRestart } from "./queue-restart.mjs";
@@ -65,9 +65,11 @@ const tail = job(9);
 const discoveries = [];
 const downloads = [];
 const errors = [];
-const browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
+// --queue-focus exercises only the portable two-tab keyboard cases.
+const focusOnly = process.argv.includes("--queue-focus");
+const browser = await launchFixtureBrowser();
 const gate = Promise.withResolvers();
-try {
+async function run() {
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
   context.on("page", (page) => page.on("pageerror", (err) => errors.push(err.message)));
@@ -81,9 +83,14 @@ try {
       ? route.fulfill({ body: '<!doctype html><div id="root"></div>', contentType: "text/html" })
       : route.abort(),
   );
-  async function open() {
+  async function open(seed) {
     const tab = await context.newPage();
     await tab.goto(origin);
+    if (seed)
+      await tab.evaluate(
+        (items) => localStorage.setItem("vitrine-waiting-v1", JSON.stringify(items)),
+        seed,
+      );
     await tab.addScriptTag({ content: output.find((item) => item.type === "chunk").code });
     await tab.locator("#page-url").waitFor();
     return tab;
@@ -98,9 +105,47 @@ try {
       row.url,
     );
   }
-  const owner = await open();
-  const peer = await open();
+  const otherRange = { ...next, from: "7", to: "8" };
+  const peer = await open([next, otherRange]);
   const rival = await open();
+  const queue = (tab) => tab.getByRole("region", { name: "Waiting imports" });
+  const assertFocus = async (target) => {
+    await target.waitFor();
+    assert(await target.evaluate((el) => el === document.activeElement), String(target));
+  };
+  // The URL alone does not distinguish these requests. Promote the second
+  // range, then let the other tab remove the exact row that has focus.
+  const move = queue(peer).getByRole("button", { name: /^Move first, item 2,/ });
+  assert.equal(
+    await move.evaluate(
+      (el) => document.getElementById(el.getAttribute("aria-describedby"))?.textContent,
+    ),
+    "7 to 8",
+  );
+  await move.press("Enter");
+  const firstRange = (tab) => queue(tab).getByRole("group", { name: /Item 1 of 2.*7 to 8/ });
+  await assertFocus(firstRange(peer));
+  assert.deepEqual(await rows(peer), [otherRange, next]);
+  await peer.keyboard.press("Tab");
+  await assertFocus(firstRange(peer).getByRole("button", { name: /^Remove/ }));
+  await firstRange(rival)
+    .getByRole("button", { name: /^Remove/ })
+    .press("Enter");
+  const remaining = (tab) => queue(tab).getByRole("group", { name: /Item 1 of 1.*4 to 5/ });
+  await assertFocus(remaining(peer));
+  await peer.keyboard.press("Enter");
+  assert.deepEqual(await rows(peer), [next]);
+  await remaining(rival)
+    .getByRole("button", { name: /^Remove/ })
+    .press("Enter");
+  await assertFocus(peer.getByRole("status").filter({ hasText: "No waiting imports." }));
+  assert.deepEqual(await rows(peer), []);
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS same-address range promotion, peer removal, non-destructive focus and empty queue announcement.",
+  );
+  if (focusOnly) return;
+  const owner = await open();
   const resume = (tab) => tab.getByRole("button", { name: "Resume queue", exact: true });
   await submit(owner, active);
   await owner.waitForFunction(() => window.stalls === 1);
@@ -139,18 +184,31 @@ try {
     before.slice(2).sort((a, b) => a.from.localeCompare(b.from)),
     [removed, promoted],
   );
+  // Keep a real keyboard target in a third tab. Its row moves from first
+  // to second, but Enter must still operate on the same chapter range.
+  const focused = owner.getByRole("button", { name: /^Remove item 1, .*ash-chapter-4\// });
+  await focused.focus();
+  // Dispatch both actions against their controls. Concurrent pointer clicks
+  // can instead land at a sibling's old coordinates while the list reflows.
   await Promise.all([
-    peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }).click(),
-    rival.getByRole("button", { name: /^Remove item .*ash-chapter-6\// }).click(),
+    peer.getByRole("button", { name: /^Move first,.*ash-chapter-8\// }).evaluate((b) => b.click()),
+    rival
+      .getByRole("button", { name: /^Remove item .*ash-chapter-6\// })
+      .evaluate((b) => b.click()),
   ]);
   await owner.waitForFunction(() => {
     const queue = JSON.parse(localStorage.getItem("vitrine-waiting-v1"));
     return queue.length === 3 && queue[1].from === "8";
   });
   assert.deepEqual(await rows(owner), [active, promoted, next]);
+  const moved = owner.getByRole("button", { name: /^Remove item 2, .*ash-chapter-4\// });
+  assert.ok(
+    await moved.evaluate((button) => button === document.activeElement),
+    "A cross-tab queue edit retargeted the focused removal button",
+  );
   assert.deepEqual(discoveries, [active.url]);
   console.log(
-    "PASS stale enqueue, concurrent additions, reorder and removal, restore excluded during discovery.",
+    "PASS stale enqueue, concurrent additions, reorder and removal, stable keyboard focus, restore excluded during discovery.",
   );
   // Generate distinct artwork so the recurring-credit detector won't hide pages.
   const samples = await peer.evaluate(() => {
@@ -218,13 +276,17 @@ try {
   console.log(
     "PASS closed discovery owner, competing resumes, append during streaming, six releases and six page downloads without duplicates.",
   );
+}
+try {
+  await run();
 } finally {
   gate.resolve();
   await browser.close();
 }
 
-await partialChapterRestart(
-  output.find((item) => item.type === "chunk").code,
-  [job(1), job(2)],
-  submit,
-);
+if (!focusOnly)
+  await partialChapterRestart(
+    output.find((item) => item.type === "chunk").code,
+    [job(1), job(2)],
+    submit,
+  );

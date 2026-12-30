@@ -156,18 +156,35 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
   return integrity;
 }
 
-function readRecords(json: string, blobs: Blob[]): CabinetCopy {
+function readRecords(json: string, blobs: Blob[], hashes: Map<Blob, string>) {
   // Both v1 writers assign a distinct part for each occurrence, even
   // when bytes or digests are shared. Never drop a verified original.
   const used = new Uint8Array(blobs.length);
+  const aliases = new Map<Blob, number>();
   const data: CabinetCopy = parseBackup(json, (_, v) => {
     if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
     if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
+    const part = blobs[v.imagePart] ?? invalid();
+    if (used[v.imagePart]) aliases.set(part, (aliases.get(part) ?? 1) + 1);
     used[v.imagePart] = 1;
-    return blobs[v.imagePart] ?? invalid();
+    return part;
   });
   if (used.includes(0)) invalid();
-  return data;
+  // Preserve specific record errors before rejecting additional aliases,
+  // including references hidden in otherwise unvalidated extension fields.
+  const integrity = validateRecords(data, hashes);
+  // The v1 edition fixture shares a single checked part across visible
+  // pages. Every use of an aliased part must be accounted for by those
+  // page slots. A reference hidden in extension metadata cannot qualify.
+  if (aliases.size) {
+    for (const { blob } of data.pages) {
+      const count = aliases.get(blob);
+      if (count === 1) aliases.delete(blob);
+      else if (count) aliases.set(blob, count - 1);
+    }
+    if (aliases.size) invalid();
+  }
+  return { data, integrity };
 }
 
 // Deltas are relative to one independently verified full backup. Preserve a
@@ -196,6 +213,8 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
   const report = track(options, "encode", parts.length);
   await report(0);
   for (const part of parts) {
+    // Detachment reads the source before sum() can check a deferred stop.
+    options.signal?.throwIfAborted();
     if (!part.size) throw Error("Cannot back up an empty image.");
     const bytes = owned && !hashes.has(part) ? await part.arrayBuffer() : undefined;
     const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
@@ -210,7 +229,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     await report(images.length);
   }
   options.signal?.throwIfAborted();
-  validateRecords(readRecords(json, parts), hashes);
+  readRecords(json, parts, hashes);
   const manifest = new Blob([
     JSON.stringify({
       format: base ? "vitrine-delta-1" : "vitrine-1",
@@ -234,6 +253,11 @@ export async function decodeBackup(
   return (await inspectBackup(file, full, options)).data;
 }
 
+// The picker verifies a full file before accepting a delta. Only detached,
+// immutable payloads are candidates for reuse. Weak references let a closed
+// preview release them even while the full file is still selected.
+const verifiedParts = new WeakMap<Blob, Map<string, WeakRef<Blob>>>();
+
 export async function inspectBackup(file: Blob, full?: Blob, options: BackupOptions = {}) {
   const index = await readIndex(file, !!full, options.signal);
   const needed = new Set<string>();
@@ -241,7 +265,12 @@ export async function inspectBackup(file: Blob, full?: Blob, options: BackupOpti
     for (const part of index.images) if (part?.fromBase === true) needed.add(part.hash);
   }
   const base = full ? await verifyBase(full, needed, options) : undefined;
-  const { data, integrity } = await unpack(file, index, options, base);
+  const { data, integrity, byHash } = await unpack(file, index, options, base);
+  if (!base && typeof WeakRef !== "undefined") {
+    const parts = new Map<string, WeakRef<Blob>>();
+    for (const [hash, blob] of byHash) parts.set(hash, new WeakRef(blob));
+    verifiedParts.set(file, parts);
+  }
   return { data, integrity };
 }
 
@@ -302,6 +331,7 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   if (
     format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
     !Array.isArray(images) ||
+    images.some((part) => !part || typeof part !== "object" || Array.isArray(part)) ||
     typeof json !== "string"
   )
     invalid();
@@ -366,9 +396,14 @@ async function unpack(
       if (bytes.byteLength !== size || (await sum(bytes, options.signal)) !== hash) invalid();
       // Never skip verification of a repeated payload. Share immutable bytes
       // only after checking this occurrence, preserving its own MIME type.
-      const previous = byHash.get(hash);
+      // Always re-read and hash the current medium, even on a cache hit.
+      const previous =
+        byHash.get(hash) ??
+        (retain?.has(hash) ? verifiedParts.get(file)?.get(hash)?.deref() : undefined);
       if (retain && !retain.has(hash)) part = slice;
-      else if (previous?.size === size) part = previous.slice(0, size, type);
+      // A prior preview can expose its Blob wrapper to application code.
+      // Invoke the platform method directly, ignoring instance overrides.
+      else if (previous?.size === size) part = Blob.prototype.slice.call(previous, 0, size, type);
       else part = new Blob([bytes], { type });
       offset += size;
     }
@@ -379,7 +414,6 @@ async function unpack(
   }
   options.signal?.throwIfAborted();
   if (offset !== file.size) invalid();
-  const data = readRecords(json, blobs);
-  const integrity = validateRecords(data, hashes);
+  const { data, integrity } = readRecords(json, blobs, hashes);
   return { data, byHash, integrity };
 }

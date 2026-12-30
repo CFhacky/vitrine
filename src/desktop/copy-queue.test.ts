@@ -97,6 +97,82 @@ test("a queued copy survives process exit and publishes exactly once on restart"
   }
 });
 
+test("a failed read and close pause the worker after staging and restart drains both jobs", async (t) => {
+  const { db, output, source } = await fixture(t);
+  const task = { directory: output, source };
+  const padded = Buffer.concat([b, Buffer.alloc(256 * 1024)]);
+  await writeFile(join(source, "b.png"), padded);
+  await writeFile(join(source, "c.png"), b);
+  const first = await db.queueCopy(names);
+  const second = await db.queueCopy(["c.png"]);
+  db.close();
+  // Fail the second chunk of the second source, then report a cleanup error
+  // after actually releasing the handle. Only this worker sees the fault.
+  const entry = new URL("./copy-worker.ts", import.meta.url).href;
+  const worker = new Worker(
+    `
+    const fs = require("node:fs/promises");
+    const open = fs.open;
+    fs.open = async (...args) => {
+      const handle = await open(...args);
+      if (require("node:path").basename(args[0]) === "b.png") {
+        const read = handle.read.bind(handle);
+        const close = handle.close.bind(handle);
+        handle.read = async (...args) => {
+          if (args[1] > 0) throw Object.assign(Error("private read"), { code: "EIO" });
+          return read(...args);
+        };
+        handle.close = async () => {
+          await close();
+          throw Object.assign(Error("private close"), { code: "EBADF" });
+        };
+      }
+      return handle;
+    };
+    require("node:module").syncBuiltinESMExports();
+    import(${JSON.stringify(entry)});
+    `,
+    {
+      eval: true,
+      workerData: {
+        ...task,
+        stopFlag: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
+        role: "vitrine-copy-worker",
+        reporting: true,
+      },
+    },
+  );
+  const messages: unknown[] = [];
+  worker.on("message", (message) => messages.push(message));
+  assert.deepEqual(await once(worker, "exit"), [0]);
+  assert.deepEqual(messages, [
+    { status: { job: 1, jobs: 2, state: "preparing", pages: 1, total: 2 } },
+    {
+      status: { job: 1, jobs: 2, state: "pending", pages: 0, total: 2, blockedBy: "storage" },
+      result: { id: first, state: "pending", pages: 0, blockedBy: "storage" },
+    },
+  ]);
+  const retry = await openLocalLibrary(output);
+  try {
+    assert.deepEqual(retry.list(), []);
+    assert.deepEqual(
+      retry.pendingCopies().map((r) => r.id),
+      [first, second],
+    );
+    assert.equal((await readdir(join(output, "objects"))).length, 1);
+    assert.deepEqual(await runQueuedCopies(task), [
+      { id: first, state: "saved", pages: 2 },
+      { id: second, state: "saved", pages: 1 },
+    ]);
+    assert.deepEqual(await retry.read(1), a);
+    assert.deepEqual(await retry.read(2), padded);
+    assert.deepEqual(await retry.read(3), b);
+    assert.deepEqual(await runQueuedCopies(task), []);
+  } finally {
+    retry.close();
+  }
+});
+
 // Inject failures into this disposable worker only, at the point between
 // staging the synced output and publishing its hard link.
 function stagingWorker(

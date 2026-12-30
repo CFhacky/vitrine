@@ -176,3 +176,19 @@ test("An unavailable marker keeps manual reads working and a repaired marker can
   assert.deepEqual(book.resume(), { status: "ready", ordinal: 2 });
   assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
 });
+
+test("cancelling during decode cannot move the offline bookmark after a completed read", async (t) => {
+  const { open } = await fixture(t);
+  const book = await open();
+  await book.read(1);
+  book.remember(1);
+  const turn = new AbortController();
+  await book.read(2, turn.signal);
+  // Native bytes arrived, but the user left while the renderer decoded.
+  turn.abort();
+  assert.throws(() => book.remember(2), /before saving/);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 1 });
+  await book.read(2);
+  book.remember(2);
+  assert.deepEqual((await open()).resume(), { status: "ready", ordinal: 2 });
+});

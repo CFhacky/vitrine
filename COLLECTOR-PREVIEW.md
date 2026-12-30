@@ -52,7 +52,7 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and seventeen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and eighteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
@@ -180,9 +180,9 @@ Page turns merge changes already saved by another tab, including bookmarks, expo
 
 If a progress save fails, the reader warns you above the page controls. After freeing space and turning a page, wait for **Reading progress saved** before reloading. The offline desktop catalog and renderer remain test prototypes.
 
-## If a backup stops during an import
+## If a backup stops because something changed
 
-Moving a page out of **Held for review** can change two storage records while a backup is being prepared. If Vitrine reports a change, let edits finish in every tab and try the download again. No partial file is offered. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
+Vitrine can stop a backup if you move a page out of **Held for review**, change reader settings or edit the import queue while it prepares the file. No partial file is offered. Let edits finish in every Vitrine tab, then try the download again. For an incremental backup, keep the verified full file selected. Verify both files together before relying on the new copy.
 
 ## Testing the offline reader
 
@@ -220,3 +220,9 @@ node --experimental-strip-types --test src/desktop/transfer.test.ts
 The native host calls `snapshot(parent)` on the open library. Use a private backup folder outside both managed storage and source images. The host creates a separate directory for each attempt. A completed snapshot has its own `catalog.sqlite` and `objects` directory. A pending index and partial objects cannot be opened as a backup. Leave them alone while workers may be active and retry to a fresh directory.
 
 For a recovery drill, disconnect the source and open the returned directory without specifying an input folder. Read both a current and a replaced managed page. Reconnect the original input after validating the offline copy. Check the queue and references before resuming work. Creating the copy leaves the original queue intact. Only resume a given job in one catalog. The host requires hard-link support. Windows, removable media and actual power failure remain untested.
+
+## Check that a restored copy is independent
+
+In a development checkout with Node 22.16 and Playwright Chromium installed, run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96`. Use a smaller count such as 4 for a quick check. The test creates temporary files and separate browser profiles. It removes its own backup files after verification and before restoring, then restarts the browser and compares each saved page and the selected theme. It never needs your collection. The incremental case replaces the first page and changes the theme.
+
+The Linux Chromium result includes sampled browser process memory in KiB. The Firefox and WebKit runs check the same images without reporting process memory. This fixture covers loss of access after verification. Keep your own backup media connected during verification and keep your original files until you have checked the restored copy.

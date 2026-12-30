@@ -34,7 +34,7 @@ export async function openResumableBook(directory: string) {
   const book = await openOfflineBook(directory);
   const path = join(directory, ".vitrine-resume-v1");
   let closed = false;
-  let lastRead = 0;
+  let lastRead: { ordinal: number; signal?: AbortSignal } | undefined;
   let generation = 0;
   function markerFor(ordinal: number) {
     const page = book.identity(ordinal);
@@ -76,7 +76,7 @@ export async function openResumableBook(directory: string) {
         // pending decode and any unconfirmed paint from the old position.
         if (observed !== saved) {
           generation++;
-          lastRead = 0;
+          lastRead = undefined;
           observed = saved;
         }
         if (saved === null) return { status: "none" };
@@ -89,15 +89,18 @@ export async function openResumableBook(directory: string) {
     },
     async read(ordinal: number, signal?: AbortSignal) {
       const turn = ++generation;
-      lastRead = 0;
+      lastRead = undefined;
       const result = await book.read(ordinal, signal);
-      if (turn === generation) lastRead = ordinal;
+      // A native read can finish before a slow decode. Keep the turn's
+      // cancellation signal until paint confirmation or supersession.
+      if (turn === generation && !closed) lastRead = { ordinal, signal };
       return result;
     },
     // The caller confirms a successful paint. Reads never move progress.
     remember(ordinal: number) {
       if (closed) throw Error("Offline book closed.");
-      if (!lastRead || ordinal !== lastRead) throw Error("Read this page before saving progress.");
+      if (!lastRead || ordinal !== lastRead.ordinal || lastRead.signal?.aborted)
+        throw Error("Read this page before saving progress.");
       const temp = path + "-" + randomUUID();
       let staged = false;
       try {
@@ -132,6 +135,7 @@ export async function openResumableBook(directory: string) {
     },
     close() {
       closed = true;
+      lastRead = undefined;
       book.close();
     },
   };

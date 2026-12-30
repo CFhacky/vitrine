@@ -58,6 +58,24 @@ function requireImage(bytes: Uint8Array) {
   return dimensions;
 }
 
+// A second failure while closing a handle must not hide a volume failure
+// and let the worker or watcher attempt every remaining page.
+async function withFileCleanup<T>(run: () => Promise<T>, cleanup: () => Promise<void>) {
+  let result: T;
+  try {
+    result = await run();
+  } catch (error) {
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      if (!storageFailure(error)) throw cleanupError;
+    }
+    throw error;
+  }
+  await cleanup();
+  return result;
+}
+
 async function readRegular(root: string, name: string, signal?: AbortSignal) {
   if (
     !name ||
@@ -72,20 +90,26 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
   if (!info.isFile() || info.size < 1 || info.size > maxImage)
     throw Error("Expected a regular image up to 32 MiB.");
   const handle = await open(file, "r");
-  try {
-    const bytes = Buffer.alloc(info.size);
-    let n = 0;
-    while (n < bytes.length) {
-      signal?.throwIfAborted();
-      const { bytesRead } = await handle.read(bytes, n, Math.min(256 * 1024, bytes.length - n), n);
-      if (!bytesRead) throw Error("File changed while reading.");
-      n += bytesRead;
-    }
-    if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
-    return { bytes, info };
-  } finally {
-    await handle.close();
-  }
+  return withFileCleanup(
+    async () => {
+      const bytes = Buffer.alloc(info.size);
+      let n = 0;
+      while (n < bytes.length) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await handle.read(
+          bytes,
+          n,
+          Math.min(256 * 1024, bytes.length - n),
+          n,
+        );
+        if (!bytesRead) throw Error("File changed while reading.");
+        n += bytesRead;
+      }
+      if (!sameFile(info, await handle.stat())) throw Error("File changed while reading.");
+      return { bytes, info };
+    },
+    () => handle.close(),
+  );
 }
 
 async function persist(
@@ -125,7 +149,7 @@ async function persist(
       await handle.close();
     }
   }
-  try {
+  await withFileCleanup(async () => {
     // Keep the original inode open through cleanup. A replacement can appear
     // at the same path while writing, syncing or waiting for the link.
     owned = await handle.stat({ bigint: true });
@@ -141,17 +165,7 @@ async function persist(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
-  } catch (error) {
-    try {
-      await closeStage();
-    } catch (cleanupError) {
-      // A replaced or missing path must not mask a volume error and let
-      // the worker or watcher repeatedly attempt every remaining page.
-      if (!storageFailure(error)) throw cleanupError;
-    }
-    throw error;
-  }
-  await closeStage();
+  }, closeStage);
   // Removing the staging link can change ctime. Capture metadata afterwards.
   return verifyObject();
 }
@@ -162,11 +176,10 @@ async function persist(
 // needs a platform-specific durability check.
 async function syncDirectory(path: string) {
   const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
+  await withFileCleanup(
+    () => dir.sync(),
+    () => dir.close(),
+  );
 }
 
 const latestRows =
