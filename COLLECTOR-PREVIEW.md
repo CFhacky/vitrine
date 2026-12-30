@@ -6,6 +6,12 @@ Extract this branch into its own folder. With Node 22.16 and npm installed, run 
 
 This preview opens a separate browser origin. An empty collection on first launch is expected. Your old library remains at its existing address in the original browser profile. Do not point the preview at a live cabinet. Use sample files or a copy.
 
+## Upgrade and rollback
+
+Use a disposable browser profile. If you already have a preview library, first close other tabs and preserve a complete verified backup and a closed copy of the original profile. Open only the copy with this build. The first time it sees a version 1 library, it pauses editing. Close the tab to stay on version 1. **Upgrade this copy** adds a version 2 marker without rewriting images. Older versions cannot reopen the upgraded library. Keep the original copy untouched. For rollback, open that original profile with its matching older build. New edits stay in the upgraded profile.
+
+Backups with text attached to earlier image revisions now use vitrine-2 or vitrine-delta-2. Older readers refuse these archives. Retain the corresponding full backup for each incremental file. The new reader accepts earlier archives. This preview has no installer or automated downgrade.
+
 ## What to try
 
 1. Import a chapter or local pictures. Look for failed chapters in **Incomplete imports**. Choose **Retry** beside the chapter to request missing images. Held for review lets you inspect and restore suspected credits.
@@ -374,6 +380,20 @@ node --experimental-strip-types scripts/electron-reader.mjs /absolute/path/to/el
 The launcher verifies the snapshot, copies the catalog and managed images to a private temporary folder, then verifies the copy. Allow temporary space for the full managed collection. Reading starts at the first current managed page. Linked pages need the original drive. **The session’s reading position is temporary.** Close preview removes the working copy on a normal exit. A host crash may leave a private temporary folder.
 
 For an automated Linux check, substitute `--check-snapshot`. It opens offscreen, checks the first available page reached the canvas and closes. For generated input use `node --experimental-strip-types scripts/reader-session-check.mjs /absolute/path/to/electron`. Windows and the visible window still need hands-on testing.
+
+### Publishing camera scans
+
+PDF export follows JPEG camera orientation, including mirrored scans, when fitting a page to paper. For direct JPEG embedding it removes EXIF and XMP (APP1), Photoshop (APP13) and comment segments, including between progressive scans, and discards trailing bytes after the JPEG end marker. The compressed picture stays intact. The original in the cabinet stays unchanged. This is not complete anonymization. Inspect titles, bookmarks, visible content and other embedded information before sharing. Original-file exports and backups can retain camera metadata.
+
+To reproduce the placement check run `python scripts/jpeg-publication.py` with Pillow and PyMuPDF installed and Node 22.16 on PATH. To exercise detached recovery, set `VITRINE_TEST_VOLUME` to a writable scratch folder on another filesystem than the OS temporary folder. Run `node --experimental-strip-types --test src/desktop/cross-volume.test.ts`. Use disposable storage. A failed catalog identity check requires reopening the intended library before making a fresh snapshot.
+
+### Recognizing a chapter
+
+Open **Search page text** in the reader. Choose **Recognize this page** for just the current image. When other images in the chapter need text, a second button shows how many pages you can recognize together. Choose a language before starting. To exclude unread pages and later pages, check **Only pages read in this series through here** first.
+
+The chapter action uses one local worker at a time and saves each result as it finishes. It skips pages without a stored checksum and pages with current text. A blank page can be tried again. Cancel or close search to stop. Reopen search and select the remaining pages to resume. Checksum, storage or conflicting edits stop the run at the reported page. Resolve that issue first. Undoing a repair now recovers text saved for the previous image as well. This cannot reconstruct text already lost in an older version.
+
+To test migration, run `node scripts/profile-roundtrip.mjs ../older` and `node --experimental-strip-types scripts/backup-compatibility.mjs ../older`. Use a trusted version 1 source checkout with dependencies and scripts/restore-fixture.ts, such as 453f662. Never supply a browser profile. Run `node scripts/revision-upgrade.mjs` for interruption tests. The React keyboard fixture runs with `node scripts/audit-browser.mjs --storage-gate --blocked-upgrade`.
 
 ## Save long chapters and interrupt an export
 

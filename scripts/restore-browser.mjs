@@ -54,6 +54,10 @@ try {
     assert.match(repeat, /^([1-9]|1[0-2])$/);
     cases.splice(0, cases.length, { mode: "cycles", boundary: "images" });
   }
+  let layers;
+  if (process.argv.includes("--text-history")) {
+    cases.splice(0, cases.length, ...["source", "full", "delta"].map((boundary) => ({ mode: "text", boundary })));
+  }
   const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);
   if (profile !== undefined) {
     assert.ok(Number.isInteger(Number(profile)) && Number(profile) >= 2 && Number(profile) <= 255);
@@ -93,6 +97,14 @@ try {
         content: output.find((item) => item.type === "chunk").code,
       });
       return tab;
+    }
+    if (mode === "text") {
+      const { captureLayers, restoreLayers } = await import("./repair-text.mjs");
+      if (boundary === "source") layers = await captureLayers(open);
+      else await restoreLayers(open, layers, boundary);
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
     }
     if (mode === "profile") {
       const { profileRestore } = await import("./restore-profile.mjs");

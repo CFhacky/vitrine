@@ -65,7 +65,7 @@ async function restore(open, name) {
   await peer.evaluate(
     (name) =>
       new Promise((resolve, reject) => {
-        const req = indexedDB.open(name, 2);
+        const req = indexedDB.open(name, name === "vitrine" ? 3 : 2);
         const timer = setTimeout(() => reject(Error("Blocked restore upgrade")), 15000);
         req.onupgradeneeded = () => req.transaction.abort();
         req.onerror = () => {
@@ -181,14 +181,14 @@ async function run(name, operation) {
         const blocker =
           operation === "blocked"
             ? await new Promise((resolve, reject) => {
-                const req = indexedDB.open(name, 1);
+                const req = indexedDB.open(name);
                 req.onsuccess = () => resolve(req.result);
                 req.onerror = () => reject(req.error);
               })
             : undefined;
         await new Promise((resolve, reject) => {
           const req =
-            operation === "delete" ? indexedDB.deleteDatabase(name) : indexedDB.open(name, 2);
+            operation === "delete" ? indexedDB.deleteDatabase(name) : indexedDB.open(name, name === "vitrine" ? 3 : 2);
           const timer = setTimeout(
             () => reject(Error("Timed out waiting for " + operation)),
             15000,
@@ -272,7 +272,7 @@ async function run(name, operation) {
     }
     const compatible = operation === "delete" || operation === "abort";
     if (!compatible) {
-      // A fresh v1 client seeing a v2 store must leave it untouched.
+      // A fresh client seeing a newer store must leave it untouched.
       await peer.evaluate(async (name) => {
         const api = window.vitrine;
         if (name === "vitrine") await api.bootCabinet();

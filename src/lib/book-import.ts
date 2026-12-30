@@ -1,3 +1,4 @@
+import { jpegOrientation } from "./jpeg-orientation.ts";
 import { readPart } from "./read-part.ts";
 import { digestBytes } from "./page-digest.ts";
 import type JSZip from "jszip";
@@ -142,8 +143,13 @@ function pageInput(
   const location = pageNumber ? " at page " + pageNumber + "." : ".";
   const mime = sniffImageMime(bytes);
   if (!mime) throw Error("Unrecognized image" + location);
-  const size = imageDimensions(bytes);
+  let size = imageDimensions(bytes);
   if (size) checkSize(size, location);
+  if (typeof createImageBitmap !== "function" && size && mime === "image/jpeg" && jpegOrientation(bytes) >= 5) {
+    // Native transfers need display coordinates just like a browser decode.
+    // Retain the original encoded dimensions in the native catalog.
+    size = { width: size.height, height: size.width };
+  }
   const blob = new Blob([bytes], { type: mime });
   return { mime, blob, size, location };
 }

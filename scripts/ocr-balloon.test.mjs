@@ -113,3 +113,27 @@ test("Keep widely spaced outlined letters, punctuation and vertical strokes", ()
     ],
   );
 });
+
+test("Window pairs and widely separated panes do not become words", () => {
+  const image = canvas();
+  // A lit pair on a dark sign and a tall strip of dark panes on light paper.
+  image.rect(10, 10, 80, 60, 10);
+  image.rect(23, 24, 16, 24, 225);
+  image.rect(55, 24, 16, 24, 225);
+  image.rect(110, 10, 70, 240, 235);
+  for (let n = 0; n < 4; n++) image.rect(131, 30 + n * 54, 18, 17, 30);
+  assert.deepEqual(detectBalloons(image), []);
+});
+
+test("Short lettering with counters survives in both reading directions", () => {
+  const image = canvas();
+  image.rect(10, 10, 95, 65, 240);
+  image.rect(175, 10, 65, 95, 20);
+  for (let n = 0; n < 2; n++) {
+    image.rect(30 + n * 28, 30, 17, 24, 20);
+    image.rect(34 + n * 28, 34, 9, 16, 240);
+    image.rect(195, 30 + n * 28, 24, 17, 240);
+    image.rect(199, 34 + n * 28, 16, 9, 20);
+  }
+  assert.deepEqual(detectBalloons(image).map((item) => item.vertical), [false, true]);
+});

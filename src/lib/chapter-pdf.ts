@@ -1,6 +1,7 @@
 import { ExportIssue } from "./export-issue.ts";
 import { PDFDocument, PDFHexString, PDFName, type PDFImage } from "pdf-lib";
 import { printPlacement, type PrintPreset } from "./print-layout.ts";
+import { publicationJpeg, orientPlacement } from "./jpeg-publication.ts";
 import { sniffImageMime } from "./image-probe.ts";
 
 export type PdfPage = { chapter?: string; bytes: Uint8Array; mime: string };
@@ -45,36 +46,41 @@ async function browserToJpeg(bytes: Uint8Array, mime: string, options?: PdfOptio
   }
 }
 
+async function embedJpeg(doc: PDFDocument, bytes: Uint8Array) {
+  const { data, orientation } = publicationJpeg(bytes);
+  return { image: await doc.embedJpg(data), orientation };
+}
+
 async function embedPageImage(
   doc: PDFDocument,
   page: PdfPage,
   convertToJpeg: JpegConverter,
   options?: PdfOptions,
-): Promise<PDFImage> {
+): Promise<{ image: PDFImage; orientation: number }> {
   const detected = sniffImageMime(page.bytes) ?? page.mime.toLowerCase();
   const forceResize = Boolean(options?.maxWidth && options.maxWidth > 0 && typeof createImageBitmap === "function");
 
   if (!forceResize) {
     if (detected.includes("png")) {
       try {
-        return await doc.embedPng(page.bytes);
+        return { image: await doc.embedPng(page.bytes), orientation: 1 };
       } catch {
         const jpg = await convertToJpeg(page.bytes, "image/png", options);
-        return doc.embedJpg(jpg);
+        return embedJpeg(doc, jpg);
       }
     }
     if (detected.includes("jpeg") || detected.includes("jpg")) {
       try {
-        return await doc.embedJpg(page.bytes);
+        return await embedJpeg(doc, page.bytes);
       } catch {
         const jpg = await convertToJpeg(page.bytes, "image/jpeg", options);
-        return doc.embedJpg(jpg);
+        return embedJpeg(doc, jpg);
       }
     }
   }
 
   const jpg = await convertToJpeg(page.bytes, detected || "image/webp", options);
-  return doc.embedJpg(jpg);
+  return embedJpeg(doc, jpg);
 }
 
 /** One image per page, page sized to the image unless a print preset is given. Public: Hopding/pdf-lib. */
@@ -88,13 +94,16 @@ export async function chapterPdf(
   for await (const page of pages) {
     const index = doc.getPageCount();
     if (page.chapter) entries.push({ index, label: page.chapter });
-    const image = await embedPageImage(doc, page, convertToJpeg, options);
+    const { image, orientation } = await embedPageImage(doc, page, convertToJpeg, options);
     // pdf-lib clears its decoded PNG data after embedding. Do this before
     // loading another original instead of deferring every page until save.
     await image.embed();
-    const { sheetWidth, sheetHeight, draw } = printPlacement(image.width, image.height, options?.print, index);
+    const { width, height } = image;
+    const { sheetWidth, sheetHeight, draw } = orientation >= 5
+      ? printPlacement(height, width, options?.print, index)
+      : printPlacement(width, height, options?.print, index);
     const sheet = doc.addPage([sheetWidth, sheetHeight]);
-    sheet.drawImage(image, draw);
+    sheet.drawImage(image, orientPlacement(draw, orientation));
   }
   if (options?.title) doc.setTitle(options.title);
   if (entries.length) {

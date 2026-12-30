@@ -110,12 +110,16 @@ export function detectBalloons({ data, width, height }) {
     const occupied = vertical ? rows : columns;
     const length = Math.max(iw, ih);
     const thickness = Math.min(iw, ih);
-    let gap = 0,
+    let runs = 0,
+      filled = 0,
+      gap = 0,
       breaks = 0,
       blank = 0;
     for (let i = vertical ? t : l, end = i + length; i < end; i++) {
       if (!occupied[i]) gap++;
       else {
+        if (!filled || gap) runs++;
+        filled++;
         if (gap > thickness) {
           breaks++;
           blank += gap;
@@ -123,6 +127,9 @@ export function detectBalloons({ data, width, height }) {
         gap = 0;
       }
     }
+    // A pair of solid panes has only one gap. Use ink coverage within
+    // occupied columns (rows for vertical text) to preserve hollow letters.
+    if (runs === 2 && ink > filled * thickness * 0.8) continue;
     if (breaks >= 2 && blank * 2 > length) {
       // Spacing alone would discard emphasis such as S O S. Require
       // three separate blocks with a solid square of contrasting ink.

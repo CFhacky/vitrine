@@ -1,5 +1,7 @@
 // Run from the repository root after npm ci: node scripts/text-search-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+// Optional: [fra.traineddata spa.traineddata] --ocr-feedback for the keyboard
+// and cancellation checks before the Chromium worker inspection.
 import { strict as assert } from "node:assert";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
@@ -13,7 +15,10 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".text-search-test-"));
 const origin = "https://vitrine.test";
 let browser;
-try {
+async function run() {
+  const chapterRetry = process.argv.includes("--ocr-keyboard-chapter");
+  const keyboardSeries = chapterRetry || process.argv.includes("--ocr-keyboard-series");
+  const models = process.argv.slice(2).filter((arg) => arg !== "--ocr-feedback");
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
     join(dir, "index.html"),
@@ -78,7 +83,10 @@ try {
       }
       assets.add(url.pathname);
       // Hold actual model delivery until both cancellation paths run.
-      if (url.pathname.endsWith(".gz") && ++modelRequests <= 2) await modelGate.promise;
+      if (url.pathname.endsWith(".gz") && ++modelRequests <= 2) {
+        if (keyboardSeries && modelRequests === 1) return route.fulfill({ status: 503 });
+        await modelGate.promise;
+      }
       return route.fulfill({
         path: join(
           dir,
@@ -93,7 +101,7 @@ try {
   }
   const button = (page, name) => page.getByRole("button", { name, exact: true });
   const p = await freshCabinet();
-  await p.evaluate(async () => {
+  await p.evaluate(async (keyboardSeries) => {
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("vitrine");
       request.onsuccess = () => resolve(request.result);
@@ -117,13 +125,14 @@ try {
           ctx.font = "18px serif";
           words.forEach((word, index) => ctx.fillText(word, 24 + 60 * index, 94));
           ctx.fillText(id, 24, 230);
-          if (id === "Ash11") {
+          const second = keyboardSeries && stale;
+          if (id === "Ash11" || second) {
             ctx.fillStyle = "#fffef9";
             ctx.fillRect(0, 0, 240, 360);
             ctx.fillStyle = "#182835";
             ctx.font = "bold 34px sans-serif";
-            ctx.fillText("MOON", 50, 85);
-            ctx.fillText("VALLEY", 50, 163);
+            ctx.fillText(second ? "NIGHT" : "MOON", 50, 85);
+            ctx.fillText(second ? "FALLS" : "VALLEY", 50, 163);
           }
           if (id === "Orchard24") {
             // Unspaced search across two extracted glyphs far apart on a tall page.
@@ -180,7 +189,7 @@ try {
       t.onabort = () => reject(t.error);
     });
     db.close();
-  });
+  }, keyboardSeries);
   await p.reload();
   await p.setViewportSize({ width: 320, height: 700 });
   await button(p, "Start reading").click();
@@ -188,10 +197,18 @@ try {
   const search = button(p, "Search page text");
   const panel = p.getByRole("dialog", { name: "Search page text" });
   const query = panel.getByRole("searchbox", { name: "Find words or a phrase" });
-  await search.click();
+  if (keyboardSeries) await search.press("Enter");
+  else await search.click();
   await query.waitFor();
   assert(await query.evaluate((el) => el === document.activeElement));
   await panel.getByText("17 pages indexed").waitFor();
+  if (process.argv.includes("--chapter-ocr")) {
+    modelGate.resolve();
+    const { exerciseChapter } = await import("./ocr-chapter.mjs");
+    await exerciseChapter(p, panel, query);
+    assert.deepEqual(errors, []);
+    return;
+  }
   async function startRecognition() {
     const model = p
       .context()
@@ -211,6 +228,33 @@ try {
     if (request.url().includes(sentinel)) leaks.push(request.method());
   };
   p.context().on("request", observe);
+  await p.setViewportSize({ width: 320, height: 240 });
+  await p.evaluate(() => {
+    document.documentElement.style.fontSize = "200%";
+    document.body.style.fontSize = "1rem";
+  });
+  async function visibleFeedback(control, text) {
+    assert(await control.evaluate((el) => el === document.activeElement));
+    const feedback = panel.getByRole("status").filter({ hasText: text });
+    assert.doesNotMatch(await feedback.innerText(), /pages indexed/);
+    for (const item of [control, feedback]) {
+      assert(await item.evaluate((el) => {
+        const { top, bottom, left, right } = el.getBoundingClientRect();
+        return top >= -1 && bottom <= innerHeight + 1 && left >= -1 && right <= innerWidth + 1;
+      }), "Clipped control or notice: " + text);
+    }
+  }
+  if (keyboardSeries) {
+    const { checkKeyboardSeries } = await import("./ocr-keyboard-series.mjs");
+    try {
+      await checkKeyboardSeries(p, { panel, query, search, recognize, summary, modelGate, chapterRetry });
+      assert.equal(modelRequests, chapterRetry ? 4 : 3);
+      assert.deepEqual(errors, []);
+    } finally {
+      modelGate.resolve();
+    }
+    return;
+  }
   // Arm native chooser interception before moving focus to the file input.
   const chooser = p.waitForEvent("filechooser", { timeout: 30000 });
   await summary.press("Enter");
@@ -225,6 +269,7 @@ try {
     buffer: Buffer.alloc(1130365),
   });
   await panel.getByText(/Unrecognized OCR model/).waitFor();
+  await visibleFeedback(picker, "Unrecognized OCR model");
   assert.equal(await picker.getAttribute("aria-invalid"),"true");
   assert.ok(await recognize.isDisabled());
   assert.equal(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
@@ -235,10 +280,11 @@ try {
     false,
   );
   // Optionally pass the same two model paths as scripts/ocr-languages.mjs.
-  if (process.argv[2] && process.argv[3]) {
-    for (const [path, label, name] of [[process.argv[2],"French","spa.traineddata"],[process.argv[3],"Spanish","fra.traineddata"]]) {
+  if (models[0] && models[1]) {
+    for (const [path, label, name] of [[models[0],"French","spa.traineddata"],[models[1],"Spanish","fra.traineddata"]]) {
       await picker.setInputFiles({name,mimeType:"application/octet-stream",buffer:await readFile(path)});
       await panel.getByText(label+" model verified.").waitFor();
+      await visibleFeedback(picker, label + " model verified.");
       assert.match(await summary.textContent(),new RegExp(label));
       assert.ok(await recognize.isEnabled());
     }
@@ -262,10 +308,7 @@ try {
   assert.deepEqual(leaks, []);
   console.log("PASS 320 px keyboard model chooser, digest rejection, filename privacy and English reset.");
   // A decoder can finish after cancellation or reject with a local file path.
-  await p.setViewportSize({ width: 320, height: 240 });
   await p.evaluate(() => {
-    document.documentElement.style.fontSize = "200%";
-    document.body.style.fontSize = "1rem";
     const decode = window.createImageBitmap;
     window.createImageBitmap = async (...args) => {
       window.createImageBitmap = async () => {
@@ -287,10 +330,12 @@ try {
   assert.equal(await selected.getAttribute("aria-label"), "本");
   await cancel.press("Enter");
   await panel.getByText("Stopping recognition…").waitFor();
+  await visibleFeedback(cancel, "Stopping recognition…");
   assert.equal(await cancel.getAttribute("aria-disabled"), "true");
   assert(await cancel.evaluate(el => el === document.activeElement));
   await p.evaluate(() => window.releaseDecode());
   await panel.getByText("Recognition cancelled.").waitFor();
+  await visibleFeedback(recognize, "Recognition cancelled.");
   assert(await recognize.evaluate(el => el === document.activeElement));
   assert.equal(await selected.getAttribute("aria-label"), "本");
   await p.keyboard.press("Enter");
@@ -311,6 +356,10 @@ try {
   });
   await p.setViewportSize({ width: 320, height: 700 });
   console.log("PASS interrupted OCR preparation, retained highlight and private failure with keyboard retry at 200% text.");
+  if (process.argv.includes("--ocr-feedback")) {
+    assert.deepEqual(errors, []);
+    return;
+  }
   // Keep the model response withheld until the browser has stopped each
   // worker. A cancelled UI operation alone does not prove it was retired.
   async function cancelWhileLoading(cancel) {
@@ -538,6 +587,9 @@ try {
   await atPage(previous, 2, 4);
   assert.deepEqual(errors, []);
   console.log("PASS split Japanese glyphs, keyboard highlights, cross-series jump and continuous reader focus at 320 × 240 and 200% text.");
+}
+try {
+  await run();
 } finally {
   try {
     await browser?.close();

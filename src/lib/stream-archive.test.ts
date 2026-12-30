@@ -172,3 +172,50 @@ test("late duplicate paths, inventory changes and rendering failures abort a laz
     assert.equal(aborted, true);
   }
 });
+
+test("Stop releases a pending ZIP64 open, entry or directory, but never interrupts the final commit", async () => {
+  for (const stage of ["open", "entry", "directory", "close"]) {
+    const controller = new AbortController();
+    const events: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    async function stall() {
+      events.push(stage);
+      controller.abort();
+      if (stage === "close") setTimeout(release, 0);
+      await gate;
+    }
+    const sink = new WritableStream<Uint8Array>({
+      async write(bytes) {
+        if ((stage === "entry" && !events.length) ||
+            (stage === "directory" && bytes[2] === 1 && bytes[3] === 2)) await stall();
+      },
+      abort() { events.push("abort"); },
+      async close() {
+        if (stage === "close") await stall();
+        events.push("committed");
+      },
+    });
+    const result = streamZip64(
+      files.slice(0, 1),
+      async () => {
+        if (stage === "open") await stall();
+        return sink;
+      },
+      controller.signal,
+      () => events.push("progress"),
+    );
+    if (stage === "close") {
+      await result;
+      assert.deepEqual(events, ["progress", "close", "committed"]);
+    } else {
+      await assert.rejects(result, { name: "AbortError" });
+      assert.equal(sink.locked, false);
+      const expected = stage === "directory" ? ["progress", stage] : [stage];
+      assert.deepEqual(events, expected);
+      release();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(events, [...expected, "abort"]);
+    }
+  }
+});

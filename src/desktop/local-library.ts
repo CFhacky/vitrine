@@ -853,6 +853,7 @@ export async function openLocalLibrary(
     ) {
       const { signal, onCopy } = options;
       signal?.throwIfAborted();
+      checkInventoryRoots();
       const base = await realpath(parent);
       if (inside(root, base) || (input && inside(input, base)))
         throw Error("Select a backup location outside the library and source.");
@@ -980,6 +981,7 @@ export async function openLocalLibrary(
       const published = join(directory, "catalog.sqlite");
       checkSidecars(stage);
       checkSidecars(published);
+      checkInventoryRoots();
       await link(stage, published);
       // A second process may have replaced the staging name while the
       // hard link was in flight. Only retire our own link.

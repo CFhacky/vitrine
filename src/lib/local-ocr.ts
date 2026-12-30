@@ -41,6 +41,8 @@ export async function identifyModel(file?: File) {
   );
 }
 
+export class NoTextFound extends Error {}
+
 export async function recognizePage(
   current: Piece,
   signal: AbortSignal,
@@ -121,7 +123,7 @@ export async function recognizePage(
             );
           }
     stop.throwIfAborted();
-    if (!boxes.length) throw Error("No " + label + " text found.");
+    if (!boxes.length) throw new NoTextFound("No " + label + " text found.");
     await savePageText(current, { digest: current.sourceDigest, source: "ocr", boxes }, stop);
   } finally {
     if (selected) URL.revokeObjectURL(selected);

@@ -49,6 +49,7 @@ function invalidPage(value: unknown, seen = new Set<object>(), depth = 0): strin
   const previous = value.imageHistory;
   if (previous !== undefined && (!Array.isArray(previous) || previous.some(v =>
     !object(v) || invalidImage(v) || !text(v.revision) ||
+    (v.pageText !== undefined && (!validPageText(v.pageText) || v.pageText.digest !== v.sourceDigest)) ||
     !(v.blob instanceof Blob || (v.blob === undefined && typeof v.emptyType === "string"))
   ))) return "replacement history";
   if (value.imageRevision !== undefined && !text(value.imageRevision)) return "image revision";

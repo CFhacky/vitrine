@@ -1,10 +1,10 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { revealDialogFocus } from "./dialog-focus";
 import { ScanText, X } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
 import { buildLibrary } from "@/lib/library";
-import { identifyModel, recognizePage } from "@/lib/local-ocr";
+import { identifyModel, NoTextFound, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
 import { indexPageText, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
@@ -15,6 +15,15 @@ import "./text-search.css";
 
 type Props = { current: Piece; onJump: (id: string) => void };
 const batch = 12;
+
+// An async message can grow below the fold long after the initiating
+// control received focus. Reveal the pair only while focus is still there.
+// At high zoom the control itself takes priority if both cannot fit.
+function revealFeedback(control: HTMLElement | null, message: HTMLElement | null) {
+  if (!control || control !== document.activeElement || !message?.textContent) return;
+  message.scrollIntoView({ block: "nearest" });
+  control.scrollIntoView({ block: "nearest" });
+}
 
 // Browser decoders and file readers can include private paths in exceptions.
 // Keep known recovery guidance and never put raw diagnostics in a live region.
@@ -34,7 +43,7 @@ function recognitionMessage(error: unknown) {
     "Page changed. Verify again before editing.",
     "This browser is out of room for more pictures.",
   ].includes(error.message)) return error.message;
-  return "Recognition failed. Check the image and browser storage, then try again.";
+  return "Recognition failed. Check the image and free space.";
 }
 
 // A single Tab stop for all contributing boxes, including a phrase split
@@ -119,13 +128,20 @@ function SearchPanel({ current, onJump }: Props) {
   const problem = useRef<HTMLParagraphElement>(null);
   const focusProblem = useRef(false);
   useLayoutEffect(() => {
-    if (failure && focusProblem.current) problem.current?.focus();
+    if (failure && focusProblem.current) {
+      problem.current?.focus();
+      problem.current?.scrollIntoView({ block: "start" });
+    }
     focusProblem.current = false;
   }, [failure]);
   const modelInput = useRef<HTMLInputElement>(null);
   const modelHint = useId();
   const modelStatus = useId();
+  const modelFeedback = useRef<HTMLParagraphElement>(null);
   const [model, setModel] = useState<{ file: File; label?: string; invalid?: boolean }>();
+  useLayoutEffect(() => {
+    revealFeedback(modelInput.current, modelFeedback.current);
+  }, [model]);
   async function selectModel(file?: File) {
     setFailure("");
     setStatus("");
@@ -143,7 +159,29 @@ function SearchPanel({ current, onJump }: Props) {
   const [phase, setPhase] = useState<"idle" | "running" | "stopping">("idle");
   const busy = phase !== "idle";
   const field = useRef<HTMLInputElement>(null);
+  // The store can remove the language chooser before recognition resolves.
+  // Capture focus while the summary is still connected, before Radix moves
+  // it to the dialog root. Leave anyone already searching where they are.
+  const lostChooserFocus = useRef(false);
+  const attachChooser = useCallback((chooser: HTMLDetailsElement | null) => {
+    if (!chooser) return;
+    return () => {
+      lostChooserFocus.current = chooser.contains(document.activeElement);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!lostChooserFocus.current) return;
+    lostChooserFocus.current = false;
+    field.current?.focus();
+    field.current?.scrollIntoView({ block: "nearest" });
+  });
   const cancelButton = useRef<HTMLButtonElement>(null);
+  const recognizeButton = useRef<HTMLButtonElement>(null);
+  const recognitionFeedback = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const trigger = chapterRun.current ? chapterButton.current ?? recognizeButton.current : recognizeButton.current;
+    revealFeedback(cancelButton.current ?? trigger, recognitionFeedback.current);
+  }, [phase]);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
@@ -187,25 +225,92 @@ function SearchPanel({ current, onJump }: Props) {
     });
   }, [query, pages]);
 
-  async function recognize() {
+  // Pin this ordered selection for the run. Every individual save still
+  // checks the original bytes and rejects edits made by a second tab.
+  const pending = useMemo(() => {
+    const chapter = library.find((s) => s.shelfId === current.shelfId)?.chapters
+      .find((c) => c.pieces.some((p) => p.id === current.id));
+    if (!chapter) return [];
+    const records = new Map(pieces.map((p) => [p.id, p]));
+    return chapter.pieces.flatMap(({ id }, i) => {
+      const page = records.get(id);
+      if (!page?.sourceDigest || (throughOnly && !allowed.has(id)) ||
+          page.pageText?.digest === page.sourceDigest) return [];
+      return [{ page, number: i + 1 }];
+    });
+  }, [library, pieces, current.id, current.shelfId, throughOnly, allowed]);
+  const chapterAvailable = pending.some(({ page }) => page.id !== current.id);
+  const chapterButton = useRef<HTMLButtonElement>(null);
+  const chapterRun = useRef(false);
+  useLayoutEffect(() => {
+    const input = field.current;
+    const panel = input?.closest('[role="dialog"]');
+    const feedback = recognitionFeedback.current;
+    if (!input || !panel || !feedback) return;
+    // A rotation or text zoom can hide the focused field without firing
+    // focus again. Language names can wrap after the job already started.
+    const observer = new ResizeObserver(() => {
+      if (document.activeElement === input) input.scrollIntoView({ block: "nearest" });
+      revealFeedback(cancelButton.current ?? recognizeButton.current, feedback);
+      revealFeedback(chapterButton.current, feedback);
+    });
+    observer.observe(panel);
+    observer.observe(input);
+    observer.observe(feedback);
+    return () => observer.disconnect();
+  }, []);
+  const restoreChapterFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!chapterRun.current) return;
+    if (phase === "running") {
+      cancelButton.current?.focus();
+      revealFeedback(cancelButton.current, recognitionFeedback.current);
+    }
+    if (phase === "idle" && restoreChapterFocus.current) {
+      const retry = chapterButton.current ?? recognizeButton.current;
+      (retry ?? field.current)?.focus();
+      revealFeedback(retry, recognitionFeedback.current);
+      restoreChapterFocus.current = false;
+    }
+  }, [phase]);
+
+  async function recognize(wholeChapter = false) {
     if (active.current || (model && !model.label)) return;
     const task = new AbortController();
     active.current = task;
+    chapterRun.current = wholeChapter;
     setFailure("");
     setPhase("running");
     setStatus("Starting recognition…");
+    let saved = 0;
+    let empty = 0;
+    let position = 0;
+    const selection = wholeChapter ? pending : [{ page: current, number: 0 }];
+    const summary = () => saved + " saved" + (empty ? ", " + empty + " without text" : "") + ".";
     try {
-      await recognizePage(current, task.signal, (message) => {
-        if (!task.signal.aborted) setStatus(message);
-      }, model?.file);
-      // An abort that arrives after commit cannot undo saved text.
+      for (const { page, number } of selection) {
+        task.signal.throwIfAborted();
+        position = number;
+        try {
+          await recognizePage(page, task.signal, (message) => {
+            if (!task.signal.aborted)
+              setStatus(wholeChapter ? (saved + empty + 1) + " of " + selection.length + " · " + message : message);
+          }, model?.file);
+          saved++;
+        } catch (error) {
+          if (!wholeChapter || !(error instanceof NoTextFound)) throw error;
+          empty++;
+        }
+      }
       if (document.activeElement === cancelButton.current) field.current?.focus();
-      setStatus("Recognition finished.");
+      setStatus(wholeChapter ? "Chapter finished. " + summary() : "Recognition finished.");
     } catch (error) {
-      if (task.signal.aborted) setStatus("Recognition cancelled.");
-      else {
+      if (task.signal.aborted) {
+        restoreChapterFocus.current = wholeChapter && document.activeElement === cancelButton.current;
+        setStatus("Recognition cancelled." + (wholeChapter ? " " + summary() : ""));
+      } else {
         focusProblem.current = document.activeElement === cancelButton.current;
-        setFailure(recognitionMessage(error));
+        setFailure((wholeChapter ? "Stopped at page " + position + ". " + summary() + " " : "") + recognitionMessage(error));
         setStatus("");
       }
     } finally {
@@ -241,6 +346,7 @@ function SearchPanel({ current, onJump }: Props) {
       <label className="vt-search-scope">
         <input
           type="checkbox"
+          disabled={busy}
           checked={throughOnly}
           onChange={(event) => {
             setThroughOnly(event.target.checked);
@@ -250,8 +356,8 @@ function SearchPanel({ current, onJump }: Props) {
         />
         Only pages read in this series through here
       </label>
-      {!source && (
-        <details className="vt-model">
+      {(!source || chapterAvailable) && (
+        <details ref={attachChooser} className="vt-model">
           <summary>
             OCR language · {model ? model.label ?? (model.invalid ? "Check file" : "Checking…") : "English"}
           </summary>
@@ -272,9 +378,9 @@ function SearchPanel({ current, onJump }: Props) {
               onChange={(event) => void selectModel(event.currentTarget.files?.[0])}
             />
           </label>
-          <p id={modelStatus} role="status">
+          <p id={modelStatus} ref={modelFeedback} role="status">
             {model && (model.invalid
-              ? "Unrecognized OCR model. Choose another file or use English."
+              ? "Unrecognized OCR model. Try another file."
               : model.label ? model.label + " model verified." : "Checking language file…")}
           </p>
           {model && (
@@ -313,15 +419,21 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         ) : (
           !source && (
-            <button type="button" className="vn-primary" disabled={!!model && !model.label} onClick={recognize}>
+            <button ref={recognizeButton} type="button" className="vn-primary" disabled={!!model && !model.label} onClick={() => void recognize()}>
               Recognize this page
             </button>
           )
         )}
       </div>
-      <div role="status" aria-atomic="true">
-        {status && <p>{status}</p>}
-        <p>
+      <div>
+        <div ref={recognitionFeedback} role="status" aria-atomic="true">{status}</div>
+        {!busy && chapterAvailable && (
+          <button type="button" ref={chapterButton} disabled={!!model && !model.label}
+            onClick={() => void recognize(true)}>
+            Recognize {pending.length} {pending.length === 1 ? "page" : "pages"} in this chapter
+          </button>
+        )}
+        <p role="status" aria-atomic="true">
           {results
             ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
               " · "

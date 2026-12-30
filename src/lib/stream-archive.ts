@@ -1,3 +1,4 @@
+import { stageExport } from "./export-stage.ts";
 import { ExportIssue } from "./export-issue.ts";
 import type { NamedFile } from "./export-set.ts";
 
@@ -53,10 +54,24 @@ export async function streamZip64(
   }
   const { ZipWriter, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
   signal.throwIfAborted();
-  const destination = await open();
+  const destination = await stageExport(open(), signal, (late, reason) => late.abort(reason));
   try {
     signal.throwIfAborted();
-    const writer = new ZipWriter(destination, {
+    // zip.js awaits each write, including the final central directory.
+    // Keep ownership of the underlying stream here so a stalled write
+    // cannot hold its lock or force a close after the user cancels.
+    const staging = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        signal.throwIfAborted();
+        const output = destination.getWriter();
+        try {
+          await stageExport(output.write(chunk), signal);
+        } finally {
+          output.releaseLock();
+        }
+      },
+    });
+    const writer = new ZipWriter(staging, {
       level: 0,
       zip64: true,
       useWebWorkers: false,
@@ -68,6 +83,7 @@ export async function streamZip64(
     for await (const file of stream) {
       signal.throwIfAborted();
       await writer.add(file.name, new BlobReader(file.blob), { signal });
+      signal.throwIfAborted();
       progress?.(++done, files.length);
     }
     signal.throwIfAborted();
@@ -75,7 +91,8 @@ export async function streamZip64(
     signal.throwIfAborted();
     await destination.close();
   } catch (error) {
-    await destination.abort(error).catch(() => {});
+    // Native streams may defer abort until an in-flight disk write returns.
+    void destination.abort(error).catch(() => {});
     throw error;
   }
 }

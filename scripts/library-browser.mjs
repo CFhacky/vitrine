@@ -359,7 +359,10 @@ try {
                 await destination.write(bytes);
                 if (!window.unblockWrite) await new Promise(resolve => { window.unblockWrite = resolve; });
               },
-              abort: () => destination.abort(),
+              async abort() {
+                await destination.abort();
+                window.zipAborted = true;
+              },
               close: () => destination.close(),
             });
           },
@@ -419,8 +422,9 @@ try {
     await stream.click();
     await p.waitForFunction(() => !!window.unblockWrite);
     await button(p, "Cancel ZIP64").click();
-    await p.evaluate(() => window.unblockWrite());
     await p.getByText("ZIP64 save cancelled.", { exact: true }).waitFor();
+    await p.evaluate(() => window.unblockWrite());
+    await p.waitForFunction(() => window.zipAborted);
     assert.equal(await p.evaluate(async () => {
       const root = await navigator.storage.getDirectory();
       const file = await (await root.getFileHandle("volume.zip")).getFile();
@@ -674,7 +678,9 @@ try {
   assert.equal((await snapshot(restored)).pages.length, 0);
   await button(restored, "Cabinet backup").click();
   await restored.locator("input[accept='.vitrine']").setInputFiles(backup);
-  await restored.getByText(/Verified 144 pages/).waitFor();
+  // The archive check hashes all 144 images. Keep the normal short
+  // interaction deadline for the picker and restore button.
+  await restored.getByText(/Verified 144 pages/).waitFor({ timeout: 45000 });
   await button(restored, "Restore into empty cabinet").click();
   await restored.locator(".vt-volume").first().waitFor();
   assert.deepEqual(await snapshot(restored), state);

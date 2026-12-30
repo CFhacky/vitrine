@@ -54,7 +54,7 @@ async function sum(blob: Blob | ArrayBuffer, signal?: AbortSignal) {
   return Array.from(new Uint8Array(bytes), (x) => x.toString(16).padStart(2, "0")).join("");
 }
 type Part = { size: number; type: string; hash: string; fromBase?: true };
-type FullBackup = { digest: string; byHash: Map<string, Blob> };
+type FullBackup = { digest: string; byHash: Map<string, Blob>; version: number };
 
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -140,9 +140,15 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>, parts: nu
   // A repair can legitimately retain dormant text for the previous image.
   // Transport integrity cannot prove images still match their imports.
   // Undo history may intentionally contain damage.
+  // Earlier writers can restore the pixels but lose the original text on
+  // Undo. Include legacy dormant layers, nested originals and held pages.
+  let hasRevisionText = false;
   const integrity = { mismatched: 0, unverified: 0 };
   let recognized = 0;
   for (const page of records.pages) {
+    if (page.imageHistory?.some((image) =>
+      image.pageText || (page.pageText && page.pageText.digest === image.sourceDigest),
+    )) hasRevisionText = true;
     recognized++;
     if (page.pdfSource) recognized++;
     for (const version of page.imageHistory ?? []) if (version.blob) recognized++;
@@ -161,7 +167,7 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>, parts: nu
   // Require a recognized destination for every part. An extension field
   // must not silently consume a held image or a stitched original.
   if (recognized !== parts) invalid();
-  return integrity;
+  return { integrity, hasRevisionText };
 }
 
 function readRecords(json: string, blobs: Blob[]): CabinetCopy {
@@ -227,10 +233,11 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     await report(images.length);
   }
   options.signal?.throwIfAborted();
-  validateRecords(readRecords(json, parts), hashes, parts.length);
+  const { hasRevisionText } = validateRecords(readRecords(json, parts), hashes, parts.length);
+  const version = hasRevisionText || base?.version === 2 ? 2 : 1;
   const manifest = new Blob([
     JSON.stringify({
-      format: base ? "vitrine-delta-1" : "vitrine-1",
+      format: (base ? "vitrine-delta-" : "vitrine-") + version,
       images,
       json,
       base: base?.digest,
@@ -322,8 +329,10 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   signal?.throwIfAborted();
   if (digest !== expected) invalid();
   const { format, images, json, base: required } = parseBackup(index) ?? invalid();
+  const prefix = delta ? "vitrine-delta-" : "vitrine-";
+  const version = format === prefix + "2" ? 2 : 1;
   if (
-    format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
+    format !== prefix + version ||
     (delta && (typeof required !== "string" || !/^[a-f0-9]{64}$/.test(required))) ||
     !Array.isArray(images) ||
     typeof json !== "string"
@@ -350,7 +359,7 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
     }
   }
   if (remaining !== 0) invalid();
-  return { offset, digest, images: images as Part[], json, required };
+  return { offset, digest, images: images as Part[], json, required, version };
 }
 
 type Index = Awaited<ReturnType<typeof readIndex>>;
@@ -381,7 +390,7 @@ async function verifyBase(file: Blob, options: BackupOptions, delta?: Index): Pr
     }
   }
   const { byHash } = await unpack(file, index, options, undefined, retain);
-  return { digest: index.digest, byHash };
+  return { digest: index.digest, byHash, version: index.version };
 }
 
 async function unpack(
@@ -435,6 +444,6 @@ async function unpack(
   options.signal?.throwIfAborted();
   if (offset !== file.size) invalid();
   const data = readRecords(json, blobs);
-  const integrity = validateRecords(data, hashes, blobs.length);
+  const { integrity } = validateRecords(data, hashes, blobs.length);
   return { data, byHash, integrity };
 }

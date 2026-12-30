@@ -1,4 +1,4 @@
-import { openV1Database, storageSession } from "./import-journal.ts";
+import { openLibraryDatabase, storageSession } from "./import-journal.ts";
 import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
@@ -147,7 +147,7 @@ function openDb(): Promise<IDBDatabase> {
   }
   if (storageSession.aborted) return Promise.reject(storageSession.reason);
   if (!databasePromise) {
-    databasePromise = openV1Database("vitrine", (database) => {
+    databasePromise = openLibraryDatabase("vitrine", (database) => {
       if (!database.objectStoreNames.contains("shelves")) {
         database.createObjectStore("shelves", { keyPath: "id" }).add({
           id: UNSORTED_ID, name: "Unsorted", createdAt: 0,
@@ -897,6 +897,7 @@ export async function restoreEmptyCabinet(shelves: Shelf[], pages: StoredPiece[]
 
 type ImageMetadata = Pick<Piece, "width" | "height" | "bytes" | "mime" | "sourceDigest">;
 type SavedImage = ImageMetadata & {
+  pageText?: PageText;
   revision: string;
   blob?: Blob;
   emptyType?: string;
@@ -973,6 +974,18 @@ export async function savePageText(guard: Piece, pageText: PageText, signal?: Ab
       throw Error("Text changed during recognition. Reload to review the saved result.");
     if (row.blob.size !== blob.size || row.blob.type !== blob.type)
       throw Error("Page changed. Verify again before editing.");
+    // The current layer can still belong to a previous image, including
+    // before this version of the app. Keep it on the newest matching
+    // revision before replacing it with OCR for the repaired pixels.
+    const prior = row.pageText;
+    if (prior && prior.digest !== pageText.digest && row.imageHistory) {
+      for (let i = row.imageHistory.length - 1; i >= 0; i--) {
+        const image = row.imageHistory[i];
+        if (image.sourceDigest !== prior.digest) continue;
+        image.pageText ??= prior;
+        break;
+      }
+    }
     return {...row, blob, pageText};
   }, signal);
 }
@@ -1008,6 +1021,9 @@ export async function replaceDamagedImage(guard: ImageGuard, originalHash:string
       throw Error("Page changed. Verify again before replacing.");
     const previous:SavedImage = {
       revision, width:row.width, height:row.height, mime:row.mime, bytes:row.bytes, sourceDigest:row.sourceDigest,
+      // A later repair may reuse the same pixels and recognize them in a
+      // different language. Undo must restore this revision's actual text.
+      ...(row.pageText && row.pageText.digest === row.sourceDigest && {pageText:row.pageText}),
       // The archive's binary section forbids empty payloads. Retain the MIME type
       // so rolling back a zero-byte image still reproduces the exact original.
       ...(original.size ? {blob:original} : {emptyType:original.type}),
@@ -1035,9 +1051,11 @@ export async function undoImageReplacement(guard: ImageGuard) {
     if (revision !== row.imageRevision || revision !== saved.revision ||
         blob?.size !== saved.blob?.size || blob?.type !== saved.blob?.type ||
         emptyType !== saved.emptyType || sourceDigest !== saved.sourceDigest ||
+        JSON.stringify(previous.pageText) !== JSON.stringify(saved.pageText) ||
         bytes !== saved.bytes || width !== saved.width || height !== saved.height || mime !== saved.mime)
       throw Error("Replacement history changed. Reload first.");
     const restored = {...row,bytes,width,height,mime,sourceDigest,blob:original};
+    if (previous.pageText) restored.pageText = previous.pageText;
     if (history.length) {
       restored.imageHistory=history;
       restored.imageRevision=history.at(-1)?.revision;

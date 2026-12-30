@@ -1,3 +1,4 @@
+import { stageExport } from "./export-stage.ts";
 import { ExportIssue } from "./export-issue.ts";
 import { readBlob } from "./read-part.ts";
 import { checkedArchive, type ArchiveFiles } from "./stream-archive.ts";
@@ -222,23 +223,13 @@ export async function writeDirectory(
   let done = 0;
   const write = async (file: NamedFile) => {
     signal.throwIfAborted();
-    const handle = await placeFile(directory,file.name,signal);
+    const handle = await stageExport(placeFile(directory, file.name, signal), signal);
     signal.throwIfAborted();
-    const writable = await handle.createWritable();
+    const writable = await stageExport(handle.createWritable(), signal,
+      (late, reason) => late.abort?.(reason));
     try {
       signal.throwIfAborted();
-      // Wake a pending write so the error path can abort its temporary file.
-      // Never race close: once commit starts it may already have succeeded.
-      let stop!: () => void;
-      const cancelled = new Promise<never>((_, reject) => {
-        stop = () => reject(signal.reason);
-        signal.addEventListener("abort", stop, { once: true });
-      });
-      try {
-        await Promise.race([cancelled, writable.write(file.blob)]);
-      } finally {
-        signal.removeEventListener("abort", stop);
-      }
+      await stageExport(writable.write(file.blob), signal);
       signal.throwIfAborted();
       await writable.close();
     } catch (error) {

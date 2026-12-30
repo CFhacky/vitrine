@@ -252,3 +252,52 @@ test("folder cancellation returns even when a native stream defers abort until t
   await assert.rejects(writer.closed, { name: "AbortError" });
   assert.deepEqual(log, ["write", "abort"]);
 });
+
+test("Stop releases stalled handle lookups, discards a late writer and waits for an active close", async () => {
+  const steps = ["folder", "file", "writer", "close"];
+  for (const stage of steps) {
+    const controller = new AbortController();
+    const log: string[] = [];
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    async function pause(step: string) {
+      log.push(step);
+      if (step === stage) {
+        controller.abort();
+        if (step === "close") setTimeout(release, 0);
+        await waiting;
+      }
+    }
+    const directory = {
+      async getDirectoryHandle() {
+        await pause("folder");
+        return directory;
+      },
+      async getFileHandle() {
+        await pause("file");
+        return {
+          async createWritable() {
+            await pause("writer");
+            return {
+              async abort(reason: unknown) {
+                log.push(reason === controller.signal.reason ? "discard" : "wrong reason");
+                throw Error("Drive offline");
+              },
+              async write() { log.push("write"); },
+              async close() { await pause("close"); },
+            };
+          },
+        };
+      },
+    };
+    const expected = stage === "close"
+      ? ["folder", "file", "writer", "write", "close", "progress"]
+      : steps.slice(0, steps.indexOf(stage) + 1);
+    const files = [{ name: "book/page", blob: new Blob(["page"]) }];
+    await assert.rejects(writeDirectory(directory, files, () => log.push("progress"), controller.signal), { name: "AbortError" });
+    assert.deepEqual(log, expected);
+    release();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(log, stage === "writer" ? [...expected, "discard"] : expected);
+  }
+});
