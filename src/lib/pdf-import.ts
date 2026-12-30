@@ -31,22 +31,38 @@ export async function importPdf(
     useSystemFonts: true,
     canvasMaxAreaInBytes: 48 * MiB,
   });
-  const cancel = () => {
-    void loader.destroy().catch(() => {});
-  };
-  signal.addEventListener("abort", cancel, { once: true });
+  // Destroying PDF.js while awaiting a page or text stream can leave that
+  // request pending. Cancel the render itself and release the worker once,
+  // after the caller has stopped waiting on it.
+  async function waitForPdf<T>(request: Promise<T>, cancel?: () => void): Promise<T> {
+    let stop: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      stop = () => {
+        reject(signal.reason);
+        cancel?.();
+      };
+      if (signal.aborted) stop();
+      else signal.addEventListener("abort", stop, { once: true });
+    });
+    try {
+      return await Promise.race([request, aborted]);
+    } finally {
+      signal.removeEventListener("abort", stop!);
+    }
+  }
   const pages: Omit<PieceInput, "shelfId">[] = [];
   const base = file.name.replace(/\.pdf$/i, "").trim() || "PDF book";
   const label = chapterLabel(base) ?? "Chapter 1";
   const sourcePage = "archive://local/" + digest + "/" + encodeURIComponent(label);
   let totalBytes = 0;
   try {
-    const pdf = await loader.promise;
+    const pdf = await waitForPdf(loader.promise);
     if (!pdf.numPages || pdf.numPages > 300) throw Error("Choose a PDF with 1–300 pages.");
     for (let i = 1; i <= pdf.numPages; i++) {
       signal.throwIfAborted();
       progress(i, pdf.numPages);
-      const page = await pdf.getPage(i);
+      signal.throwIfAborted();
+      const page = await waitForPdf(pdf.getPage(i));
       const canvas = document.createElement("canvas");
       try {
         const size = page.getViewport({ scale: 1 });
@@ -61,15 +77,17 @@ export async function importPdf(
         canvas.width = Math.floor(viewport.width);
         canvas.height = Math.floor(viewport.height);
         if (!canvas.width || !canvas.height) throw Error("Invalid PDF page dimensions.");
-        await page.render({
+        const render = page.render({
           canvas,
           viewport,
           annotationMode: AnnotationMode.DISABLE,
           background: "#fff",
-        }).promise;
+        });
+        await waitForPdf(render.promise, () => render.cancel());
         const blob = await new Promise<Blob | null>((resolve) =>
           canvas.toBlob(resolve, "image/png"),
         );
+        signal.throwIfAborted();
         if (!blob?.size || blob.size > 32 * MiB)
           throw Error("PDF page output exceeds 32 MiB or cannot be encoded.");
         totalBytes += blob.size;
@@ -78,7 +96,7 @@ export async function importPdf(
         // Text is optional. Keep a usable render even when an embedded font
         // lacks Unicode mapping or the text stream cannot be decoded.
         const boxes: TextBox[] = [];
-        const content = await page.getTextContent().catch(() => null);
+        const content = await waitForPdf(page.getTextContent().catch(() => null));
         for (const item of content?.items ?? []) {
           if (boxes.length === 5000) break;
           if (!("str" in item) || !item.str.trim()) continue;
@@ -129,7 +147,6 @@ export async function importPdf(
       throw Error("Password-protected PDFs cannot be imported.");
     throw error;
   } finally {
-    signal.removeEventListener("abort", cancel);
     await loader.destroy().catch(() => {});
   }
   // Do not change the cabinet until every page has rendered successfully.

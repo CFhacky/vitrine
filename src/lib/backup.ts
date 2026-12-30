@@ -92,7 +92,12 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
 
   // Reuse the verified file parts, including parts resolved from a full base.
   // A repair can legitimately retain dormant text for the previous image.
+  // Transport integrity cannot prove images still match their imports.
+  // Undo history may intentionally contain damage.
+  const integrity = { mismatched: 0, unverified: 0 };
   for (const page of records.pages) {
+    if (!page.sourceDigest) integrity.unverified++;
+    else if (hashes.get(page.blob) !== page.sourceDigest) integrity.mismatched++;
     if (page.pdfSource && hashes.get(page.pdfSource.blob) !== page.pdfSource.digest)
       invalid("original PDF checksum");
     if (
@@ -103,6 +108,7 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
       invalid("indexed image checksum");
     for (const original of page.originals ?? []) records.pages.push(original);
   }
+  return integrity;
 }
 
 // Deltas are relative to one independently verified full backup. Preserve a
@@ -146,6 +152,12 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob) {
 export async function decodeBackup(file: Blob, full?: Blob): Promise<CabinetCopy> {
   const base = full ? await unpack(full) : undefined;
   return (await unpack(file, base)).data;
+}
+
+export async function inspectBackup(file: Blob, full?: Blob) {
+  const base = full ? await unpack(full) : undefined;
+  const { data, integrity } = await unpack(file, base);
+  return { data, integrity };
 }
 
 async function unpack(file: Blob, base?: FullBackup) {
@@ -205,6 +217,6 @@ async function unpack(file: Blob, base?: FullBackup) {
     if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
     return blobs[v.imagePart] ?? invalid();
   });
-  validateRecords(data, hashes);
-  return { data, digest, byHash };
+  const integrity = validateRecords(data, hashes);
+  return { data, digest, byHash, integrity };
 }

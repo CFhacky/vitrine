@@ -203,6 +203,21 @@ try {
   console.log(
     "PASS cabinet verification spotted the wrong digest and preserved both IndexedDB entries byte for byte.",
   );
+  // A backup can carry a correct transport hash for an already damaged image.
+  const [salvage] = await Promise.all([
+    p.waitForEvent("download"),
+    button(p, "Download backup").click(),
+  ]);
+  const salvagePath = join(dir, "salvage.vitrine");
+  await salvage.saveAs(salvagePath);
+  const review = await freshCabinet();
+  await button(review, "Cabinet backup").click();
+  await review.locator("input[accept='.vitrine']").setInputFiles(salvagePath);
+  await review.getByRole("alert").filter({hasText: "Original checksum mismatches (1)"}).waitFor();
+  await button(review, "Restore into empty cabinet").waitFor();
+  assert.deepEqual(await snapshot(review), []);
+  await review.close();
+  console.log("PASS damaged source flagged despite valid backup file; recovery still available.");
   const fileInput = p.getByLabel("Choose a local replacement");
   const waitMessage = (page, hint) => page.getByRole("dialog").getByRole("status")
     .filter({hasText: hint}).waitFor();
@@ -281,6 +296,38 @@ try {
   await button(restored,"Cabinet backup").click();
   await restored.locator("input[accept='.vitrine']").setInputFiles(path);
   await waitMessage(restored,"Verified 2 pages");
+  // Hold a real header read so both dismissal paths run mid-verification.
+  const fullInput = restored.locator("input[accept='.vitrine']");
+  const restoreButton = button(restored, "Restore into empty cabinet");
+  await restored.evaluate(() => {
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function () {
+      if (this.size === 4) {
+        Blob.prototype.arrayBuffer = read;
+        await new Promise(resolve => { window.releaseHeader = resolve; });
+      }
+      return read.call(this);
+    };
+  });
+  await fullInput.setInputFiles(path);
+  await restored.waitForFunction(() => !!window.releaseHeader);
+  assert.equal(await restoreButton.count(), 0);
+  await restored.keyboard.press("Escape");
+  assert(await restored.getByRole("dialog").isVisible());
+  await restored.mouse.click(5, 5);
+  assert(await restored.getByRole("dialog").isVisible());
+  await restored.evaluate(() => window.releaseHeader());
+  await waitMessage(restored, "Verified 2 pages");
+  await restoreButton.waitFor();
+  await restored.keyboard.press("Escape");
+  await restored.getByRole("dialog").waitFor({state:"hidden"});
+  await button(restored, "Cabinet backup").click();
+  await fullInput.waitFor();
+  assert.equal(await restoreButton.count(), 0);
+  assert.equal(await restored.locator("input[accept='.vitrine-delta']").count(), 0);
+  await fullInput.setInputFiles(path);
+  await waitMessage(restored, "Verified 2 pages");
+  console.log("PASS stalled verification resists Escape and outside clicks, then closes and clears the copy.");
   // Valid transport checksums alone cannot establish that a journal is safe to
   // render. A malformed selection must also revoke the previous Restore action.
   const json = JSON.stringify({

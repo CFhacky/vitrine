@@ -1,4 +1,4 @@
-import { attachments, deleteAndRetain, walkPages, withoutExistingSources } from "./pdf-retention";
+import { attachments, deleteAndRetain, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
 import { editPageLink, pageTargets, restoreTargets } from "./page-targets";
 import { inspectRawRecords } from "./audit-storage";
@@ -574,9 +574,13 @@ export async function removePieces(ids: string[]): Promise<void> {
   if (ids.length === 0) return;
   const idSet = new Set(ids);
   const database = await openDb();
+  const scan = database.transaction("pieces", "readonly");
+  const plan = deleteAndRetain(scan.objectStore("pieces"), idSet);
+  await transactionDone(scan);
+  const copies = await prepareTransfers(plan);
   const tx = database.transaction("pieces", "readwrite");
   const store = tx.objectStore("pieces");
-  const retained=deleteAndRetain(store,idSet);
+  const retained = deleteAndRetain(store, idSet, copies);
   await transactionDone(tx);
   for (const id of idSet) {
     const url = objectUrls.get(id);

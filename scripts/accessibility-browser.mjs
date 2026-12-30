@@ -302,6 +302,32 @@ try {
   await modal("Export history", "Export history");
   await button(p, "Arrange pages in Chapter 1").click();
   await button(p, "Page 3, original 3").click();
+  // Grid tracks can shrink below their images without overflowing the
+  // viewport. Check the actual labels and wrapping controls, even offscreen.
+  for (const [width, height] of [
+    [1280, 844],
+    [568, 320],
+    [320, 700],
+  ]) {
+    await p.setViewportSize({ width, height });
+    const overlaps = await p.getByRole("dialog").evaluate((sheet) => {
+      const clipped = [];
+      for (const tile of sheet.querySelectorAll(".vs-grid button")) {
+        const caption = tile.querySelector("small").getBoundingClientRect();
+        const image = tile.querySelector("img").getBoundingClientRect();
+        if (
+          image.bottom > caption.top + 1 ||
+          caption.bottom > tile.getBoundingClientRect().bottom + 1
+        )
+          clipped.push(tile.innerText);
+      }
+      for (const control of sheet.querySelectorAll(".vs-tools button, footer button, .vs-join")) {
+        if (control.scrollWidth > control.clientWidth + 1) clipped.push(control.innerText);
+      }
+      return clipped;
+    });
+    assert.deepEqual(overlaps, [], "Clipped contact sheet controls at " + width);
+  }
   await audit("Page order");
   await checkFocusCycle("Page order");
   await modal("Crop", "Crop page");
@@ -336,7 +362,9 @@ try {
   await button(p, "Done").focus();
   await p.keyboard.press("b");
   await p.keyboard.press("Enter");
-  await p.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Reading settings");
+  await p.waitForFunction(
+    () => document.activeElement?.getAttribute("aria-label") === "Reading settings",
+  );
   assert.equal(await button(p, "Bookmark").getAttribute("aria-pressed"), "false");
   for (const name of ["Notebook", "Search page text", "Inspect"]) await modal(name);
   await p.keyboard.press("Escape");

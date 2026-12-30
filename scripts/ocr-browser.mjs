@@ -18,11 +18,11 @@ try {
   await writeFile(
     join(dir, "entry.ts"),
     `
-    import { bootCabinet, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
+    import { bootCabinet, savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob } from "../src/lib/cabinet-store";
     import { pageDigest } from "../src/lib/page-digest";
     import { recognizePage } from "../src/lib/local-ocr";
     bootCabinet().then(() => {
-      window.test = {addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
+      window.test = {savePageText, updatePiece, addPiece, getCabinetSnapshot, pieceBlob, pageDigest, recognizePage};
     });
   `,
   );
@@ -205,6 +205,24 @@ try {
   });
   assert.ok(Math.min(...overlaps) > 0.7, JSON.stringify({ boxes, truth }));
   assert.deepEqual(await load(true), [recognized]);
+  assert.equal(
+    await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
+    piece.sourceDigest,
+  );
+  // A completed OCR job must not rewrite a page that changed during recognition.
+  await assert.rejects(
+    page.evaluate(
+      (row) =>
+        window.test.savePageText({ ...row, imageRevision: "stale" }, {
+          ...row.pageText,
+          boxes: [{ ...row.pageText.boxes[0], text: "STALE" }],
+        }),
+      recognized,
+    ),
+    /Page changed/,
+  );
+  await page.evaluate((id) => window.test.updatePiece(id, { notes: "Edited after OCR" }), piece.id);
+  assert.deepEqual(await load(true), [{ ...recognized, notes: "Edited after OCR" }]);
   assert.equal(
     await page.evaluate((id) => window.test.pageDigest(window.test.pieceBlob(id)), piece.id),
     piece.sourceDigest,

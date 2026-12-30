@@ -10,7 +10,7 @@ import { Database } from "lucide-react";
 import { Button } from "./button";
 import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
 import { readImportArchive } from "@/lib/import-journal";
-import { encodeBackup, decodeBackup, type CabinetCopy } from "@/lib/backup";
+import { encodeBackup, inspectBackup, type CabinetCopy } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
 
 type ReviewIssue = AuditFinding & { replacement?: { page:Piece; hash:string } };
@@ -22,6 +22,7 @@ export function BackupPanel({disabled=false, onRepair}: {
  const cabinet = useCabinet();
  const [full,setFull] = useState<File|null>(null);
  const [copy,setCopy] = useState<CabinetCopy|null>(null);
+ const [integrity,setIntegrity] = useState<{mismatched:number; unverified:number}|null>(null);
  const [message,setMessage] = useState("");
  const [busy,setBusy] = useState(false);
  const [storage,setStorage] = useState("");
@@ -114,11 +115,12 @@ export function BackupPanel({disabled=false, onRepair}: {
    setCopy(null);
    if (!base) setFull(null);
    await run(async () => {
-     const data = await decodeBackup(file, base);
+     const { data, integrity } = await inspectBackup(file, base);
      validateBackupPreferences(data.preferences);
      if (!base) setFull(file);
+     setIntegrity(integrity);
      setCopy(data);
-     setMessage((base ? "Verified incremental backup. " : "Verified ") + data.pages.length + " pages and " +
+     setMessage((integrity.mismatched ? "Backup contains source mismatches. " : base ? "Verified incremental backup. " : "Verified ") + data.pages.length + " pages and " +
        data.journal.quarantine.length + " hidden images. " + (cabinet.pieces.length ?
          "Restore in a fresh browser profile." : "Restoring will replace reading preferences."));
    });
@@ -158,7 +160,10 @@ export function BackupPanel({disabled=false, onRepair}: {
  }}>
  <Dialog.Trigger aria-label="Cabinet backup" title="Cabinet backup" disabled={disabled||!cabinet.ready||!!cabinet.error}><Database size={19}/></Dialog.Trigger>
  <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/60"/>
- <Dialog.Content className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto rounded-lg bg-surface text-fg p-6 flex flex-col gap-4">
+ <Dialog.Content
+   onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
+   onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
+   className="fixed inset-x-4 top-1/2 z-50 mx-auto max-h-[90dvh] max-w-md -translate-y-1/2 overflow-auto rounded-lg bg-surface text-fg p-6 flex flex-col gap-4">
  <Dialog.Title className="font-display text-2xl">Cabinet backup</Dialog.Title>
  <Dialog.Description>Keep a private copy of stored images, reading progress, covers, import records and hidden pages. This file includes source addresses and is unencrypted.</Dialog.Description>
  <p className="text-sm">{cabinet.pieces.length} pages · {storage}</p>
@@ -228,7 +233,13 @@ export function BackupPanel({disabled=false, onRepair}: {
    </label>
  </section>}
  <p role="status">{message}</p>
- {copy && !cabinet.pieces.length && <Button disabled={busy} onClick={()=>void run(restore)}>Restore into empty cabinet</Button>}
+ {copy && integrity && (integrity.mismatched > 0 || integrity.unverified > 0) && (
+   <div role="alert" aria-atomic="true" id="backup-integrity" className="text-sm">
+     {integrity.mismatched > 0 && <p>Original checksum mismatches ({integrity.mismatched}). Restoring keeps these potentially damaged images. Keep any older backups and run Verify cabinet after recovery.</p>}
+     {integrity.unverified > 0 && <p>Images without original checksums ({integrity.unverified}). Only their backup copies could be verified.</p>}
+   </div>
+ )}
+ {copy && !cabinet.pieces.length && <Button aria-describedby={integrity && (integrity.mismatched || integrity.unverified) ? "backup-integrity" : undefined} disabled={busy} onClick={()=>void run(restore)}>Restore into empty cabinet</Button>}
  <Dialog.Close disabled={busy}>Close</Dialog.Close>
  </Dialog.Content></Dialog.Portal></Dialog.Root>
 }

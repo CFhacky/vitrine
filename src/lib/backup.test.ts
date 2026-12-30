@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { encodeBackup, decodeBackup, type CabinetCopy } from "./backup.ts";
+import { encodeBackup, decodeBackup, inspectBackup, type CabinetCopy } from "./backup.ts";
 
 const metadata = {
   title: "Joined",
@@ -230,4 +230,19 @@ test("repair can preserve dormant text belonging to the previous image", async (
   assert.deepEqual(restored.pageText, page.pageText);
   assert.notEqual(restored.pageText?.digest, restored.sourceDigest);
   assert.equal(restored.pageText?.digest, restored.imageHistory?.[0].sourceDigest);
+});
+
+test("report original mismatches independently of transport integrity, including deltas", async () => {
+  const copy = structuredClone(source);
+  const page = copy.pages[0];
+  page.sourceDigest = createHash("sha256").update("joined").digest("hex");
+  page.originals![0].sourceDigest = "1".repeat(64);
+  const full = await encodeBackup(copy);
+  assert.deepEqual((await inspectBackup(full)).integrity, { mismatched: 1, unverified: 1 });
+  copy.journal.quarantine[0].input.sourceDigest = "2".repeat(64);
+  const delta = await encodeBackup(copy, full);
+  const result = await inspectBackup(delta, full);
+  assert.deepEqual(result.integrity, { mismatched: 2, unverified: 0 });
+  assert.equal(await result.data.pages[0].originals![0].blob.text(), "original");
+  assert.equal(await result.data.journal.quarantine[0].input.blob.text(), "review");
 });

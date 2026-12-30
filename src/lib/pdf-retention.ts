@@ -1,3 +1,4 @@
+import { checkedBlob } from "./page-digest.ts";
 import type { Piece } from "./cabinet-store.ts";
 type Source = NonNullable<Piece["pdfSource"]>;
 
@@ -24,13 +25,98 @@ export function withoutExistingSources<T extends Piece>(page: T, existing: Set<s
   return copy;
 }
 
+type Row = Piece & { blob: Blob };
+type Payload = { holder: { blob?: Blob }; digest?: string };
+type Transfers = Map<string, Blob[]>;
+
+// WebKit can lose the backing file when a cursor rewrites an IndexedDB
+// Blob. Prepare only the rows inheriting an attachment, outside the write
+// transaction. Bind copies to the same ordered pages and image revisions.
+// Preserve newer labels, tags and notes from the transaction's live rows.
+function transferPlan(row: Row) {
+  const payloads: Payload[] = [];
+  const identity: unknown[] = [];
+  const describe = (blob?: Blob) => blob && [blob.type, blob.size];
+  walkPages(row, (part) => {
+    const page = part as Row;
+    identity.push([
+      page.id,
+      page.savedAt,
+      page.shelfId,
+      page.sourcePage,
+      page.imageUrl,
+      page.imageRevision,
+      page.sourceDigest,
+      page.width,
+      page.height,
+      page.mime,
+      page.bytes,
+      describe(page.blob),
+      page.originals?.map((child) => child.id),
+      page.imageHistory?.map((item) => [
+        item.revision,
+        item.sourceDigest,
+        item.width,
+        item.height,
+        item.mime,
+        item.bytes,
+        item.emptyType,
+        describe(item.blob),
+      ]),
+      page.pdfSource && [page.pdfSource.digest, describe(page.pdfSource.blob)],
+    ]);
+    payloads.push({ holder: page, digest: page.sourceDigest });
+    for (const item of page.imageHistory ?? []) {
+      // A repaired page may keep intentionally damaged bytes in history.
+      // Its recorded digest describes the expected original, not the damage.
+      if (item.blob) payloads.push({ holder: item });
+    }
+    if (page.pdfSource) payloads.push({ holder: page.pdfSource, digest: page.pdfSource.digest });
+  });
+  return { key: JSON.stringify(identity), payloads };
+}
+
+export async function prepareTransfers(rows: Map<string, Row>): Promise<Transfers> {
+  const copies: Transfers = new Map();
+  for (const row of rows.values()) {
+    const { key, payloads } = transferPlan(row);
+    const detached: Blob[] = [];
+    for (const { holder, digest } of payloads) {
+      const blob = holder.blob;
+      if (!blob) throw Error("Missing receiving page image.");
+      // Legacy originals may have no checksum. Preserve that distinction.
+      detached.push(
+        digest
+          ? await checkedBlob(blob, digest)
+          : new Blob([await blob.arrayBuffer()], { type: blob.type }),
+      );
+    }
+    copies.set(key, detached);
+  }
+  return copies;
+}
+
+export function applyTransfer(row: Row, copies: Transfers) {
+  const { key, payloads } = transferPlan(row);
+  const fresh = copies.get(key);
+  if (!fresh || fresh.length !== payloads.length) return false;
+  payloads.forEach(({ holder }, index) => {
+    holder.blob = fresh[index];
+  });
+  return true;
+}
+
 // The deletion and attachment transfer must commit together. Read actual rows
 // here because another tab may already have moved the PDF. Nested originals
 // must keep their own source so splitting a spread preserves it.
-export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>) {
-  type Row = Piece & { blob: Blob };
+export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>, copies?: Transfers) {
   const updated = new Map<string, Row>();
   const pending = new Map<string, Source>();
+  // A missing destination never reaches applyTransfer. Abort if a planned
+  // handoff disappeared while the source files were being copied.
+  function finish() {
+    if (copies && updated.size !== copies.size) store.transaction.abort();
+  }
   let remaining = ids.size;
   for (const id of ids) {
     const read = store.get(id);
@@ -39,12 +125,17 @@ export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>) {
         walkPages(read.result, (part) => {
           if (part.pdfSource) pending.set(part.sourcePage, part.pdfSource);
         });
-      if (--remaining || !pending.size) return;
+      if (--remaining) return;
+      if (!pending.size) return finish();
       const scan = store.openCursor();
       scan.onsuccess = () => {
         const cursor = scan.result;
-        if (!cursor) return;
+        if (!cursor) return finish();
         const row: Row = cursor.value;
+        if (ids.has(row.id)) {
+          cursor.continue();
+          return;
+        }
         let changed = false;
         walkPages(row, (part) => {
           const source = pending.get(part.sourcePage);
@@ -56,13 +147,20 @@ export function deleteAndRetain(store: IDBObjectStore, ids: Set<string>) {
           if (part.pdfSource.digest === source.digest) pending.delete(part.sourcePage);
         });
         if (changed) {
-          cursor.update(row);
+          if (copies) {
+            if (!applyTransfer(row, copies)) {
+              store.transaction.abort();
+              return;
+            }
+            cursor.update(row);
+          }
           updated.set(row.id, row);
         }
         if (pending.size) cursor.continue();
+        else finish();
       };
     };
-    store.delete(id);
+    if (copies) store.delete(id);
   }
   return updated;
 }

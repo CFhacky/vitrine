@@ -133,3 +133,7 @@ During folder export, cancelling may leave files already written to the new fold
 If a restore reports that it rolled back after running out of space, keep your backup files. Free space or use an empty browser profile and verify the same files again. For an incremental restore, select the full backup first. Avoid clearing a profile that contains your only copy.
 
 Reading settings keeps keyboard focus inside the panel. Use Done or Escape to return to the settings button. Reader shortcuts resume after closing the panel.
+
+A backup can faithfully preserve a page that was already damaged. Before restoring, check for original checksum warnings, including hidden images and pages inside a spread. Keep older backups if you see a mismatch. Pages without an original checksum can only be checked against the saved archive. Verification and restore keep the dialog open while busy.
+
+PDF import can be stopped while loading a page or extracting text. When you delete the page holding the original PDF, Vitrine checks the receiving page before moving the attachment. If another tab changes that page, reload and review the book before trying again.

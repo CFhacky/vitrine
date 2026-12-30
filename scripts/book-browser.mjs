@@ -1,5 +1,6 @@
 // Run from the repository root after npm ci: node scripts/book-browser.mjs
 // Uses installed Chrome. Set VITRINE_BROWSER=chromium for Playwright's own browser.
+// VITRINE_BROWSER=webkit VITRINE_PDF_TRANSFER_CYCLES=8 node scripts/book-browser.mjs
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -10,6 +11,8 @@ import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 
+const cycles = Number(process.env.VITRINE_PDF_TRANSFER_CYCLES ?? 1);
+assert.ok(Number.isSafeInteger(cycles) && cycles > 0, "Expected a positive PDF transfer cycle count.");
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".book-test-"));
 const origin = "https://vitrine.test";
@@ -422,13 +425,35 @@ try {
       .first()
       .waitFor();
     long.removePage(300);
+    // Withhold a real worker request. Stop must settle without a response
+    // and release the next import in both page and text extraction phases.
+    for (const action of ["GetPage", "GetTextContent"]) {
+      await page.evaluate((action) => {
+        window.pagePending = false;
+        const send = Worker.prototype.postMessage;
+        Worker.prototype.postMessage = function (message, ...args) {
+          if (message?.action === action) {
+            Worker.prototype.postMessage = send;
+            window.pagePending = true;
+            return;
+          }
+          return send.call(this, message, ...args);
+        };
+      }, action);
+      await input.setInputFiles({ ...book, buffer: Buffer.from(await long.save()) });
+      await page.waitForFunction(() => window.pagePending);
+      await button("Stop").click();
+      await page.locator("p").filter({ hasText: /^PDF import cancelled$/ }).waitFor();
+      await button("Stop").waitFor({ state: "hidden" });
+      console.log("PASS cancellation while awaiting PDF worker", action);
+    }
     await input.setInputFiles({ ...book, buffer: Buffer.from(await long.save()) });
     await page
       .getByText(/Rendering PDF page/)
       .first()
       .waitFor();
     await button("Stop").click();
-    await page.getByText("PDF import cancelled").first().waitFor();
+    await page.locator("p").filter({ hasText: /^PDF import cancelled$/ }).waitFor();
     assert.deepEqual(await imported(), [
       [320, 480, 255, 0, 0, 255, createHash("sha256").update(book.buffer).digest("hex")],
       [600, 240, 0, 0, 255, 255, null],
@@ -462,70 +487,81 @@ try {
       "PASS offline PDF import, rendered pixels, dimensions, duplicate rejection, bad header and original PDF byte readback after reload.",
     );
 
-    const ownership = await page.evaluate(async () => {
-      const { getCabinetSnapshot, pieceBlob, removePieces, restorePieces } = window.cabinet;
-      const pages = () => getCabinetSnapshot().pieces.filter((p) => p.tags.includes("PDF render"));
-      const first = pages().find((p) => p.pdfSource);
-      const row = { piece: first, blob: pieceBlob(first.id) };
-      const state = () => [pages().length, pages().filter((p) => p.pdfSource).length];
-      const states = [];
-      const update = IDBCursor.prototype.update;
-      IDBCursor.prototype.update = function (...args) {
-        const result = update.apply(this, args);
-        this.source.transaction.abort();
-        return result;
-      };
-      try {
-        await removePieces([first.id]);
-        throw Error("Expected abort");
-      } catch (error) {
-        if (error.message === "Expected abort") throw error;
-      } finally {
-        IDBCursor.prototype.update = update;
+    for (let cycle = 1; cycle <= cycles; cycle++) {
+      if (cycle > 1) {
+        await input.setInputFiles(book);
+        await page.getByText(/2 pages saved/).first().waitFor();
+        await page.reload();
+        await page.waitForFunction(() => window.cabinet.getCabinetSnapshot().ready);
       }
-      states.push(state());
-      await removePieces([first.id]);
-      states.push(state());
-      await restorePieces([row]);
-      states.push(state());
-      await removePieces([first.id]);
-      states.push(state());
-      return states;
-    });
-    assert.deepEqual(ownership, [
-      [2, 1],
-      [1, 1],
-      [2, 1],
-      [1, 1],
-    ]);
-    await page.reload();
-    await button("Cabinet backup").click();
-    await page.getByText("Original PDFs (1)").click();
-    assert.deepEqual(await imported(), [
-      [600, 240, 0, 0, 255, 255, createHash("sha256").update(book.buffer).digest("hex")],
-    ]);
-    const [retained] = await Promise.all([
-      page.waitForEvent("download"),
-      button("Save original PDF").click(),
-    ]);
-    assert.deepEqual(await readFile(await retained.path()), book.buffer);
-    await button("Close").click();
-    await page.evaluate(async () => {
-      const c = window.cabinet;
-      await c.removePieces(
-        c
-          .getCabinetSnapshot()
-          .pieces.filter((p) => p.tags.includes("PDF render"))
-          .map((p) => p.id),
+      const ownership = await page.evaluate(async () => {
+        const { getCabinetSnapshot, pieceBlob, removePieces, restorePieces } = window.cabinet;
+        const pages = () => getCabinetSnapshot().pieces.filter((p) => p.tags.includes("PDF render"));
+        const first = pages().find((p) => p.pdfSource);
+        const row = { piece: first, blob: pieceBlob(first.id) };
+        const state = () => [pages().length, pages().filter((p) => p.pdfSource).length];
+        const states = [];
+        let forcedAbort = false;
+        const update = IDBCursor.prototype.update;
+        IDBCursor.prototype.update = function (...args) {
+          const result = update.apply(this, args);
+          this.source.transaction.abort();
+          forcedAbort = true;
+          return result;
+        };
+        try {
+          await removePieces([first.id]);
+          throw Error("Expected abort");
+        } catch (error) {
+          if (!forcedAbort || error.message === "Expected abort") throw error;
+        } finally {
+          IDBCursor.prototype.update = update;
+        }
+        states.push(state());
+        await removePieces([first.id]);
+        states.push(state());
+        await restorePieces([row]);
+        states.push(state());
+        await removePieces([first.id]);
+        states.push(state());
+        return states;
+      });
+      assert.deepEqual(ownership, [
+        [2, 1],
+        [1, 1],
+        [2, 1],
+        [1, 1],
+      ]);
+      await page.reload();
+      await button("Cabinet backup").click();
+      await page.getByText("Original PDFs (1)").click();
+      assert.deepEqual(await imported(), [
+        [600, 240, 0, 0, 255, 255, createHash("sha256").update(book.buffer).digest("hex")],
+      ]);
+      const [retained] = await Promise.all([
+        page.waitForEvent("download"),
+        button("Save original PDF").click(),
+      ]);
+      assert.deepEqual(await readFile(await retained.path()), book.buffer);
+      await button("Close").click();
+      await page.evaluate(async () => {
+        const c = window.cabinet;
+        await c.removePieces(
+          c
+            .getCabinetSnapshot()
+            .pieces.filter((p) => p.tags.includes("PDF render"))
+            .map((p) => p.id),
+        );
+      });
+      await page.reload();
+      await button("Cabinet backup").click();
+      assert.equal(await page.getByText(/Original PDFs/).count(), 0);
+      await button("Close").click();
+      console.log(
+        "PASS PDF original transfer abort, deletion, undo, byte-exact reload and final removal.",
+        cycle + "/" + cycles,
       );
-    });
-    await page.reload();
-    await button("Cabinet backup").click();
-    assert.equal(await page.getByText(/Original PDFs/).count(), 0);
-    await button("Close").click();
-    console.log(
-      "PASS PDF original transfer abort, deletion, undo, byte-exact reload and final removal.",
-    );
+    }
     const { ZipWriter, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
     const { createWriteStream } = await import("node:fs");
     const { Writable } = await import("node:stream");
