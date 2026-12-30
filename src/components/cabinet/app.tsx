@@ -125,6 +125,7 @@ const STREAM_CONCURRENCY = 14;
 const CHAPTER_CONCURRENCY = 3;
 const PREFETCH_AHEAD = 4;
 const FLUSH_CHUNK_SIZE = 10;
+const FRAME_TASKS_PER_CHAPTER = 4;
 const MAX_CHAPTERS_PER_RUN = 500;
 const DISMISSED_KEY = "vitrine-dismissed";
 const BLOCKED_HASHES_KEY = "vitrine-blocked-hashes";
@@ -788,7 +789,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     let pendingBatch: PieceInput[] = [];
     let flushChain: Promise<void> = Promise.resolve();
     let writeError: unknown;
-    const edgeTasks: Promise<void>[] = [];
+    const edgeTasks = new Set<Promise<void>>();
 
     const setRowProgress = (done: number) => {
       setActiveChapters((current) => ({
@@ -820,9 +821,12 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       if (stopImport.current || signal.aborted) return;
       if (dismissedRef.current.has(image.url)) return;
 
-      const copy = new Uint8Array(bytes.byteLength);
-      copy.set(bytes);
-      const blob = new Blob([copy], { type: mime });
+      // Blob takes a snapshot. Reuse the existing view, including its
+      // offset, unless it is backed by shared memory.
+      const view = bytes.buffer instanceof ArrayBuffer
+        ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        : Uint8Array.from(bytes);
+      const blob = new Blob([view], { type: mime });
       const finalMime = mime;
       const sourceDigest = await sha256Hex(bytes);
       const rawDims = imageDimensions(bytes);
@@ -947,7 +951,9 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       const task = handleFrame(positions.get(image.url) ?? index, image, bytes, mime).catch((error) => {
         if (error instanceof DOMException && error.name === "QuotaExceededError") writeError = error;
       });
-      edgeTasks.push(task);
+      edgeTasks.add(task);
+      void task.then(() => edgeTasks.delete(task));
+      return task;
     };
 
     setRowProgress(0);
@@ -967,7 +973,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
         if (response.ok && response.body) {
           streamed = true;
           const receivedIndices = new Set<number>();
-          for await (const frame of readImageFrames(response.body)) {
+          for await (const frame of readImageFrames(response.body, signal)) {
             if (stopImport.current || signal.aborted) break;
             const image = candidates[frame.header.index];
             if (!image || image.url !== frame.header.url || receivedIndices.has(frame.header.index)) continue;
@@ -979,6 +985,10 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
             }
             const mime = sniffImageMime(frame.bytes) ?? (frame.header.mime || "image/jpeg");
             enqueueFrame(frame.header.index, image, frame.bytes, mime);
+            // Bound the work waiting on hashes, edge probes and storage.
+            if (edgeTasks.size >= FRAME_TASKS_PER_CHAPTER) await Promise.race(edgeTasks);
+            await flushChain;
+            if (writeError) break;
           }
         }
       } catch {
@@ -988,7 +998,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       if (!streamed && !stopImport.current && !signal.aborted) {
         let cursor = 0;
         const worker = async () => {
-          while (cursor < candidates.length && !stopImport.current && !signal.aborted) {
+          while (cursor < candidates.length && !stopImport.current && !signal.aborted && !writeError) {
             const index = cursor;
             cursor += 1;
             const image = candidates[index];
@@ -997,7 +1007,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
               const got = await pullImage(image.url, page.pageUrl, signal);
               received += 1;
               setRowProgress(received);
-              enqueueFrame(index, image, got.bytes, got.mime);
+              await enqueueFrame(index, image, got.bytes, got.mime);
+              await flushChain;
             } catch {
               received += 1;
               setRowProgress(received);
@@ -1056,8 +1067,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     stopImport.current = false;
     const abortController = new AbortController();
     importAbortRef.current = abortController;
-    const discover = (address: string) => {
-      const cancel = AbortSignal.any([abortController.signal, AbortSignal.timeout(30_000)]);
+    const discover = (address: string, timeout = 30_000) => {
+      const cancel = AbortSignal.any([abortController.signal, AbortSignal.timeout(timeout)]);
       cancel.throwIfAborted();
       return Promise.race([
         gatherPage({ data: { url: address }, signal: cancel }),
@@ -1158,7 +1169,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
           const key = canonicalPage(targetUrl);
           if (prefetched.has(key)) continue;
           if (!plans.has(key)) continue;
-          const task = gatherPage({ data: { url: targetUrl } });
+          const task = discover(targetUrl, 25_000);
           // Catch before the worker awaits a rejected prefetch.
           void task.catch(() => prefetched.delete(key));
           prefetched.set(key, task);
@@ -1246,16 +1257,11 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
             try {
               const key = canonicalPage(pageUrl);
               const promise = attempt === 0 ? prefetched.get(key) : undefined;
-              const fetchTask = promise ?? gatherPage({ data: { url: pageUrl } });
-              page = await Promise.race([
-                fetchTask,
-                new Promise<GatherResult>((_, reject) =>
-                  window.setTimeout(() => reject(new Error("Chapter request timed out.")), 25_000),
-                ),
-              ]);
+              page = await (promise ?? discover(pageUrl, 25_000));
               prefetched.delete(key);
             } catch (err) {
               prefetched.delete(canonicalPage(pageUrl));
+              if (abortController.signal.aborted) break;
               lastError = err;
               if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
             }
@@ -1323,6 +1329,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       } catch {
         if (!storageSession.aborted) toast.error("Could not verify the import history.");
       }
+      // Discovery may exit before a chapter summary is available.
+      if (abortController.signal.aborted) setImportStatus("Import stopped");
       importAbortRef.current = null;
       busy.current = false;
       setActiveChapters({});
@@ -2201,7 +2209,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     setSelectedChapters(new Set());
   }
 
-  // A retry removes its own button while running. Keep the result available
+  // Retry and Stop can remove their own buttons. Keep the result available
   // and move keyboard focus only if the user has not moved elsewhere.
   const importFeedback = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
@@ -2209,7 +2217,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
       importFeedback.current?.scrollIntoView({ block: "start" });
   }, [importing]);
 
-  function revealRetryStatus(trigger: HTMLButtonElement) {
+  function revealImportStatus(trigger: HTMLButtonElement) {
     setShowImports(true);
     if (trigger !== document.activeElement) return;
     requestAnimationFrame(() => {
@@ -2348,7 +2356,8 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                   <Button
                     type="button"
                     tone="quiet"
-                    onClick={() => {
+                    onClick={event => {
+                      revealImportStatus(event.currentTarget);
                       stopImport.current = true;
                       importAbortRef.current?.abort();
                       setImportStatus("Stopping…");
@@ -2475,7 +2484,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
               const queue = failedChapters.filter(job => job.shelfId === id).map(job => job.url);
               return queue.length > 1 ? (
                 <Button key={id} tone="quiet" onClick={event => {
-                  revealRetryStatus(event.currentTarget);
+                  revealImportStatus(event.currentTarget);
                   void runImport(queue[0], queue);
                 }}>
                   Resume {shelfNames.get(id)} ({queue.length})
@@ -2489,7 +2498,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                     {shelfNames.get(job.shelfId)} / {job.label} · {job.reason}
                   </span>
                   <Button tone="quiet" aria-describedby={"failed-job-" + index} onClick={event => {
-                    revealRetryStatus(event.currentTarget);
+                    revealImportStatus(event.currentTarget);
                     void runImport(job.url, [job.url]);
                   }}>Retry</Button>
                 </li>

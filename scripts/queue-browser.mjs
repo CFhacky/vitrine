@@ -5,6 +5,7 @@ import { chromium } from "playwright";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { partialChapterRestart } from "./queue-restart.mjs";
+import { pressureProbe, queuePressure } from "./queue-pressure.mjs";
 
 const origin = "https://vitrine.test/";
 const entry = fileURLToPath(new URL("queue-fixture.tsx", import.meta.url)).replaceAll("\\", "/");
@@ -15,6 +16,7 @@ const [{ output }] = await build({
   resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
   plugins: [
     react(),
+    pressureProbe,
     {
       name: "queue-fixture",
       enforce: "pre",
@@ -24,7 +26,13 @@ const [{ output }] = await build({
       load(id) {
         if (id === "\0discovery")
           return `
-          export async function gatherPage({ data: { url } }) {
+          export async function gatherPage({ data: { url }, signal }) {
+            if (url === window.stallChapter) {
+              window.waitingForChapter = true;
+              signal?.addEventListener("abort", () => { window.chapterCancelled = true; });
+              // A late provider may ignore cancellation and never resolve.
+              return new Promise(() => {});
+            }
             const follow = await window.discover(url);
             if (!follow) {
               window.stalls = (window.stalls || 0) + 1;
@@ -68,6 +76,7 @@ const errors = [];
 const browser = await chromium.launch({ channel: process.env.VITRINE_BROWSER || "chrome" });
 const gate = Promise.withResolvers();
 try {
+  await queuePressure(browser, output.find((item) => item.type === "chunk").code, job(1), submit);
   const context = await browser.newContext();
   context.setDefaultTimeout(12000);
   context.on("page", (page) => page.on("pageerror", (err) => errors.push(err.message)));
@@ -104,8 +113,12 @@ try {
   const resume = (tab) => tab.getByRole("button", { name: "Resume queue", exact: true });
   await submit(owner, active);
   await owner.waitForFunction(() => window.stalls === 1);
-  await owner.getByRole("button", { name: "Stop", exact: true }).click();
+  const stop = (tab) => tab.getByRole("button", { name: "Stop", exact: true });
+  const stopped = (tab) => tab.locator('#vt-import [aria-live="polite"][aria-busy=false]');
+  await stop(owner).press("Enter");
   await resume(owner).waitFor();
+  assert.match(await stopped(owner).innerText(), /Import stopped/);
+  await stopped(owner).and(owner.locator(":focus")).waitFor();
   assert.deepEqual(await rows(owner), [active]);
   assert.deepEqual(discoveries.splice(0), [active.url]);
   await resume(owner).click();
@@ -217,6 +230,19 @@ try {
   assert.deepEqual(errors, []);
   console.log(
     "PASS closed discovery owner, competing resumes, append during streaming, six releases and six page downloads without duplicates.",
+  );
+  await worker.evaluate((url) => {
+    window.stallChapter = url;
+  }, chapter(7));
+  await submit(worker, job(6, 7));
+  await worker.waitForFunction(() => window.waitingForChapter);
+  await stop(worker).press("Enter");
+  await stop(worker).waitFor({ state: "hidden", timeout: 5000 });
+  assert.equal(await worker.evaluate(() => window.chapterCancelled), true);
+  assert.match(await stopped(worker).innerText(), /Import stopped/);
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS Stop cancels a stalled parallel chapter request even when the provider stays pending.",
   );
 } finally {
   gate.resolve();

@@ -22,6 +22,8 @@ Open the database icon and select **Verify cabinet**. The check reconciles visib
 
 Queue a URL or selected releases while another tab is importing in the same browser profile. Wait for the entry to appear before closing the tab. Each request keeps its range. You can move or remove waiting entries. One tab downloads at a time. Stop pauses the queue. If the owner closes during discovery, choose **Resume queue** in another tab. After an interruption check **Incomplete imports** for journaled chapters too. Use a secure context with Web Locks and allow site storage. Restore requires an empty queue and no active imports.
 
+Choose **Stop** to interrupt discovery or an active download. Wait for the stopped status before closing the tab. Completed batches stay in the cabinet. Retry the incomplete chapter to request the missing pages. If the page list or order has changed, check the source before retrying. A waiting request stays in the queue.
+
 To enlarge the page image, use **Zoom in** and **Zoom out** in **Reading settings**. With the panel closed, press `+` or `-` to change zoom by 25 percentage points at a time, from 100% to 400%. Press `0` to reset or hold Shift with the arrow keys to pan. For 200% page zoom, press `0` and then `+` four times. Use your browser’s zoom controls to enlarge the menus too.
 
 ## Collector tools
@@ -55,6 +57,8 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop, OCR and launcher tests, the production build and eighteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
+
+For a slow connection test, run `VITRINE_BROWSER=chromium node scripts/queue-browser.mjs --stop-stream`. It holds the first database write, finishes the import, then interrupts a separate chapter in the middle of an image over loopback. The retry checks that ten saved pages survive and only four gaps are requested. Run `VITRINE_BROWSER=chromium node scripts/stream-frames-browser.mjs --stress` to check fragmented 12 MiB images, malformed lengths and cancellation. This second check also runs on Firefox and WebKit.
 
 The stitch suite aborts an IndexedDB write and compares original hashes, then checks immediate undo and restoration after reload. The restore suite closes a tab at three write boundaries, preserves concurrent edits, and retries an interrupted rollback.
 
