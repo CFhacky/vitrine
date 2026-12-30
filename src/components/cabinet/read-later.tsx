@@ -133,11 +133,18 @@ function List({ series, selected, visibleId, onRead }: Props) {
     }
     setBusy(true);
     try {
-      await withImportAccess(() =>
+      // Firefox can report a rejected Web Locks callback as a page error
+      // even when the outer request handles it. Return the conflict instead.
+      const failure = await withImportAccess(() =>
         navigator.locks.request("vitrine-read-later", () => {
-          saveReadingList(localStorage, PROGRESS_KEY, before, after);
+          try {
+            saveReadingList(localStorage, PROGRESS_KEY, before, after);
+          } catch (error) {
+            return { error };
+          }
         }),
       );
+      if (failure) throw failure.error;
       setItems(after);
       setStatus(message);
     } catch (error) {

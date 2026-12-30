@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { openLocalLibrary } from "./local-library.ts";
+import { runQueuedCopies } from "./copy-worker.ts";
+
+// Same dimensions and length, different pixels. A size check cannot detect drift.
+const a = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgBAAAAwACS/Xd6gAAAABJRU5ErkJggg==",
+  "base64",
+);
+const b = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAgAABAAD7+QY5AAAAABJRU5ErkJggg==",
+  "base64",
+);
+const names = ["a.png", "b.png"];
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "vitrine-queue-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const source = join(root, "input");
+  const output = join(root, "catalog");
+  await mkdir(source);
+  await mkdir(output);
+  await writeFile(join(source, names[0]), a);
+  await writeFile(join(source, names[1]), b);
+  const open = () => openLocalLibrary(output, source);
+  const db = await open();
+  return { source, output, open, db };
+}
+
+test("a queued copy survives process exit and publishes exactly once on restart", async (t) => {
+  const { source, output, open, db } = await fixture(t);
+  const id = await db.queueCopy(names).finally(() => db.close());
+  const entry = new URL("./local-library.ts", import.meta.url).href;
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `
+    import {openLocalLibrary} from ${JSON.stringify(entry)};
+    const db=await openLocalLibrary(process.argv[1],process.argv[2]);
+    await db.resumeCopy(process.argv[3], undefined, (done) => { if (done===1) process.exit(37); });
+  `,
+      output,
+      source,
+      id,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(child.status, 37, child.stderr);
+  const retry = await open();
+  try {
+    assert.deepEqual(retry.list(), []);
+    assert.deepEqual(
+      retry.pendingCopies().map((row) => [row.id, row.pages]),
+      [[id, 2]],
+    );
+    assert.equal(await retry.resumeCopy(id), 2);
+    assert.deepEqual(retry.pendingCopies(), []);
+    assert.deepEqual(await retry.read(1), a);
+    assert.deepEqual(await retry.read(2), b);
+    await assert.rejects(retry.resumeCopy(id), /unknown|completed/i);
+  } finally {
+    retry.close();
+  }
+  const offline = await openLocalLibrary(output);
+  try {
+    assert.equal(offline.list().length, 2);
+    assert.deepEqual(offline.pendingCopies(), []);
+  } finally {
+    offline.close();
+  }
+});
+
+test("reject changed source bytes and allow retry only when the original returns", async (t) => {
+  const { source, db } = await fixture(t);
+  try {
+    const id = await db.queueCopy(names);
+    await writeFile(join(source, names[1]), a);
+    await assert.rejects(db.resumeCopy(id), /image changed/i);
+    assert.deepEqual(db.list(), []);
+    assert.equal(db.pendingCopies()[0].id, id);
+    await writeFile(join(source, names[1]), b);
+    assert.equal(await db.resumeCopy(id), 2);
+    assert.deepEqual(await db.read(2), b);
+  } finally {
+    db.close();
+  }
+});
+
+test("abort leaves a copy pending, explicit cancellation by another writer prevents publication", async (t) => {
+  const { db, open } = await fixture(t);
+  const other = await open();
+  try {
+    const id = await db.queueCopy(names);
+    const abort = new AbortController();
+    await assert.rejects(
+      db.resumeCopy(id, abort.signal, () => abort.abort()),
+      { name: "AbortError" },
+    );
+    assert.equal(other.pendingCopies()[0].id, id);
+    assert.deepEqual(db.list(), []);
+    let removed = 0;
+    await assert.rejects(
+      db.resumeCopy(id, undefined, (n) => {
+        if (n === 2) removed = Number(other.cancelCopy(id));
+      }),
+      /cancelled/i,
+    );
+    assert.equal(removed, 2);
+    assert.equal(other.cancelCopy(id), 0);
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.deepEqual(db.list(), []);
+  } finally {
+    other.close();
+    db.close();
+  }
+});
+
+test("a queued copy cannot supersede a newer catalog revision after source bytes revert", async (t) => {
+  const { source, db, open } = await fixture(t);
+  const other = await open();
+  try {
+    // The first page is inserted before the second page conflicts. Both
+    // the insert and queue consumption must roll back.
+    await db.ingest(["b.png"], "reference");
+    const id = await db.queueCopy(names);
+    await writeFile(join(source, names[1]), a);
+    assert.equal(await other.ingest(["b.png"], "copy"), 1);
+    await writeFile(join(source, names[1]), b);
+    await assert.rejects(db.resumeCopy(id), /revision changed/i);
+    assert.equal(db.pendingCopies()[0].id, id);
+    assert.equal(db.pendingCopies()[0].pages, 2);
+    assert.equal(db.list().length, 1);
+    assert.deepEqual(await db.read(2), a);
+  } finally {
+    other.close();
+    db.close();
+  }
+});
+
+test("an offline source leaves the pending job intact for reconnection", async (t) => {
+  const { db, source, open } = await fixture(t);
+  const id = await db.queueCopy(names).finally(() => db.close());
+  await rename(source, source + "-away");
+  const offline = await open();
+  try {
+    assert.equal(offline.pendingCopies()[0].id, id);
+    await assert.rejects(offline.resumeCopy(id), /unavailable|offline/i);
+    assert.throws(() => offline.cancelCopy(id), /reconnect/i);
+    assert.deepEqual(offline.list(), []);
+  } finally {
+    offline.close();
+  }
+  await rename(source + "-away", source);
+  const online = await open();
+  try {
+    assert.equal(await online.resumeCopy(id), 2);
+    assert.deepEqual(online.pendingCopies(), []);
+  } finally {
+    online.close();
+  }
+});
+
+test("invalid, missing or aborted input cannot leave a partial job", async (t) => {
+  const { db } = await fixture(t);
+  try {
+    await assert.rejects(db.queueCopy([]), /invalid/i);
+    await assert.rejects(db.queueCopy(["a.png", "a.png"]), /invalid/i);
+    await assert.rejects(db.queueCopy(["a.png", "missing.png"]), /ENOENT/);
+    await assert.rejects(db.queueCopy(names, AbortSignal.abort()), { name: "AbortError" });
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.deepEqual(db.list(), []);
+  } finally {
+    db.close();
+  }
+});
+
+test("background snapshot skips a changed source, finishes other jobs and resumes after repair", async (t) => {
+  const { source, output, db } = await fixture(t);
+  const task = { directory: output, source };
+  try {
+    const first = await db.queueCopy(["a.png"]);
+    const second = await db.queueCopy(["b.png"]);
+    await writeFile(join(source, "a.png"), b);
+    await assert.rejects(runQueuedCopies(task, AbortSignal.abort()), { name: "AbortError" });
+    assert.deepEqual(await runQueuedCopies(task), [
+      { id: first, state: "pending", pages: 0 },
+      { id: second, state: "saved", pages: 1 },
+    ]);
+    assert.deepEqual(await db.read(1), b);
+    await writeFile(join(source, "a.png"), a);
+    assert.deepEqual(await runQueuedCopies(task), [{ id: first, state: "saved", pages: 1 }]);
+    assert.deepEqual(await db.read(2), a);
+    assert.deepEqual(await runQueuedCopies(task), []);
+  } finally {
+    db.close();
+  }
+});
+
+test("an unknown cancellation on a fresh catalog is a no-op", async (t) => {
+  const { db } = await fixture(t);
+  try {
+    assert.equal(db.hasPendingCopy("missing"), false);
+    assert.equal(db.cancelCopy("missing"), 0);
+    assert.deepEqual(db.pendingCopies(), []);
+    await assert.rejects(db.resumeCopy("missing"), /unknown|completed/i);
+    const id = await db.queueCopy(names);
+    assert.equal(db.cancelCopy("missing"), 0);
+    assert.equal(db.hasPendingCopy(id), true);
+    assert.equal(db.cancelCopy(id), 2);
+    assert.equal(db.hasPendingCopy(id), false);
+    assert.equal(db.cancelCopy(id), 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("two worker snapshots publish each request once, leaving an early cancellation untouched", async (t) => {
+  const { db, output, source } = await fixture(t);
+  const task = { directory: output, source };
+  try {
+    const cancelled = await db.queueCopy(["b.png"]);
+    const active = await db.queueCopy(["a.png"]);
+    assert.equal(db.cancelCopy(cancelled), 1);
+    const results = (await Promise.all([runQueuedCopies(task), runQueuedCopies(task)])).flat();
+    assert.deepEqual(
+      results.filter((r) => r.state === "saved"),
+      [{ id: active, state: "saved", pages: 1 }],
+    );
+    assert.ok(results.every((r) => r.id === active));
+    assert.deepEqual(db.pendingCopies(), []);
+    assert.equal(db.list().length, 1);
+    assert.deepEqual(await db.read(1), a);
+  } finally {
+    db.close();
+  }
+});

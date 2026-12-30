@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
+import { launchFixtureBrowser } from "./fixture-browser.mjs";
 import tailwind from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
@@ -12,6 +12,8 @@ import { build } from "vite";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".notebook-test-"));
 const origin = "https://vitrine.test";
+// Use --read-later for the portable subset. Full touch emulation requires Chromium.
+const listOnly = process.argv.includes("--read-later");
 let browser;
 try {
   await writeFile(
@@ -53,10 +55,7 @@ try {
       },
     },
   });
-  browser = await chromium.launch({
-    channel: process.env.VITRINE_BROWSER || "chrome",
-    headless: true,
-  });
+  browser = await launchFixtureBrowser();
   const errors = [];
   async function freshCabinet(options = {}) {
     const page = await browser.newPage({
@@ -64,7 +63,7 @@ try {
       acceptDownloads: true,
       ...options,
     });
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(listOnly ? 30000 : 10000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());
@@ -92,7 +91,6 @@ try {
   }
   const button = (page, name) =>
     page.getByRole("button", { name, exact: true });
-  const p = await freshCabinet();
   const seed = (page, pairs = false) => page.evaluate(async (pairs) => {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
@@ -158,12 +156,40 @@ try {
       db.close();
     }
   }, pairs);
+  const fixture = { freshCabinet, button, seed, errors };
+  if (!listOnly) await checkNotebook(fixture);
+  await checkReadLater(fixture);
+} finally {
+  try {
+    await browser?.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function checkNotebook({ freshCabinet, button, seed, errors }) {
+  const p = await freshCabinet();
   await seed(p);
   await p.reload();
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
 
   await p.setViewportSize({ width: 320, height: 700 });
+  // Check cancellation without touching the OS clipboard or opening browser dialogs.
+  const blocked = await p.evaluate(() => [
+    {key:"c",ctrlKey:true}, {key:"c",metaKey:true}, {key:"a",ctrlKey:true},
+    {key:"s",ctrlKey:true}, {key:"PageDown"}, {key:"ArrowDown"}, {key:" "},
+    {key:"Enter"}, {key:"Home"}, {key:"End"}, {key:"Delete"}, {key:"z",ctrlKey:true},
+  ].filter(init=>!document.body.dispatchEvent(
+    new KeyboardEvent("keydown", {bubbles:true,cancelable:true,...init}),
+  )));
+  assert.deepEqual(blocked, [], "Library swallowed browser shortcuts");
+  await p.evaluate(()=>window.scrollTo(0,0));
+  await p.keyboard.press("PageDown");
+  await p.waitForFunction(()=>window.scrollY > 0);
+  await p.keyboard.press("/");
+  assert.ok(await p.getByLabel("Filter chapters").evaluate(el=>el===document.activeElement));
+  console.log("PASS native gallery shortcuts, keyboard scrolling and filter focus.");
   await button(p, "Start reading").click();
   const zoomCheck = async (percent) => {
     assert.equal(await button(p, /^Reset zoom · [0-9]+%$/).textContent(), percent + "%");
@@ -260,7 +286,13 @@ try {
     await select.selectOption(collection);
     assert.equal(await p.locator(".vt-volume").count(),count);
   }
-  await button(p,"Show all series").click();
+  await button(p,"Show all series").press("Enter");
+  assert.ok(await select.evaluate(el=>el===document.activeElement));
+  const filter = p.getByLabel("Filter chapters");
+  await filter.fill("No titles match this query");
+  await p.getByText("No titles or pages match this search.").waitFor();
+  await button(p,"Clear search").press("Space");
+  assert.ok(await filter.evaluate(el=>el===document.activeElement));
   assert.equal(await p.locator(".vt-volume").count(),3);
   await button(p,"Reading history").click();
   const recent = p.getByRole("region",{name:"Reading history"}).getByRole("button");
@@ -668,6 +700,9 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS unsupported trim fallback renders full margins.");
 
+}
+
+async function checkReadLater({ freshCabinet, button, seed, errors }) {
   const queued = await freshCabinet();
   await seed(queued);
   await queued.reload();
@@ -769,11 +804,4 @@ try {
   assert.deepEqual(errors,[]);
   console.log("PASS Read later keyboard focus across reorders, removal, batch addition, stale edits and delayed writes at 320 px.");
   console.log("PASS offline Read later, cross-series order, back navigation, restart, removal and batch selection.");
-
-} finally {
-  try {
-    await browser?.close();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 }

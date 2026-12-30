@@ -582,6 +582,13 @@ try {
   const backup = join(dir, "roundtrip.vitrine");
   await download.saveAs(backup);
   const restored = await freshCabinet();
+  // browser-fs-access detects support once at module load.
+  const noFilePicker = await restored.addInitScript(() => {
+    delete window.showOpenFilePicker;
+    delete window.showSaveFilePicker;
+  });
+  await restored.reload();
+  await button(restored, "Cabinet backup").waitFor();
   assert.equal((await snapshot(restored)).pages.length, 0);
   await button(restored, "Cabinet backup").click();
   await restored.locator("input[accept='.vitrine']").setInputFiles(backup);
@@ -597,10 +604,6 @@ try {
   await button(restored, arrange).click();
   await button(restored, "Page 1, original 3").waitFor();
   await button(restored, "Cancel").click();
-  // Simulate a browser without a writable file picker. Capture its actual download.
-  await restored.evaluate(() => {
-    window.showSaveFilePicker = async () => { throw new Error("Use download"); };
-  });
   const { PDFDocument } = await import("pdf-lib");
   // Optional external-reader pass. Requires Python 3 with PyMuPDF.
   const checkMuPDF = process.argv.includes("--mupdf");
@@ -752,9 +755,6 @@ try {
   },Array.from(joinedPng));
   assert.deepEqual(seam,[[255,255,255,255],[181,48,29,255],[255,255,255,255]]);
   await button(restored, "Studio").click();
-  await restored.evaluate(() => {
-    window.showSaveFilePicker = async () => { throw new Error("Use download"); };
-  });
   const joinedPdf = await readStudioPdf("spread");
   assert.equal(joinedPdf.getPageCount(),13);
   assert.equal(joinedPdf.getPage(1).getWidth(),483);
@@ -823,9 +823,6 @@ try {
   assert.equal(await restored.getByLabel("PDF paper").inputValue(),"A5");
   assert.equal(await restored.getByLabel("Duplex binding").inputValue(),"right");
   assert.equal(await restored.getByLabel("Extra inner margin").inputValue(),"15");
-  await restored.evaluate(() => {
-    window.showSaveFilePicker = async () => { throw new Error("Use download"); };
-  });
   const duplex = await readStudioPdf("duplex");
   assert.equal(duplex.getPageCount(),14);
   if (checkMuPDF) {
@@ -892,6 +889,15 @@ try {
   assert.equal(savedFolder.exports[0].outcome,"written");
   await button(restored,"Close save dialog").click();
   console.log("PASS folder and CBZ cancellation with partial-file warning, retry to a separate 17-file folder and unchanged originals.");
+  await noFilePicker.dispose();
+  await restored.reload();
+  await restored.locator(".vt-volume").first().waitFor();
+  const { checkPdfDestination } = await import("./pdf-destination.mjs");
+  await checkPdfDestination(restored, snapshot);
+  if (process.argv.includes("--pdf-batches")) {
+    const { checkPdfBatches } = await import("./pdf-batches.mjs");
+    await checkPdfBatches(p);
+  }
   await button(restored, "Resume").click();
   await restored.getByText("3 of 6", { exact: true }).waitFor();
   assert.deepEqual(errors, []);

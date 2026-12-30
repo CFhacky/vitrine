@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, BookOpen, LibraryBig, Moon, Sun, History } from "lucide-react";
 import type { Chapter, Series } from "@/lib/library";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
@@ -78,13 +78,14 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
   showHistory: boolean;
   setShowHistory: (value:boolean)=>void;
 }) {
+  const collectionPicker = useRef<HTMLSelectElement>(null);
   const { entries, visits } = galleryIndex(series, history, bookmarks, order, covers);
   const shown = entries.filter((entry) => entry.matches[collection]);
   return (
     <>
       {entries.length > 0 && <div className="vt-collections">
         <label>Collection
-          <select data-library-anchor="collection" value={collection} aria-label="Smart collection" onChange={(event) => setCollection(event.target.value as Collection)}>
+          <select ref={collectionPicker} data-library-anchor="collection" value={collection} aria-label="Smart collection" onChange={(event) => setCollection(event.target.value as Collection)}>
             {(Object.keys(collections) as Collection[]).map((key) =>
               <option key={key} value={key}>{collections[key]} ({entries.filter((entry) => entry.matches[key]).length})</option>
             )}
@@ -107,7 +108,10 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
       </section>}
       {entries.length > 0 && !shown.length && <div className="vt-empty">
         <p>No series in this collection.</p>
-        <button type="button" onClick={() => setCollection("all")}>Show all series</button>
+        <button type="button" onClick={() => {
+          setCollection("all");
+          collectionPicker.current?.focus();
+        }}>Show all series</button>
       </div>}
       <div className="vt-gallery">
       {shown.map(({ book, cover, position }) => {
