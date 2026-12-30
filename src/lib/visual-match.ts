@@ -106,12 +106,16 @@ export async function closestPage(
   candidates: { id: string; blob: Blob }[],
   signal: AbortSignal,
   index: ReturnType<typeof createVisualIndex> = visualSample,
+  progress?: (checked: number, skipped: number) => void,
 ) {
   signal.throwIfAborted();
   const context = sampleContext();
   const reference = await visualSample(query, signal, context);
   if (!reference) throw Error("Choose a more detailed page to compare.");
   const found: { id: string; distance: number }[] = [];
+  let checked = 0;
+  let skipped = 0;
+  let reported = performance.now();
   for (const candidate of candidates) {
     signal.throwIfAborted();
     let sample;
@@ -119,8 +123,20 @@ export async function closestPage(
       sample = await index(candidate.blob, signal, context);
     } catch (error) {
       signal.throwIfAborted();
-      if (error instanceof DOMException && error.name === "InvalidStateError") continue;
-      throw error;
+      if (!(error instanceof DOMException && error.name === "InvalidStateError")) throw error;
+    }
+    if (!sample) skipped++;
+    checked++;
+    // Cached lookups run as microtasks. Give Cancel a turn even if the
+    // entire chapter was already sampled. Slow decodes already yield.
+    const pause = checked % 64 === 0 && checked < candidates.length;
+    if (pause || checked === candidates.length || performance.now() - reported >= 250) {
+      progress?.(checked, skipped);
+      reported = performance.now();
+    }
+    if (pause) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      signal.throwIfAborted();
     }
     if (!sample) continue;
     const score = sampleDistance(reference, sample);

@@ -441,3 +441,9 @@ The current reader displays the first two pages in sequence while keeping their 
 Run `node --experimental-strip-types scripts/historical-catalog.mjs` in a full checkout with the original native revisions `ccd9778` and `4cb5be1`. The drill uses temporary directories, pinned source files and generated images. It checks two historical revisions of an image, a linked page, source changes and queued work.
 
 Keep the verified snapshot separate. The first native version can change SQLite's journal mode before it refuses to open a newer catalog. Even this failed attempt changes the catalog digest. Open only a disposable working copy with an older client. If that copy changes, return to an untouched snapshot and verify it with the digest saved at creation.
+
+## Check a large illustrated restore
+
+Run `VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=1024 --illustrated` with Node 22.16 after npm ci. Use 3 to 1,024 synthetic pages. The test reopens disposable profiles after full and incremental restores, verifies each image hash and reads each page number from decoded pixels. For a larger byte load use the separate uncompressed stripe test without --illustrated and up to 255 pages.
+
+In edition comparison, **Find similar pages** reports how many available images it checked. Missing, unreadable and low-detail pages are counted separately from suggestions. **Cancel search** also works while reusing a previous comparison. In the library, press Escape in reading history to return to its button.

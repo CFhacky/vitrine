@@ -556,6 +556,7 @@ try {
     await restored.waitForFunction(() => window.lookupBitmap.width === 0);
   };
   await holdLookup();
+  await pair.getByText(/^Checking page layouts on this device… 0 of [1-9]/).waitFor();
   await button(pair,"Cancel search").click();
   await releaseLookup();
   await pair.getByText("Comparison cancelled.").waitFor();

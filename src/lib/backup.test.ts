@@ -1067,3 +1067,34 @@ test("a missing or malformed delta base ID never reads the selected base", async
     assert.equal(reads, 0);
   }
 });
+
+test("a wrong full manifest stops before either payload, even with identical images", async () => {
+  let payloadReads = 0;
+  class Observed extends Blob {
+    override slice(start?: number, end?: number, type?: string) {
+      if (start !== undefined && start > 68) payloadReads++;
+      return super.slice(start, end, type);
+    }
+  }
+  const full = await encodeBackup(source);
+  const other = new Observed([await encodeBackup({ ...source, preferences: {} })]);
+  const changed = structuredClone(source);
+  changed.pages[0].blob = new Blob(["edited"]);
+  const delta = new Observed([await encodeBackup(changed, full)]);
+  const events: BackupProgress[] = [];
+  await assert.rejects(
+    decodeBackup(delta, other, { onProgress: (event) => events.push(event) }),
+    /different full/,
+  );
+  assert.equal(payloadReads, 0);
+  assert.deepEqual(events, []);
+
+  // The right index is necessary but insufficient. Check even the old image
+  // that was entirely replaced by this update before accepting the pair.
+  const first = 68 + new DataView(await full.slice(0, 4).arrayBuffer()).getUint32(0);
+  const damaged = new Blob([full.slice(0, first), "!", full.slice(first + 1)]);
+  await assert.rejects(decodeBackup(delta, damaged), /damaged/);
+  const restored = await decodeBackup(delta, new Observed([full]));
+  assert.equal(payloadReads, 4);
+  assert.equal(await restored.pages[0].blob.text(), "edited");
+});

@@ -41,7 +41,15 @@ export function EditionLookup({ index, query, chapter, selected, show }: Props) 
         const blob = pieceBlob(id);
         return blob ? [{ id, blob }] : [];
       });
-      const ranked = await closestPage(reference, candidates, task.signal, index);
+      const missing = chapter.pieces.length - candidates.length;
+      let skipped = missing;
+      const report = (checked: number, unreadable: number) => {
+        if (request.current !== task) return;
+        skipped = missing + unreadable;
+        setStatus(`Checking page layouts on this device… ${checked} of ${candidates.length}`);
+      };
+      report(0, 0);
+      const ranked = await closestPage(reference, candidates, task.signal, index, report);
       task.signal.throwIfAborted();
       setResults(
         ranked.map((hit) => ({
@@ -50,9 +58,12 @@ export function EditionLookup({ index, query, chapter, selected, show }: Props) 
         })),
       );
       setStatus(
-        ranked.length
+        (ranked.length
           ? "A distance closer to 0 suggests a similar layout. Choose a page to compare by eye."
-          : "No detailed, readable pages found in this chapter.",
+          : "No detailed, readable pages found in this chapter.") +
+          (skipped
+            ? ` Skipped ${skipped} of ${chapter.pieces.length} pages (unavailable or too little detail).`
+            : ""),
       );
     } catch (error) {
       if (!task.signal.aborted)

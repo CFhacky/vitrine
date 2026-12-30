@@ -28,6 +28,12 @@ export async function checkedBlob(
 // Avoid duplicating a full cabinet on verified Blink and Gecko desktops
 // and in Node, where the desktop export is built from owned buffers.
 export function detachStoredBlobs() {
-  return typeof window !== "undefined" &&
-    (!/Chrome\/|Firefox\//.test(navigator.userAgent) || /Apple/.test(navigator.vendor));
+  if (typeof window === "undefined") return false;
+  // A compatibility UA may advertise Chrome or Firefox on WebKit, and
+  // privacy settings can hide the vendor. Require a second engine signal
+  // before skipping the copy. Uncertain profiles favor retention.
+  if (/Chrome\//.test(navigator.userAgent) && navigator.vendor === "Google Inc.") return false;
+  if (/Firefox\//.test(navigator.userAgent) && globalThis.CSS?.supports("-moz-appearance", "none"))
+    return false;
+  return true;
 }

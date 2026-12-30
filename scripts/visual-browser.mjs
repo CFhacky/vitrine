@@ -116,10 +116,13 @@ try {
     }
     const blank = await encode(document.createElement("canvas"));
     const start = performance.now();
+    const progress = [];
     const list = await closestPage(
       variants[0].blob,
       [{ id: "bad", blob: new Blob(["x"]) }, { id: "blank", blob: blank }, ...originals],
       signal,
+      undefined,
+      (checked, skipped) => progress.push([checked, skipped]),
     );
     const ms = Math.round(performance.now() - start);
     // A better late candidate must displace the last tied page. Earlier
@@ -226,7 +229,24 @@ try {
     } finally {
       window.createImageBitmap = decode;
     }
+    // A warm index resolves entirely in microtasks. Simulate a user event
+    // after the first batch, before all the cached scores are calculated.
+    const warm = new AbortController();
+    const cached = window.compare.createVisualIndex();
+    const many = Array.from({ length: 512 }, (_, i) => originals[i % originals.length]);
+    await closestPage(originals[0].blob, many, signal, cached);
+    let last = 0;
+    const cancelled = await closestPage(originals[0].blob, many, warm.signal, cached, (n) => {
+      if (!last) setTimeout(() => warm.abort(), 0);
+      last = n;
+    }).then(
+      () => false,
+      (e) => e.name === "AbortError",
+    );
     return {
+      progress,
+      last,
+      cancelled,
       repeated,
       scores,
       sustained,
@@ -237,6 +257,8 @@ try {
     };
   }, count);
   console.log(JSON.stringify(report));
+  assert.deepEqual(report.progress.at(-1), [34, 2]);
+  assert.ok(report.cancelled && report.last > 0 && report.last < 512);
   const repeated = report.repeated;
   assert.equal(repeated.first, repeated.count + 1);
   assert.equal(repeated.second, Math.max(0, repeated.count - 512) + 1);

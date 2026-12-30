@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowRight, BookOpen, LibraryBig, Moon, Sun, History } from "lucide-react";
 import type { Chapter, Series } from "@/lib/library";
 import { pieceObjectUrl } from "@/lib/cabinet-store";
@@ -78,6 +78,13 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
   showHistory: boolean;
   setShowHistory: (value:boolean)=>void;
 }) {
+  const historyToggle = useRef<HTMLButtonElement>(null);
+  function closeHistory(event: KeyboardEvent) {
+    if (!showHistory || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    setShowHistory(false);
+    historyToggle.current?.focus();
+  }
   const collectionPicker = useRef<HTMLSelectElement>(null);
   const { entries, visits } = galleryIndex(series, history, bookmarks, order, covers);
   const shown = entries.filter((entry) => entry.matches[collection]);
@@ -92,12 +99,12 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
           </select>
         </label>
         <span role="status" className="sr-only">{shown.length} series shown</span>
-        {visits.length > 0 && <button type="button" aria-expanded={showHistory} data-library-anchor="history" aria-controls="vt-history"
-          onClick={() => setShowHistory(!showHistory)}><History size={18} /> Reading history</button>}
+        {visits.length > 0 && <button type="button" ref={historyToggle} aria-expanded={showHistory} data-library-anchor="history" aria-controls="vt-history"
+          onKeyDown={closeHistory} onClick={() => setShowHistory(!showHistory)}><History size={18} /> Reading history</button>}
       </div>}
       {visits.length > 0 && <section id="vt-history" className="vt-history" aria-label="Reading history" hidden={!showHistory}>
-        <p>Up to 60 recent pages from all series, most recent first. Choose a page to reopen it.</p>
-        {showHistory && <ol>
+        <p>Up to 60 recent pages from all series, most recent first. Choose a page to reopen it. Press Escape to close history.</p>
+        {showHistory && <ol onKeyDown={closeHistory}>
           {visits.map((visit) => <li key={visit.pageId}>
             <button type="button" data-library-anchor={"visit-" + visit.pageId} onClick={() => onRead(visit.chapterKey, visit.pageId)}>
               <strong>{visit.series}</strong>
@@ -118,7 +125,14 @@ export function CoverGallery({ series, records, history, bookmarks, onRead, onOp
         const src = cover && pieceObjectUrl(cover);
         const count = book.chapters.length;
         return (
-          <button key={book.shelfId} type="button" className="vt-volume" data-library-anchor={"cover-" + book.shelfId} onClick={() => onOpen(book.shelfId)}>
+          <button key={book.shelfId} type="button" className="vt-volume" data-library-anchor={"cover-" + book.shelfId} onClick={() => onOpen(book.shelfId)}
+            onFocus={({ currentTarget }) => {
+              // A tall cover can entirely hide its title on Tab. Do not
+              // move a pointer target between mouse down and click.
+              if (!currentTarget.matches(":focus-visible") || currentTarget.offsetHeight <= window.innerHeight) return;
+              const title = currentTarget.querySelector("strong");
+              if (title) title.scrollIntoView({ block: title.offsetHeight > window.innerHeight ? "start" : "center" });
+            }}>
             <span className="vt-cover">
               {src ? <img loading="lazy" decoding="async" src={src} alt="" /> : (
                 <span className="vt-placeholder"><LibraryBig size={24}/>{book.name}</span>
