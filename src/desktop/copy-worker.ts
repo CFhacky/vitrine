@@ -1,18 +1,25 @@
 // One snapshot per host invocation. Only the desktop host supplies roots.
 import { Worker, parentPort, workerData, isMainThread } from "node:worker_threads";
 import { openLocalLibrary } from "./local-library.ts";
+import { storageFailure } from "./storage-failure.ts";
 
-type Result = { id: string; state: "saved" | "pending" | "removed"; pages: number };
+type Result = {
+  id: string;
+  state: "saved" | "pending" | "removed";
+  pages: number;
+  blockedBy?: ReturnType<typeof storageFailure>;
+};
 type Task = { directory: string; source: string };
 
-// Host-facing notifications contain counts only. Preparing a page is not a
-// successful save until the object and catalog transactions have finished.
+// Host-facing notifications contain counts and bounded status codes only.
+// Report a save only after the object and catalog transactions finish.
 export type CopyStatus = {
   job: number;
   jobs: number;
   state: "preparing" | Result["state"];
   pages: number;
   total: number;
+  blockedBy?: Result["blockedBy"];
 };
 type Message = { status: CopyStatus; result?: Result };
 
@@ -34,16 +41,19 @@ async function drain({ directory, source }: Task, signal: AbortSignal, reporting
       try {
         const pages = await catalog.resumeCopy(id, signal, progress, pollStop);
         result = { id, state: "saved", pages };
-      } catch {
+      } catch (error) {
         // Never retry a failed item in a tight loop. A competing worker
         // or explicit cancellation may already have removed it.
         const remains = catalog.hasPendingCopy(id);
         result = { id, state: remains ? "pending" : "removed", pages: 0 };
+        const blockedBy = storageFailure(error);
+        if (blockedBy) result.blockedBy = blockedBy;
       }
-      parentPort!.postMessage({
-        result,
-        status: { ...counts, state: result.state, pages: result.pages },
-      } satisfies Message);
+      const status: CopyStatus = { ...counts, state: result.state, pages: result.pages };
+      if (result.blockedBy) status.blockedBy = result.blockedBy;
+      parentPort!.postMessage({ result, status } satisfies Message);
+      // Leave the remaining jobs in their original order for the next run.
+      if (result.blockedBy) break;
     }
   } finally {
     catalog.close();

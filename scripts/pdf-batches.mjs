@@ -135,21 +135,28 @@ async function exerciseStreaming(page, click) {
     const initial = await dest.createWritable();
     await initial.write("prior archive");
     await initial.close();
-    const state = (window.streamCheck = { picks: 0, reads: 0, atPicker: [] });
+    const state = (window.streamCheck = {
+      picks: 0,
+      reads: 0,
+      atPicker: [],
+      staged: 0,
+      aborted: [],
+    });
     window.readPrior = async () => (await dest.getFile()).text();
+    window.readMagic = async () => (await dest.getFile()).slice(0, 4).text();
     const read = Blob.prototype.arrayBuffer;
     Blob.prototype.arrayBuffer = async function () {
       if (this.type === "image/png") {
         state.reads++;
         // Stall the second PDF of the successful retry until transient
         // activation expires naturally. The picker must not reopen.
-        if (state.picks === 5 && state.reads === 7) {
+        if (state.scenario === "retry" && state.reads === 7) {
           while (navigator.userActivation.isActive) {
             await new Promise((resolve) => setTimeout(resolve, 100));
           }
           state.expired = true;
         }
-        if (state.picks === 3 && state.reads === 1)
+        if (state.scenario === "stop" && state.reads === 1)
           await new Promise((r) => {
             window.unblockPart = r;
           });
@@ -159,41 +166,73 @@ async function exerciseStreaming(page, click) {
     window.showSaveFilePicker = async ({ suggestedName }) => {
       state.reads = 0;
       state.atPicker.push([suggestedName, navigator.userActivation.isActive]);
-      if (++state.picks === 1) throw new DOMException("Cancelled", "AbortError");
-      if (state.picks === 2)
-        return {
-          async createWritable() {
-            return new WritableStream({
-              write() {
-                throw Error("Disk full");
-              },
-            });
-          },
-        };
-      if (state.picks === 4)
-        return {
-          async createWritable() {
-            throw new DOMException("Destination lost", "AbortError");
-          },
-        };
-      return dest;
+      state.picks++;
+      const { scenario } = state;
+      if (scenario === "cancel") throw new DOMException("Cancelled", "AbortError");
+      if (scenario === "stop" || scenario === "retry") return dest;
+      const full = () => {
+        throw new DOMException("Disk full", "QuotaExceededError");
+      };
+      return {
+        async createWritable() {
+          if (scenario === "lost") throw new DOMException("Destination lost", "AbortError");
+          if (scenario === "open") full();
+          // Use the real staged OPFS file. Throw before commit, leaving
+          // disposal to the production abort path, not the fixture.
+          const sink = await dest.createWritable();
+          const abort = sink.abort.bind(sink);
+          sink.abort = async (reason) => {
+            await abort(reason);
+            state.aborted.push(scenario);
+          };
+          if (scenario === "close") sink.close = async () => full();
+          if (scenario === "write") {
+            const get = sink.getWriter.bind(sink);
+            sink.getWriter = () => {
+              const writer = get();
+              const write = writer.write.bind(writer);
+              writer.write = async (chunk) => {
+                await write(chunk);
+                state.staged += chunk.byteLength;
+                full();
+              };
+              return writer;
+            };
+          }
+          return sink;
+        },
+      };
     };
     return localStorage.getItem("vitrine-export-history-v1");
   });
   const downloads = [];
   const record = (item) => downloads.push(item.suggestedFilename());
   page.on("download", record);
-  for (let n = 1; n <= 5; n++) {
+  const cases = [
+    ["cancel", 0],
+    ["open", 0],
+    ["write", 6],
+    ["close", 144],
+    ["stop", 1],
+    ["lost", 0],
+    ["retry", 144],
+  ];
+  for (const [index, [scenario, reads]] of cases.entries()) {
+    const before = await page.evaluate((scenario) => {
+      window.streamCheck.scenario = scenario;
+      return window.exportMessages().length;
+    }, scenario);
     const viewport = page.viewportSize();
-    if (n === 3) {
+    if (scenario === "stop") {
       await page.setViewportSize({ width: 320, height: 480 });
       await page.evaluate(() => (document.documentElement.style.fontSize = "200%"));
       const sheet = page.getByRole("dialog", { name: "Export PDF" });
       assert(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth));
       await page.getByRole("button", { name: "Stream PDF ZIP64" }).press("Enter");
     } else await click("Stream PDF ZIP64");
-    await page.waitForFunction((expected) => window.streamCheck.picks === expected, n);
-    if (n === 3) {
+    await page.waitForFunction((expected) => window.streamCheck.picks === expected, index + 1);
+    if (scenario === "retry") break;
+    if (scenario === "stop") {
       await page.waitForFunction(() => !!window.unblockPart);
       await page.getByRole("button", { name: "Cancel PDF export" }).waitFor();
       await page.keyboard.press("Escape");
@@ -202,19 +241,27 @@ async function exerciseStreaming(page, click) {
       await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
       await page.setViewportSize(viewport);
     }
-    if (n === 4)
-      await page.waitForFunction(() =>
-        window.exportMessages().some((message) => /ZIP64 write interrupted/.test(message)),
-      );
-    if (n < 5) {
-      await page.getByRole("button", { name: "Stream PDF ZIP64" }).waitFor();
-      assert.equal(await page.evaluate(() => window.readPrior()), "prior archive");
-      assert.equal(
-        await page.evaluate(() => localStorage.getItem("vitrine-export-history-v1")),
-        baseline,
-      );
-      assert.equal(await page.evaluate(() => window.streamCheck.reads), [0, 6, 1, 0][n - 1]);
-    }
+    await page.getByRole("button", { name: "Stream PDF ZIP64" }).waitFor();
+    assert.deepEqual(
+      await page.evaluate((start) => window.exportMessages().slice(start), before),
+      [],
+      scenario,
+    );
+    const messages = await page.getByRole("dialog").getByRole("alert").allTextContents();
+    if (["open", "write", "close"].includes(scenario)) {
+      assert.equal(messages.length, 1, scenario);
+      assert.match(messages[0], /Not enough space to save ZIP64/);
+    } else if (scenario === "lost") {
+      assert.match(messages[0], /ZIP64 write interrupted/);
+    } else assert.deepEqual(messages, [], scenario);
+    assert.equal(await page.evaluate(() => window.readPrior()), "prior archive", scenario);
+    assert.equal(
+      await page.evaluate(() => localStorage.getItem("vitrine-export-history-v1")),
+      baseline,
+      scenario,
+    );
+    assert.equal(await page.evaluate(() => window.streamCheck.reads), reads, scenario);
+    assert.deepEqual(downloads, [], scenario);
   }
   await page.waitForFunction(() => window.streamCheck.expired, undefined, { timeout: 20000 });
   await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 60000 });
@@ -222,17 +269,24 @@ async function exerciseStreaming(page, click) {
     (before) => localStorage.getItem("vitrine-export-history-v1") !== before,
     baseline,
   );
-  const latest = await page.evaluate(
-    () => JSON.parse(localStorage.getItem("vitrine-export-history-v1"))[0],
+  const [latest, ...previous] = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem("vitrine-export-history-v1")),
   );
+  assert.deepEqual(previous, JSON.parse(baseline ?? "[]"));
+  assert.equal(await page.evaluate(() => window.readMagic()), "PK\x03\x04");
   assert.deepEqual([latest.format, latest.outcome, latest.count], ["ZIP64", "written", 24]);
   const result = await page.evaluate(() => window.streamCheck);
-  assert.deepEqual(result.atPicker, Array(5).fill(["vitrine-collection-pdfs.zip", true]));
+  assert.deepEqual(
+    result.atPicker,
+    Array(cases.length).fill(["vitrine-collection-pdfs.zip", true]),
+  );
+  assert.ok(result.staged > 0);
+  assert.deepEqual(result.aborted, ["write", "close"]);
   assert.equal(result.reads, 144);
   assert.deepEqual(downloads, []);
   page.off("download", record);
   console.log(
-    "PASS PDF ZIP64 picker cancellation, write failure, mid-render stop, prior file, retry beyond gesture expiry and history.",
+    "PASS PDF ZIP64 picker cancellation, quota at open, staged write and close, mid-render stop, prior file and history preservation, retry beyond gesture expiry.",
   );
 }
 

@@ -7,7 +7,13 @@ export type WaitingImport = {
 };
 
 export function readWaiting(raw: string | null): WaitingImport[] {
-  const rows: unknown = JSON.parse(raw ?? "[]");
+  let rows: unknown;
+  try {
+    rows = JSON.parse(raw ?? "[]");
+  } catch {
+    // Restore preflight can surface this message. Never include a URL snippet.
+    throw new Error("Could not read the saved import queue.");
+  }
   if (
     !Array.isArray(rows) ||
     rows.some(

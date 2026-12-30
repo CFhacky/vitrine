@@ -134,7 +134,7 @@ export function PrintSettings({
           orientation for duplex printing.
         </p>
       )}
-      {print && <p>Each page fits without cropping. {printEstimate(chapters, print)}</p>}
+      {print && <p>{PAPERS[print.paper]}. Each page fits without cropping. {printEstimate(chapters, print)}</p>}
     </section>
   );
 }

@@ -22,6 +22,7 @@ export function PdfExportDialog({
   busy,
   canStream,
   progress,
+  error,
   onClose,
   onExport,
 }: {
@@ -31,11 +32,14 @@ export function PdfExportDialog({
   busy: boolean;
   canStream: boolean;
   progress?: PdfProgress;
+  error?: string;
   onClose: () => void;
   onExport: (mode: PdfMode, quality: PdfQuality, stream?: boolean) => void;
 }) {
-  const handoffFocus = useModalFocus();
+  // A resize during export can move the library button out of view.
+  const handoffFocus = useModalFocus({ preventScroll: false });
   const streamed = useRef(false);
+  const failure = useRef<HTMLParagraphElement>(null);
   const origin = useRef<"studio" | "selection" | null>(null);
   useLayoutEffect(() => {
     if (progress) {
@@ -44,10 +48,14 @@ export function PdfExportDialog({
     }
     if (origin.current === "studio")
       document.querySelector<HTMLButtonElement>('button[aria-label="Studio"]')?.focus();
-    else if (origin.current === "selection" && open)
+    else if (open && error) {
+      // At 200% text the message can be taller than the dialog.
+      failure.current?.focus({ preventScroll: true });
+      failure.current?.scrollIntoView({ block: "start" });
+    } else if (origin.current === "selection" && open)
       document.querySelector<HTMLButtonElement>(streamed.current ? "[data-pdf-stream]" : "[data-pdf-submit]")?.focus();
     origin.current = null;
-  }, [progress, open]);
+  }, [progress, open, error]);
   const [mode, setMode] = useState<PdfMode>("combined");
   const [quality, setQuality] = useState<PdfQuality>("original");
 
@@ -78,7 +86,13 @@ export function PdfExportDialog({
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-ink/80" />
-        <Dialog.Content {...handoffFocus} className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-[min(1.5rem,24px)] text-fg shadow-xl wrap-anywhere">
+        <Dialog.Content
+          {...handoffFocus}
+          onFocusCapture={({ target }) => {
+            if (target instanceof HTMLButtonElement && target.matches(":focus-visible"))
+              target.scrollIntoView({ block: "nearest" });
+          }}
+          className="fixed inset-x-[min(1rem,16px)] top-1/2 z-50 mx-auto max-h-[90dvh] overflow-auto scroll-py-1 max-w-md -translate-y-1/2 rounded-lg border border-line bg-surface p-[min(1.5rem,24px)] text-fg shadow-xl wrap-anywhere">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="font-display text-lg font-semibold">Export PDF</Dialog.Title>
             <Dialog.Close asChild>
@@ -149,13 +163,32 @@ export function PdfExportDialog({
             ))}
           </fieldset>
 
+          {error && (
+            <p
+              ref={failure}
+              role="alert"
+              tabIndex={-1}
+              className="mb-4 scroll-m-2 rounded-md border border-danger p-3 text-sm text-danger"
+            >
+              {error}
+            </p>
+          )}
           {mode !== "combined" && canStream && (
             <div className="mb-4 space-y-2">
-              <Button tone="quiet" disabled={busy || chapterCount === 0}
-                data-pdf-stream="" className="h-auto py-2" onClick={() => { streamed.current = true; onExport(mode, quality, true); }}>
+              <Button
+                tone="quiet"
+                disabled={busy || chapterCount === 0}
+                aria-describedby="pdf-stream-help"
+                data-pdf-stream=""
+                className="h-auto py-2"
+                onClick={() => {
+                  streamed.current = true;
+                  onExport(mode, quality, true);
+                }}
+              >
                 Stream PDF ZIP64
               </Button>
-              <p className="text-sm text-muted">
+              <p id="pdf-stream-help" className="text-sm text-muted">
                 Choose a file first and write one PDF at a time. Check that your archive reader supports ZIP64.
                 Export PDF below downloads a classic ZIP.
               </p>

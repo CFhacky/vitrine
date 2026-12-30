@@ -8,12 +8,27 @@ const wait = process.argv.includes("--wait");
 
 // A release-specific readiness check, not authentication of the server.
 function isVitrinePage(html) {
-  const head = html.match(/<head>([\s\S]*?)<\/head>/i)?.[1];
-  return (
-    head?.includes("<title>Vitrine</title>") &&
-    head.includes('content="A private cabinet for manga chapters gathered from public pages."') &&
-    !/<meta\s[^>]*http-equiv\s*=\s*["']?refresh\b/i.test(html)
-  );
+  // Match the server-rendered shell before any client hydration. A stale
+  // title and description alone also occur on error pages.
+  const head = html.match(
+    /^\s*<!doctype html>\s*<html\b[^>]*>\s*<head>([\s\S]*?)<\/head>\s*<body>\s*(?:<!--\$-->\s*)?<p role="status">Opening cabinet…<\/p>/i,
+  )?.[1];
+  if (
+    !head?.includes("<title>Vitrine</title>") ||
+    !head.includes(
+      '<meta name="description" content="A private cabinet for manga chapters gathered from public pages."',
+    ) ||
+    !/<\/body>\s*<\/html>/i.test(html) ||
+    /<base\b|<meta\s[^>]*http-equiv\s*=/i.test(html)
+  )
+    return false;
+  // Both the dev client and the packaged build emit root-relative assets.
+  for (const [, path] of html.matchAll(
+    /<(?:script|link)\b[^>]*?\s(?:src|href)\s*=\s*["']?([^"'\s>]*)/gi,
+  )) {
+    if (!/^\/[a-z0-9@_-]/i.test(path)) return false;
+  }
+  return true;
 }
 
 function probe(hostname, timeout = 5000) {
@@ -68,7 +83,10 @@ async function checkLauncher() {
     // localhost can resolve to either loopback family. Vitrine binds IPv4.
     // Cold Vite startup may take longer than an already running server.
     const timeout = wait ? Math.max(1, deadline - Date.now()) : 5000;
-    const [v4, v6] = await Promise.all([probe("127.0.0.1", timeout), probe("::1")]);
+    const v4 = await probe("127.0.0.1", timeout);
+    // A second service can start on IPv6 during a slow initial render.
+    // Check that alternate localhost destination immediately before handoff.
+    const v6 = await probe("::1");
     if (v6 !== "free" || v4 === "occupied") return "occupied";
     if (v4 === "ready") return "ready";
     if (!wait) return "free";

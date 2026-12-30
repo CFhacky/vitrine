@@ -143,17 +143,26 @@ function validateRecords(data: CabinetCopy, hashes: Map<Blob, string>) {
   return integrity;
 }
 
+function readRecords(json: string, blobs: Blob[]): CabinetCopy {
+  return parseBackup(json, (_, v) => {
+    if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
+    if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
+    return blobs[v.imagePart] ?? invalid();
+  });
+}
+
 // Deltas are relative to one independently verified full backup. Preserve a
 // complete current manifest (including deletions) and omit unchanged bytes.
 // The base index binds metadata and every ordered image digest.
-
 export async function encodeBackup(data: CabinetCopy, full?: Blob, options: BackupOptions = {}) {
   options.signal?.throwIfAborted();
-  const base = full ? await verifyBase(full, new Set(), options) : undefined;
+  // Snapshot before base verification or progress callbacks yield to edits.
+  // The serialized metadata and its binary parts must describe the same instant.
   const parts: Blob[] = [];
   const json = JSON.stringify(data, (_, value) =>
     value instanceof Blob ? { imagePart: parts.push(value) - 1 } : value,
   );
+  const base = full ? await verifyBase(full, new Set(), options) : undefined;
   const images: Part[] = [];
   const payload: Blob[] = [];
   const hashes = new Map<Blob, string>();
@@ -169,7 +178,8 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     images.push(item);
     await report(images.length);
   }
-  validateRecords(data, hashes);
+  options.signal?.throwIfAborted();
+  validateRecords(readRecords(json, parts), hashes);
   const manifest = new Blob([
     JSON.stringify({
       format: base ? "vitrine-delta-1" : "vitrine-1",
@@ -208,6 +218,18 @@ function invalid(): never {
   throw Error("Invalid, damaged or unsupported Vitrine backup.");
 }
 
+// JSON.parse can include snippets of the archive in its diagnostic. Decode
+// strictly so malformed UTF-8 cannot silently alter stored titles or notes.
+function parseBackup(input: ArrayBuffer | string, reviver?: Parameters<typeof JSON.parse>[1]) {
+  try {
+    const text =
+      typeof input === "string" ? input : new TextDecoder("utf-8", { fatal: true }).decode(input);
+    return JSON.parse(text, reviver);
+  } catch {
+    invalid();
+  }
+}
+
 async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   signal?.throwIfAborted();
   if (file.size < 68) invalid();
@@ -220,7 +242,7 @@ async function readIndex(file: Blob, delta: boolean, signal?: AbortSignal) {
   const expected = await file.slice(4, 68).text();
   signal?.throwIfAborted();
   if (digest !== expected) invalid();
-  const { format, images, json, base: required } = JSON.parse(new TextDecoder().decode(index));
+  const { format, images, json, base: required } = parseBackup(index) ?? invalid();
   if (
     format !== (delta ? "vitrine-delta-1" : "vitrine-1") ||
     !Array.isArray(images) ||
@@ -296,12 +318,9 @@ async function unpack(
     hashes.set(part, hash);
     await report(blobs.length);
   }
+  options.signal?.throwIfAborted();
   if (offset !== file.size) invalid();
-  const data: CabinetCopy = JSON.parse(json, (_, v) => {
-    if (!v || typeof v !== "object" || !Object.hasOwn(v, "imagePart")) return v;
-    if (!Number.isSafeInteger(v.imagePart) || Object.keys(v).length !== 1) invalid();
-    return blobs[v.imagePart] ?? invalid();
-  });
+  const data = readRecords(json, blobs);
   const integrity = validateRecords(data, hashes);
   return { data, byHash, integrity };
 }

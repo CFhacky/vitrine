@@ -140,16 +140,58 @@ async function rewrite(copy: Blob, change: (data: CabinetCopy) => void) {
   const data = JSON.parse(manifest.json);
   change(data);
   manifest.json = JSON.stringify(data);
-  const index = Buffer.from(JSON.stringify(manifest));
+  return archive(Buffer.from(JSON.stringify(manifest)), copy.slice(68 + size));
+}
+
+function archive(index: Buffer<ArrayBuffer>, payload = new Blob()) {
   const length = Buffer.alloc(4);
   length.writeUInt32BE(index.length);
-  return new Blob([
-    length,
-    createHash("sha256").update(index).digest("hex"),
-    index,
-    copy.slice(68 + size),
-  ]);
+  return new Blob([length, createHash("sha256").update(index).digest("hex"), index, payload]);
 }
+
+test("malformed backup JSON does not print private text from either parser", async () => {
+  const title = "Private café?title=#1";
+  const error = { message: "Invalid, damaged or unsupported Vitrine backup." };
+  const damaged = archive(
+    Buffer.from(JSON.stringify({ format: "vitrine-1", images: [], json: title })),
+  );
+  await assert.rejects(decodeBackup(archive(Buffer.from(title))), error);
+  await assert.rejects(decodeBackup(damaged), error);
+  await assert.rejects(encodeBackup(source, damaged), error);
+});
+
+test("invalid UTF-8 cannot silently change notebook text even under a valid index checksum", async () => {
+  const preferences = {
+    "vitrine-notebook-v1": JSON.stringify([
+      { id: "1", series: "Café", chapter: "1", page: 1, text: "Note", tags: [], changed: "today" },
+    ]),
+  };
+  const json = JSON.stringify({
+    shelves: source.shelves,
+    pages: [],
+    journal: { jobs: [], quarantine: [] },
+    preferences,
+  });
+  const index = Buffer.from(JSON.stringify({ format: "vitrine-1", images: [], json }));
+  assert.deepEqual((await decodeBackup(archive(index))).preferences, preferences);
+  index[index.indexOf("é")] = 0xff;
+  await assert.rejects(decodeBackup(archive(index)), /Invalid/);
+});
+
+test("metadata-only verification honours cancellation requested after the final progress callback", async () => {
+  const copy = { ...source, pages: [], journal: { jobs: [], quarantine: [] } };
+  const file = await encodeBackup(copy);
+  const controller = new AbortController();
+  const operation = inspectBackup(file, undefined, {
+    signal: controller.signal,
+    onProgress(event) {
+      assert.deepEqual(event, { phase: "verify", completed: 0, total: 0 });
+      queueMicrotask(() => controller.abort());
+    },
+  });
+  await assert.rejects(operation, { name: "AbortError" });
+  assert.deepEqual(await decodeBackup(file), copy);
+});
 
 test("reject malformed jobs and held page metadata even with intact checksums", async () => {
   const full = await encodeBackup(source);
@@ -507,4 +549,37 @@ test("legacy partial settings and notes retain exact strings across a metadata-o
   };
   const delta = await encodeBackup({ ...legacy, preferences }, full);
   assert.deepEqual((await decodeBackup(delta, full)).preferences, preferences);
+});
+
+test("a delta captures the requested cabinet before base verification yields", async () => {
+  const full = await encodeBackup(source);
+  const current = structuredClone(source);
+  let edited = false;
+  const delta = await encodeBackup(current, full, {
+    onProgress({ phase }) {
+      if (phase !== "base" || edited) return;
+      edited = true;
+      current.pages.length = 0;
+      current.journal.quarantine.length = 0;
+      current.preferences["vitrine-theme"] = "archive";
+    },
+  });
+  assert.ok(edited);
+  const saved = await decodeBackup(delta, full);
+  assert.equal(saved.preferences["vitrine-theme"], "midnight");
+  assert.equal(await saved.pages[0].blob.text(), "joined");
+  assert.equal(await saved.journal.quarantine[0].input.blob.text(), "review");
+});
+
+test("a late metadata repair cannot make an invalid captured manifest exportable", async () => {
+  const current = structuredClone(source);
+  current.journal.jobs[0].missing = ["unknown"];
+  await assert.rejects(
+    encodeBackup(current, undefined, {
+      onProgress() {
+        current.journal.jobs[0].missing = ["two"];
+      },
+    }),
+    /Invalid Vitrine backup source inventory/,
+  );
 });

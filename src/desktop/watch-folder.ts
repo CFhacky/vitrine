@@ -1,5 +1,6 @@
+import { storageFailure } from "./storage-failure.ts";
 import { watch } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { openLocalLibrary } from "./local-library.ts";
 
 export type ScanResult = { saved: number; missing: string[]; failed: string[] };
@@ -23,10 +24,17 @@ export async function watchFolder(
 ) {
   // The catalog checks identity when importing. Empty scans never call
   // ingest, so independently verify the watched folder before reporting loss.
-  const identity = await stat(source, { bigint: true });
+  // stat follows a junction back to a moved directory. Match the canonical
+  // path used by the catalog binding as well as the underlying directory.
+  const approved = await realpath(source);
+  const identity = await stat(approved, { bigint: true });
   async function checkSource() {
     const current = await stat(source, { bigint: true });
-    if (current.dev !== identity.dev || current.ino !== identity.ino)
+    if (
+      current.dev !== identity.dev ||
+      current.ino !== identity.ino ||
+      (await realpath(source)) !== approved
+    )
       throw Error("Watched source changed. Reconnect the original folder and restart the watch.");
   }
   const db = await openLocalLibrary(directory, source);
@@ -57,7 +65,9 @@ export async function watchFolder(
           saved += await db.ingest([name], mode, signal);
         } catch (error) {
           signal.throwIfAborted();
-          if ((error as NodeJS.ErrnoException).code === "ENOSPC") throw error;
+          // A catalog or volume failure affects the scan. Repeating it for
+          // every file can block on the same SQLite lock thousands of times.
+          if (storageFailure(error)) throw error;
           failed.push(name);
         }
       }

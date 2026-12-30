@@ -12,7 +12,7 @@ This preview opens a separate browser origin. An empty collection on first launc
 2. Choose a title, open a chapter row, select one page and set a custom cover. Switch between gallery and list. Try Archive, Midnight and Monochrome.
 3. Try single-page, facing pages and vertical scrolling in Reading settings. Inspect and bookmark a page. Return to the library and resume.
 4. Choose the database icon and download a backup. Select that file for verification. Restore only into an empty cabinet in a fresh profile. Backups contain private source URLs, settings, hidden pages and stored files in plaintext. Only open trusted backups. Close other tabs before restoring.
-5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. For large collections use Stream ZIP64 in supported browsers, choose a folder or use smaller batches.
+5. Export selected chapters. Direct folder writes create a new subfolder. A requested browser download does not prove that a file was written. Classic ZIP limits are checked before packing. For large collections use Stream ZIP64 in supported browsers, choose a folder or use smaller batches. For split PDFs, **Stream PDF ZIP64** writes one PDF at a time. Allow room for an additional temporary copy of the output. Failed selection exports keep the error in the dialog. Free space or choose another destination and retry. Check the saved archive with a ZIP64 reader before deleting anything.
 
 ## Check a collection
 
@@ -52,7 +52,7 @@ Restore requires a secure context with Web Locks, such as the local preview in C
 
 ## Reproduce the checks
 
-Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop and OCR tests, the production build and fourteen Playwright suites. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
+Run **npm ci** then **npm run verify** from the repository root. This runs TypeScript, library, server, desktop and OCR tests, the production build and fifteen Playwright suites. The last suite starts a temporary loopback server and checks for unexpected requests during local import, reload, backup and verification. The browser suites need installed Chrome or VITRINE_BROWSER=chromium with Playwright Chromium installed. They render the real cabinet against synthetic pages and mocked acquisition responses, without reading your browser profile.
 
 The import suite covers explicit page errors, truncated streams, reload, targeted retry and persistent quarantine. The library suite checks seven widths, full chapters after search, cancellation, custom covers and a 144-page backup round trip with page hashes.
 
@@ -66,7 +66,7 @@ New notes default to an original page. Choose **Joined page** for a note about t
 
 ## Arrange and print a volume
 
-In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a position. Undo recent moves or return to library order. Apply the order and save the volume. Original files keep their library order. If the inventory changes, reopen the contact sheet to review it before exporting. PDF output defaults to the image dimensions. Choose A4 or Letter, orientation and minimum margins for printing. Check the estimated resolution before sending an export to a printer.
+In Studio, choose **Pages** on a chapter. Move a page earlier, later or to a position. Undo recent moves or return to library order. Apply the order and save the volume. Original files keep their library order. If the inventory changes, reopen the contact sheet to review it before exporting. PDF output defaults to the image dimensions. Choose A4, A5, A6, ISO B5, ISO B6, US Letter, Digest (5.5 × 8.5 inches) or Trade (6 × 9 inches), then set orientation and margins. Choose the binding edge and extra gutter for facing sheets. Check a printed sample at actual size. Check the estimated resolution before sending an export to a printer.
 
 ## Limits
 

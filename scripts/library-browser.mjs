@@ -62,8 +62,8 @@ try {
     headless: true,
   });
   const errors = [];
-  async function freshCabinet() {
-    const page = await browser.newPage({
+  async function freshCabinet(profile) {
+    const page = profile ? await profile.newPage() : await browser.newPage({
       viewport: { width: 1280, height: 844 },
       acceptDownloads: true,
     });
@@ -145,7 +145,24 @@ try {
   }
   if (process.env.VITRINE_SPLIT_BENCH) {
     const { splitStudy } = await import("./split-study.mjs");
-    await splitStudy(await freshCabinet(), Number(process.env.VITRINE_SPLIT_BENCH));
+    const count = Number(process.env.VITRINE_SPLIT_BENCH);
+    if (process.argv.includes("--disk-profile")) {
+      // Use an isolated persistent profile with the normal disk quota. Never
+      // select an existing profile or modify browser storage limits.
+      const profile = await chromium.launchPersistentContext(join(dir, "profile"), {
+        channel: process.env.VITRINE_BROWSER || "chrome",
+        headless: true,
+        viewport: { width: 1280, height: 844 },
+        acceptDownloads: true,
+      });
+      try {
+        await splitStudy(await freshCabinet(profile), count);
+      } finally {
+        await profile.close();
+      }
+    } else {
+      await splitStudy(await freshCabinet(), count);
+    }
   }
   if (process.env.VITRINE_STUDIO_BENCH) {
     const {studioZip64} = await import("./studio-zip64.mjs");
@@ -265,7 +282,22 @@ try {
   await button(p, "Move").click();
   await button(p, "Page 1, original 3").waitFor();
   await button(p, "Apply order").click();
-  await p.getByLabel("PDF paper").selectOption("Letter");
+  // Native selects can truncate dimensions. Keep a wrapping readout below.
+  await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+  const paperPreset = p.getByLabel("PDF paper");
+  await paperPreset.selectOption("B6");
+  for (const key of ["B6", "Digest", "Trade"]) {
+    if (key !== "B6") await paperPreset.press("ArrowDown");
+    assert.equal(await paperPreset.inputValue(), key);
+    const label = await paperPreset.evaluate((el) => el.selectedOptions[0].text);
+    await p.getByRole("region", { name: "PDF settings" }).locator("p").filter({ hasText: label }).waitFor();
+    assert(await p.locator(".vs-window").evaluate((sheet) =>
+      sheet.scrollWidth <= sheet.clientWidth &&
+      [...sheet.querySelectorAll(".vs-print label")].every((el) => el.scrollWidth <= el.clientWidth),
+    ));
+  }
+  await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+  await paperPreset.selectOption("Letter");
   await p.getByLabel("Orientation").selectOption("landscape");
   await p.getByLabel("Minimum margin").selectOption("15");
   await p.getByText(/Lowest estimated resolution 49 ppi/).waitFor();

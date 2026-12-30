@@ -1,5 +1,6 @@
 // Run from the repository root after npm ci: node scripts/accessibility-browser.mjs
 // Chrome by default. Set VITRINE_BROWSER to chromium, firefox or webkit.
+// Add --pdf-retries to run only the two-page export keyboard fixture.
 import { createRequire } from "node:module";
 import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -16,7 +17,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const dir = await mkdtemp(join(root, ".accessibility-test-"));
 const origin = "https://vitrine.test";
 let browser;
-try {
+async function run() {
+  const pdfOnly = process.argv.includes("--pdf-retries");
   await writeFile(join(dir, "library.css"), '@import "../src/styles.css"; @source "../src";');
   await writeFile(
     join(dir, "index.html"),
@@ -64,7 +66,7 @@ try {
       offline: process.env.VITRINE_BROWSER !== "firefox",
       serviceWorkers: "block",
     });
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(pdfOnly ? 30000 : 10000);
     page.on("pageerror", (error) => errors.push(error.message));
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());
@@ -166,18 +168,20 @@ try {
         screen + " has unresolved text contrast",
       );
   }
-  await audit("Empty");
-  const address = p.locator("#page-url");
-  await address.focus();
-  await p.keyboard.type("https://example.org/book?chapter=2");
-  assert.equal(await address.inputValue(), "https://example.org/book?chapter=2");
-  await address.clear();
-  const [chooser] = await Promise.all([p.waitForEvent("filechooser"), button(p, "Files").click()]);
-  assert(chooser.isMultiple());
-  await chooser.setFiles([]);
-  await p.context().close();
-  p = await freshCabinet();
-  await p.evaluate(async () => {
+  if (!pdfOnly) {
+    await audit("Empty");
+    const address = p.locator("#page-url");
+    await address.focus();
+    await p.keyboard.type("https://example.org/book?chapter=2");
+    assert.equal(await address.inputValue(), "https://example.org/book?chapter=2");
+    await address.clear();
+    const [chooser] = await Promise.all([p.waitForEvent("filechooser"), button(p, "Files").click()]);
+    assert(chooser.isMultiple());
+    await chooser.setFiles([]);
+    await p.context().close();
+    p = await freshCabinet();
+  }
+  await p.evaluate(async (small) => {
     const db = await new Promise((resolve, reject) => {
       const req = indexedDB.open("vitrine");
       req.onsuccess = () => resolve(req.result);
@@ -188,11 +192,11 @@ try {
       canvas.width = 240;
       canvas.height = 360;
       const ctx = canvas.getContext("2d");
-      const names = ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
+      const names = small ? ["Ash & Iron"] : ["Ash & Iron", "The Blue Orchard", "The Long Crossing"];
       const rows = [];
       for (let s = 1; s <= names.length; s++) {
         for (let n = 1; n <= 2; n++)
-          for (let j = 1; j <= 6; j++) {
+          for (let j = 1; j <= (small ? 1 : 6); j++) {
             const id = [s, n, j].join("-");
             ctx.fillStyle = ["#b5301d", "#1f6182", "#967420"][s - 1];
             ctx.fillRect(0, 0, 240, 360);
@@ -232,7 +236,13 @@ try {
     } finally {
       db.close();
     }
-  });
+  }, pdfOnly);
+  if (pdfOnly) {
+    const { checkPdfRetries } = await import("./pdf-retries.mjs");
+    await checkPdfRetries(p);
+    assert.deepEqual(errors, []);
+    return;
+  }
   await p.reload();
   await p.locator(".vt-volume").first().waitFor();
   assert.equal(await p.locator(".vt-volume").count(), 3);
@@ -546,6 +556,10 @@ try {
     "PASS isolated axe accessibility scans and horizontal overflow checks in",
     process.env.VITRINE_BROWSER || "chrome",
   );
+}
+
+try {
+  await run();
 } finally {
   try {
     await browser?.close();

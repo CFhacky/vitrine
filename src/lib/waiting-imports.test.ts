@@ -11,6 +11,9 @@ test("waiting imports preserve separate ranges and suppress exact duplicates aft
 });
 test("reject malformed stored queue entries", () => {
   assert.throws(() => readWaiting('[{"url":null}]'));
+  assert.throws(() => readWaiting("https://example.org/private?title=Café"), {
+    message: "Could not read the saved import queue.",
+  });
   assert.throws(() => enqueue([], { url: "", from: "", to: "" }));
 });
 

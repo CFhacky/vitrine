@@ -5,6 +5,9 @@ export const PAPERS = {
   A5: "A5 · 148 × 210 mm",
   A6: "A6 · 105 × 148 mm",
   B5: "ISO B5 · 176 × 250 mm",
+  B6: "ISO B6 · 125 × 176 mm",
+  Digest: "Digest · 5½ × 8½ in",
+  Trade: "Trade · 6 × 9 in",
   Letter: "US Letter · 8½ × 11 in",
 };
 
@@ -43,7 +46,9 @@ export function printPlacement(width: number, height: number, print?: PrintPrese
   if (!isPrintPreset(print)) throw Error("Invalid PDF print settings.");
   const landscape =
     print.orientation === "landscape" || (print.orientation === "auto" && width > height);
-  const [short, long] = PageSizes[print.paper];
+  const [short, long] = print.paper === "Digest"
+    ? [5.5 * 72, 8.5 * 72]
+    : print.paper === "Trade" ? [6 * 72, 9 * 72] : PageSizes[print.paper];
   const [sheetWidth, sheetHeight] = landscape ? [long, short] : [short, long];
   const margin = (print.marginMm * 72) / 25.4;
   // Duplex spreads reserve the binding edge on alternating sides. Index

@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { spawnSync } from "node:child_process";
 import { renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import {
+  link,
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   rename,
   rm,
+  utimes,
   writeFile,
   open as openFile,
   stat,
@@ -89,6 +95,180 @@ test("a queued copy survives process exit and publishes exactly once on restart"
     offline.close();
   }
 });
+
+// Inject failures into this disposable worker only, at the point between
+// staging the synced output and publishing its hard link.
+function stagingWorker(
+  task: { directory: string; source: string },
+  failure: "before" | "after" | "ENOSPC" | "EDQUOT",
+) {
+  const entry = new URL("./copy-worker.ts", import.meta.url).href;
+  const stopFlag = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  return new Worker(
+    `
+    const fs = require("node:fs/promises");
+    const link = fs.link;
+    const failure = ${JSON.stringify(failure)};
+    fs.link = async (...args) => {
+      if (failure === "after") await link(...args);
+      if (failure === "before" || failure === "after") process.exit(37);
+      throw Object.assign(Error("private volume detail"), { code: failure });
+    };
+    require("node:module").syncBuiltinESMExports();
+    import(${JSON.stringify(entry)});
+    `,
+    { eval: true, workerData: { ...task, stopFlag, role: "vitrine-copy-worker" } },
+  );
+}
+
+for (const code of ["ENOSPC", "EDQUOT"] as const) {
+  test(code + " stops the worker without dropping requests or exposing volume details", async (t) => {
+    const { db, output, source } = await fixture(t);
+    const task = { directory: output, source };
+    try {
+      const first = await db.queueCopy(["a.png"]);
+      const second = await db.queueCopy(["b.png"]);
+      const messages: unknown[] = [];
+      const worker = stagingWorker(task, code);
+      worker.on("message", (message) => messages.push(message));
+      assert.deepEqual(await once(worker, "exit"), [0]);
+      assert.deepEqual(messages, [{
+        status: { job: 1, jobs: 2, state: "pending", pages: 0, total: 1, blockedBy: "capacity" },
+        result: { id: first, state: "pending", pages: 0, blockedBy: "capacity" },
+      }]);
+      assert.deepEqual(await readdir(join(output, "objects")), []);
+      assert.deepEqual(db.list(), []);
+      assert.deepEqual(db.pendingCopies().map((row) => row.id), [first, second]);
+      assert.deepEqual(await runQueuedCopies(task), [
+        { id: first, state: "saved", pages: 1 },
+        { id: second, state: "saved", pages: 1 },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+for (const linked of [false, true]) {
+  test(`copy worker exit ${linked ? "after" : "before"} linking an incoming object preserves recovery`, async (t) => {
+    const { db, output, source } = await fixture(t);
+    const id = await db.queueCopy(names).finally(() => db.close());
+    const task = { directory: output, source };
+    const worker = stagingWorker(task, linked ? "after" : "before");
+    assert.deepEqual(await once(worker, "exit"), [37]);
+    const objects = join(output, "objects");
+    const files = await readdir(objects);
+    const incoming = files.find((name) => name.startsWith(".incoming-"));
+    assert.ok(incoming);
+    const stage = join(objects, incoming);
+    assert.deepEqual(await readFile(stage), a);
+    assert.equal((await stat(stage)).nlink, linked ? 2 : 1);
+    // Damage the abandoned file with a same-size, valid but different PNG.
+    // After link() this changes the supposedly complete object too.
+    await writeFile(stage, b);
+    const retry = await openLocalLibrary(output);
+    try {
+      assert.deepEqual(retry.list(), []);
+      assert.ok(retry.hasPendingCopy(id));
+      if (linked) {
+        assert.deepEqual(await runQueuedCopies(task), [{ id, state: "pending", pages: 0 }]);
+        assert.ok(retry.hasPendingCopy(id));
+        assert.deepEqual(retry.list(), []);
+        const digest = files.find((name) => /^[0-9a-f]{64}$/.test(name));
+        assert.ok(digest);
+        // Explicit operator quarantine, never automatic deletion or repair.
+        await rename(join(objects, digest), join(output, "damaged"));
+      }
+      assert.deepEqual(await runQueuedCopies(task), [{ id, state: "saved", pages: 2 }]);
+      assert.deepEqual(retry.pendingCopies(), []);
+      assert.deepEqual(await retry.read(1), a);
+      assert.deepEqual(await retry.read(2), b);
+      assert.deepEqual(await readFile(stage), b);
+    } finally {
+      retry.close();
+    }
+  });
+}
+
+async function afterFirstStage(
+  t: TestContext,
+  source: string,
+  objects: string,
+  inspect: (path: string) => Promise<void>,
+) {
+  const probe = await openFile(join(source, names[0]), "r");
+  const prototype = Object.getPrototypeOf(probe) as FileHandle;
+  await probe.close();
+  const sync = prototype.sync;
+  t.mock.method(
+    prototype,
+    "sync",
+    async function (this: FileHandle) {
+      await sync.call(this);
+      const files = (await readdir(objects)).filter((name) => name.startsWith(".incoming-"));
+      assert.equal(files.length, 1);
+      assert.match(files[0], /^\.incoming-/);
+      await inspect(join(objects, files[0]));
+    },
+    { times: 1 },
+  );
+}
+
+test("a restarting worker leaves an active stage and unrelated incoming names alone", async (t) => {
+  const { db, source, output } = await fixture(t);
+  const objects = join(output, "objects");
+  const other = join(objects, ".incoming-" + randomUUID());
+  const alias = join(objects, ".incoming-" + randomUUID());
+  try {
+    const id = await db.queueCopy(["b.png"]);
+    await afterFirstStage(t, source, objects, async (active) => {
+      await writeFile(other, "unrelated");
+      await link(other, alias);
+      // Old timestamps and UUID-shaped names cannot establish abandonment.
+      for (const path of [other, active]) await utimes(path, 1, 1);
+      assert.deepEqual(await runQueuedCopies({ directory: output, source }), [
+        { id, state: "saved", pages: 1 },
+      ]);
+      assert.deepEqual(await readFile(active), a);
+      assert.equal(await readFile(other, "utf8"), "unrelated");
+      assert.equal(await readFile(alias, "utf8"), "unrelated");
+    });
+    assert.equal(await db.ingest(["a.png"], "copy"), 1);
+    assert.deepEqual(await db.read(1), b);
+    assert.deepEqual(await db.read(2), a);
+  } finally {
+    db.close();
+  }
+});
+
+for (const fail of [false, true]) {
+  test(`never publish or unlink a swapped staging file after ${fail ? "failed" : "successful"} sync`, async (t) => {
+    const { db, source, output } = await fixture(t);
+    const objects = join(output, "objects");
+    let replaced = "";
+    try {
+      const id = await db.queueCopy(["a.png"]);
+      await afterFirstStage(t, source, objects, async (active) => {
+        await rename(active, active + ".moved");
+        await writeFile(active, b);
+        replaced = active;
+        if (fail) throw Error("Injected sync failure");
+      });
+      await assert.rejects(db.resumeCopy(id), /staging file changed/i);
+      assert.ok(replaced);
+      assert.deepEqual(await readFile(replaced), b);
+      assert.deepEqual(await readFile(replaced + ".moved"), a);
+      assert.equal((await readdir(objects)).length, 2);
+      assert.deepEqual(db.list(), []);
+      assert.ok(db.hasPendingCopy(id));
+      assert.equal(await db.resumeCopy(id), 1);
+      assert.deepEqual(await db.read(1), a);
+      assert.deepEqual(await readFile(replaced), b);
+    } finally {
+      db.close();
+    }
+  });
+}
 
 test("reject changed source bytes and allow retry only when the original returns", async (t) => {
   const { source, db } = await fixture(t);
@@ -480,6 +660,74 @@ test("a disconnected notification sink cannot turn a saved copy into a retry", a
     assert.deepEqual(await runQueuedCopies(task), []);
     assert.deepEqual(await db.read(1), a);
     assert.deepEqual(await db.read(2), b);
+  } finally {
+    db.close();
+  }
+});
+
+test("a catalog failure pauses this worker snapshot and a restart drains untouched jobs", async (t) => {
+  const { source, output, db } = await fixture(t);
+  const task = { directory: output, source };
+  const sql = new DatabaseSync(join(output, "catalog.sqlite"));
+  try {
+    const first = await db.queueCopy(["a.png"]);
+    const second = await db.queueCopy(["b.png"]);
+    // Fail only the first write. If the worker keeps draining, b.png would publish.
+    sql.exec(`CREATE TRIGGER pause BEFORE INSERT ON history WHEN NEW.name='a.png'
+      BEGIN SELECT RAISE(ABORT, 'private catalog detail'); END`);
+    const events: unknown[] = [];
+    const results = await runQueuedCopies(task, undefined, (event) => {
+      events.push(event);
+    });
+    assert.deepEqual(results, [
+      { id: first, state: "pending", pages: 0, blockedBy: "catalog" },
+    ]);
+    assert.deepEqual(events, [
+      { job: 1, jobs: 2, state: "preparing", pages: 1, total: 1 },
+      { job: 1, jobs: 2, state: "pending", pages: 0, total: 1, blockedBy: "catalog" },
+    ]);
+    assert.equal(db.list().length, 0);
+    assert.deepEqual(db.pendingCopies().map((row) => row.id), [first, second]);
+    sql.exec("DROP TRIGGER pause");
+    assert.deepEqual(await runQueuedCopies(task), [
+      { id: first, state: "saved", pages: 1 },
+      { id: second, state: "saved", pages: 1 },
+    ]);
+    assert.deepEqual(await db.read(1), a);
+    assert.deepEqual(await db.read(2), b);
+    assert.deepEqual(db.pendingCopies(), []);
+  } finally {
+    sql.close();
+    db.close();
+  }
+});
+
+test("abort after staging preserves an earlier copy, unrelated names and a retryable request", async (t) => {
+  const { db, source, output } = await fixture(t);
+  const objects = join(output, "objects");
+  const other = join(objects, ".incoming-" + randomUUID());
+  const controller = new AbortController();
+  try {
+    await db.ingest(["a.png"], "copy");
+    await writeFile(join(source, "a.png"), b);
+    const id = await db.queueCopy(["a.png"]);
+    let stage = "";
+    await afterFirstStage(t, source, objects, async (active) => {
+      stage = active;
+      assert.deepEqual(await readFile(active), b);
+      await writeFile(other, "unrelated");
+      controller.abort();
+    });
+    await assert.rejects(db.resumeCopy(id, controller.signal), { name: "AbortError" });
+    assert.ok(stage);
+    await assert.rejects(readFile(stage), { code: "ENOENT" });
+    assert.equal(await readFile(other, "utf8"), "unrelated");
+    assert.ok(db.hasPendingCopy(id));
+    assert.deepEqual(await db.read(1), a);
+    assert.equal(await db.resumeCopy(id), 1);
+    assert.deepEqual(await db.read(1), a);
+    assert.deepEqual(await db.read(2), b);
+    assert.equal(await readFile(other, "utf8"), "unrelated");
   } finally {
     db.close();
   }

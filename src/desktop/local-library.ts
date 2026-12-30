@@ -1,9 +1,9 @@
 // Desktop evaluation only. The web app must never expose this through a route.
 // The host supplies the storage directory and the approved source root.
 import { DatabaseSync } from "node:sqlite";
-import { constants, lstatSync, type Stats, type BigIntStats } from "node:fs";
+import { constants, lstatSync, unlinkSync, type Stats, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { open, link, unlink, mkdir, lstat, realpath } from "node:fs/promises";
+import { open, link, mkdir, lstat, realpath } from "node:fs/promises";
 import { join, relative, isAbsolute, sep } from "node:path";
 import { imageDimensions, sniffImageMime } from "../lib/image-probe.ts";
 
@@ -78,7 +78,13 @@ async function readRegular(root: string, name: string, signal?: AbortSignal) {
   }
 }
 
-async function persist(root: string, digest: string, bytes: Uint8Array, signal?: AbortSignal) {
+async function persist(
+  root: string,
+  digest: string,
+  bytes: Uint8Array,
+  checkObjectRoot: () => void,
+  signal?: AbortSignal,
+) {
   const path = join(root, digest);
   // Reconciliation can revisit every page. Verify an existing object without
   // staging another full copy. Missing objects can be rebuilt from the source.
@@ -93,15 +99,23 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const temp = join(root, ".incoming-" + randomUUID());
+  checkObjectRoot();
   const handle = await open(temp, "wx", 0o600);
+  let owned: BigIntStats | undefined;
+  function checkStage() {
+    checkObjectRoot();
+    if (!owned || !sameIdentity(owned, lstatSync(temp, { bigint: true })))
+      throw Error("Staging file changed. Reopen the catalog.");
+  }
   try {
-    try {
-      await handle.writeFile(bytes, { signal });
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    // Keep the original inode open through cleanup. A replacement can appear
+    // at the same path while writing, syncing or waiting for the link.
+    owned = await handle.stat({ bigint: true });
+    checkStage();
+    await handle.writeFile(bytes, { signal });
+    await handle.sync();
     signal?.throwIfAborted();
+    checkStage();
     // A same-volume hard link publishes complete bytes without replacing
     // an existing object, including one written by a second process.
     try {
@@ -110,7 +124,12 @@ async function persist(root: string, digest: string, bytes: Uint8Array, signal?:
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
   } finally {
-    await unlink(temp);
+    try {
+      checkStage();
+      unlinkSync(temp);
+    } finally {
+      await handle.close();
+    }
   }
   // Removing the staging link can change ctime. Capture metadata afterwards.
   return verifyObject();
@@ -202,6 +221,10 @@ function bindCatalog(
 
 // One catalog per source tree. History remains queryable even if a later
 // version appears at the same relative path. No automatic object deletion.
+// A restart must not sweep .incoming-* files. Staging precedes BEGIN IMMEDIATE,
+// so even the SQLite writer can see an active copy from another worker. There
+// is no owner record for these names. Safe reclamation would require durable
+// file identities and a lock held by every producer throughout staging.
 // Omit source to read managed copies without binding or migrating the catalog.
 // Background resumes must never initialize or migrate a catalog.
 export async function openLocalLibrary(
@@ -456,7 +479,7 @@ export async function openLocalLibrary(
         if (queued && queued.expected.get(name)?.digest !== digest)
           throw Error("Queued image changed. Restore the original or queue a new copy.");
         if (mode === "copy" && !managed.has(digest))
-          managed.set(digest, await persist(objects, digest, bytes, signal));
+          managed.set(digest, await persist(objects, digest, bytes, checkObjectRoot, signal));
         pending.push({ name, digest, mode, bytes: bytes.length, ...dimensions });
         progress?.(pending.length);
       }
@@ -513,17 +536,25 @@ export async function openLocalLibrary(
     function list() {
       return db.prepare(latestRows).all();
     }
-    async function read(revision: number) {
+    async function read(revision: number, signal?: AbortSignal) {
+      signal?.throwIfAborted();
       const row = db.prepare("SELECT * FROM history WHERE revision=?").get(revision);
       if (!row || typeof row.digest !== "string" || !/^[a-f0-9]{64}$/.test(row.digest))
         throw Error("Unknown image.");
       if ((row.mode !== "copy" && row.mode !== "reference") || typeof row.name !== "string")
         throw Error("Invalid catalog entry.");
       if (row.mode === "reference" && key) checkBinding(db, key);
+      if (row.mode === "copy") checkObjectRoot();
       const { bytes } =
         row.mode === "copy"
-          ? await readRegular(objects, row.digest)
-          : await readRegular(await connectedSource(), row.name);
+          ? await readRegular(objects, row.digest, signal)
+          : await readRegular(await connectedSource(), row.name, signal);
+      // An open file can still return the original bytes when its root was
+      // replaced during the read. Recheck the approved tree before hashing.
+      signal?.throwIfAborted();
+      if (row.mode === "copy") checkObjectRoot();
+      else await connectedSource();
+      signal?.throwIfAborted();
       if (sha(bytes) !== row.digest)
         throw Error("Image changed or damaged. Original catalog entry retained.");
       const size = imageDimensions(bytes);

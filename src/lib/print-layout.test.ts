@@ -80,8 +80,11 @@ test("book sizes keep both minimum margins plus the alternating binding allowanc
     A5: [419.53, 595.28],
     A6: [297.64, 419.53],
     B5: [498.9, 708.66],
+    B6: [354.33, 498.9],
+    Digest: [396, 612],
+    Trade: [432, 648],
   } as const;
-  for (const paper of ["A5", "A6", "B5"] as const) {
+  for (const paper of ["A5", "A6", "B5", "B6", "Digest", "Trade"] as const) {
     for (const side of ["left", "right"] as const) {
       const print = {
         ...a4,
@@ -146,4 +149,24 @@ test("backup validation rejects malformed and out-of-range binding allowances", 
     { side: "left", extraMm: 200 },
   ])
     assert.throws(() => check(invalid));
+});
+
+test("compact and trade presets survive Studio backup validation and landscape PDF readback", async () => {
+  const bytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  for (const [paper, width, height] of [
+    ["B6", 498.9, 354.33], ["Digest", 612, 396], ["Trade", 648, 432],
+  ] as const) {
+    const print = { ...a4, paper, orientation: "landscape", marginMm: 25 } as const;
+    validateBackupPreferences({
+      "vitrine-studio-v1": JSON.stringify([
+        { id: "v", title: "Book", shelfId: "s", items: [], print },
+      ]),
+    });
+    const blob = await chapterPdf([{ bytes, mime: "image/png" }], undefined, { print });
+    const pdf = await PDFDocument.load(await blob.arrayBuffer());
+    assert.deepEqual(pdf.getPage(0).getSize(), { width, height });
+  }
 });

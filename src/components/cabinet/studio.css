@@ -102,3 +102,11 @@
 .vs-tools .vs-join { margin:0; flex:1 0 155px; min-width:0; }
 .vs-tools .vs-join select { flex:1; min-width:155px; }
 .vs-crop-preview > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+
+/* Account for text scaling when the print controls share a narrow sheet. */
+.vs-window:has(.vs-print) { container: studio / inline-size; }
+@container studio (width < 22rem) {
+  .vs-fields { grid-template-columns:minmax(0,1fr); }
+  .vs-work .vs-line, .vs-entry { flex-wrap:wrap; }
+  .vs-entry > div { flex-basis:100%; }
+}
