@@ -1,8 +1,15 @@
 import { watch } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { openLocalLibrary } from "./local-library.ts";
 
 export type ScanResult = { saved: number; missing: string[]; failed: string[] };
+
+// Catalogs can also contain manual imports and nested folders.
+function watchedImage(name: string) {
+  return (
+    !name.startsWith(".") && !name.includes("/") && /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name)
+  );
+}
 
 // Evaluate one opt-in folder per worker. Treat file events only as hints.
 // Reconcile against the durable catalog after startup and a quiet period.
@@ -14,6 +21,14 @@ export async function watchFolder(
   report: (result: ScanResult) => void,
   onError: (error: unknown) => void,
 ) {
+  // The catalog checks identity when importing. Empty scans never call
+  // ingest, so independently verify the watched folder before reporting loss.
+  const identity = await stat(source, { bigint: true });
+  async function checkSource() {
+    const current = await stat(source, { bigint: true });
+    if (current.dev !== identity.dev || current.ino !== identity.ino)
+      throw Error("Watched source changed. Reconnect the original folder and restart the watch.");
+  }
   const db = await openLocalLibrary(directory, source);
   const controller = new AbortController();
   const { signal } = controller;
@@ -23,13 +38,9 @@ export async function watchFolder(
   async function reconcile() {
     do {
       pending = false;
+      await checkSource();
       const files = (await readdir(source, { withFileTypes: true }))
-        .filter(
-          (file) =>
-            file.isFile() &&
-            !file.name.startsWith(".") &&
-            /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.name),
-        )
+        .filter((file) => file.isFile() && watchedImage(file.name))
         .map((file) => file.name)
         .sort();
       if (files.length > 4096) throw Error("Watch a folder containing at most 4,096 images.");
@@ -37,7 +48,7 @@ export async function watchFolder(
       const missing = db
         .list()
         .map((entry) => String(entry.name))
-        .filter((name) => !names.has(name));
+        .filter((name) => watchedImage(name) && !names.has(name));
       const failed: string[] = [];
       let saved = 0;
       for (const name of files) {
@@ -50,6 +61,7 @@ export async function watchFolder(
           failed.push(name);
         }
       }
+      await checkSource();
       if (!signal.aborted) report({ saved, missing, failed });
     } while (pending && !signal.aborted);
   }

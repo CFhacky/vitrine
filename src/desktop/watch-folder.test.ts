@@ -115,3 +115,49 @@ test("all concurrent closes wait until the in-flight scan has stopped", async (t
   assert.deepEqual(reports, []);
   assert.deepEqual(errors, []);
 });
+
+test("a nonrecursive watch reports only missing images inside its scope", async (t) => {
+  const { source, output, bytes, open, reports, errors } = await fixture(t);
+  await mkdir(join(source, "nested"));
+  const names = ["nested/a.png", ".hidden.png", "panel.bin", "gone.PNG"];
+  const db = await openLocalLibrary(output, source);
+  try {
+    for (const name of names) await writeFile(join(source, name), bytes);
+    await db.ingest(names, "copy");
+  } finally {
+    db.close();
+  }
+  await unlink(join(source, "gone.PNG"));
+  const active = await open();
+  try {
+    await active.rescan();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reports.at(-1), { saved: 0, missing: ["gone.PNG"], failed: [] });
+  } finally {
+    await active.close();
+  }
+});
+
+test("a replacement folder at the same path must not report the original inventory missing", async (t) => {
+  const { source, output, bytes, open, reports, errors } = await fixture(t);
+  await writeFile(join(source, "original.png"), bytes);
+  const active = await open();
+  try {
+    await active.rescan();
+    reports.length = 0;
+    await rename(source, source + "-offline");
+    await mkdir(source);
+    await active.rescan();
+    assert.deepEqual(reports, []);
+    assert.ok(errors.some((error) => /source.*changed/i.test(String(error))));
+  } finally {
+    await active.close();
+  }
+  const offline = await openLocalLibrary(output);
+  try {
+    assert.equal(offline.list().length, 1);
+    assert.deepEqual(await offline.read(1), bytes);
+  } finally {
+    offline.close();
+  }
+});

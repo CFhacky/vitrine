@@ -5,15 +5,34 @@ import { openLocalLibrary } from "./local-library.ts";
 type Result = { id: string; state: "saved" | "pending" | "removed"; pages: number };
 type Task = { directory: string; source: string };
 
-async function drain({ directory, source }: Task, signal: AbortSignal) {
+// Host-facing notifications contain counts only. Preparing a page is not a
+// successful save until the object and catalog transactions have finished.
+export type CopyStatus = {
+  job: number;
+  jobs: number;
+  state: "preparing" | Result["state"];
+  pages: number;
+  total: number;
+};
+type Message = { status: CopyStatus; result?: Result };
+
+async function drain({ directory, source }: Task, signal: AbortSignal, reporting: boolean, pollStop: () => void) {
   const catalog = await openLocalLibrary(directory, source, "resume");
   try {
-    for (const row of catalog.pendingCopies()) {
+    const snapshot = catalog.pendingCopies();
+    for (const [index, row] of snapshot.entries()) {
+      pollStop();
       if (signal.aborted) break;
       const id = String(row.id);
+      const counts = { job: index + 1, jobs: snapshot.length, total: Number(row.pages) };
+      const progress = reporting
+        ? (pages: number) => parentPort!.postMessage({
+            status: { ...counts, state: "preparing", pages },
+          } satisfies Message)
+        : undefined;
       let result: Result;
       try {
-        const pages = await catalog.resumeCopy(id, signal);
+        const pages = await catalog.resumeCopy(id, signal, progress, pollStop);
         result = { id, state: "saved", pages };
       } catch {
         // Never retry a failed item in a tight loop. A competing worker
@@ -21,7 +40,10 @@ async function drain({ directory, source }: Task, signal: AbortSignal) {
         const remains = catalog.hasPendingCopy(id);
         result = { id, state: remains ? "pending" : "removed", pages: 0 };
       }
-      parentPort!.postMessage(result);
+      parentPort!.postMessage({
+        result,
+        status: { ...counts, state: result.state, pages: result.pages },
+      } satisfies Message);
     }
   } finally {
     catalog.close();
@@ -32,22 +54,38 @@ if (!isMainThread && workerData?.role === "vitrine-copy-worker") {
   const controller = new AbortController();
   parentPort!.once("message", () => controller.abort());
   try {
-    await drain(workerData, controller.signal);
+    // Synchronous SQLite lock waits can delay delivery of a stop message.
+    await drain(workerData, controller.signal, workerData.reporting, () => {
+      if (Atomics.load(workerData.stopFlag as Int32Array, 0)) controller.abort();
+    });
   } finally {
     parentPort!.close();
   }
 }
 
-export function runQueuedCopies(task: Task, signal?: AbortSignal): Promise<Result[]> {
+export function runQueuedCopies(
+  task: Task,
+  signal?: AbortSignal,
+  notify?: (status: CopyStatus) => void | Promise<void>,
+): Promise<Result[]> {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
+    const stopFlag = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
     const worker = new Worker(new URL("./copy-worker.ts", import.meta.url), {
-      workerData: { ...task, role: "vitrine-copy-worker" },
+      workerData: { ...task, stopFlag, reporting: !!notify, role: "vitrine-copy-worker" },
     });
     const results: Result[] = [];
-    const stop = () => worker.postMessage("stop");
+    const stop = () => {
+      Atomics.store(stopFlag, 0, 1);
+      worker.postMessage("stop");
+    };
     signal?.addEventListener("abort", stop, { once: true });
-    worker.on("message", (result: Result) => results.push(result));
+    worker.on("message", ({ status, result }: Message) => {
+      if (result) results.push(result);
+      // Host notifications are best effort. A closed window or a rejected
+      // OS permission must never undo or retry a completed copy.
+      if (notify) void Promise.resolve().then(() => notify(status)).catch(() => {});
+    });
     worker.once("error", reject);
     worker.once("exit", (code) => {
       signal?.removeEventListener("abort", stop);

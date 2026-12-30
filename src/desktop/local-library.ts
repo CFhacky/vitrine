@@ -395,7 +395,12 @@ export async function openLocalLibrary(
       if (!queueTable.get()) return 0;
       return db.prepare("DELETE FROM copy_queue WHERE id=?").run(id).changes;
     }
-    async function resumeCopy(id: string, signal?: AbortSignal, progress?: (done: number) => void) {
+    async function resumeCopy(
+      id: string,
+      signal?: AbortSignal,
+      progress?: (done: number) => void,
+      pollStop?: () => void,
+    ) {
       await connectedSource();
       if (!queueTable.get()) throw Error("Unknown or completed copy.");
       const rows = db
@@ -406,7 +411,7 @@ export async function openLocalLibrary(
       const expected = new Map(
         rows.map((row) => [String(row.name), { digest: row.digest, prior: row.prior }]),
       );
-      return importBatch([...expected.keys()], "copy", signal, progress, { id, expected });
+      return importBatch([...expected.keys()], "copy", signal, progress, { id, expected, pollStop });
     }
     function ingest(
       names: string[],
@@ -421,7 +426,11 @@ export async function openLocalLibrary(
       mode: Mode,
       signal?: AbortSignal,
       progress?: (done: number) => void,
-      queued?: { id: string; expected: Map<string, { digest: unknown; prior: unknown }> },
+      queued?: {
+        id: string;
+        expected: Map<string, { digest: unknown; prior: unknown }>;
+        pollStop?: () => void;
+      },
     ) {
       if (mode !== "copy" && mode !== "reference") throw Error("Unknown storage mode.");
       if (names.length > 4096 || new Set(names).size !== names.length)
@@ -461,6 +470,10 @@ export async function openLocalLibrary(
       }
       db.exec("BEGIN IMMEDIATE");
       try {
+        // SQLite waits synchronously for another writer. The worker cannot
+        // deliver its normal abort event until this transaction returns.
+        queued?.pollStop?.();
+        signal?.throwIfAborted();
         checkBinding(db, key);
         // A cancelled or competing worker cannot publish stale results.
         if (queued && cancelCopy(queued.id) !== names.length)
@@ -488,6 +501,8 @@ export async function openLocalLibrary(
         if (mode === "copy") checkObjectRoot();
         if (!sameIdentity(catalogFile, lstatSync(catalog)))
           throw Error("Catalog file changed. Reopen the catalog.");
+        queued?.pollStop?.();
+        signal?.throwIfAborted();
         db.exec("COMMIT");
         return saved;
       } catch (error) {

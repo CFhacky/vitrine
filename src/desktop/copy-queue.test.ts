@@ -434,3 +434,53 @@ test("queue admission uses the filenames selected at invocation", async (t) => {
     db.close();
   }
 });
+
+test("host progress excludes identifiers and announces saves only after publication", async (t) => {
+  const { source, output, db } = await fixture(t);
+  try {
+    const failed = await db.queueCopy(names);
+    const valid = await db.queueCopy(["a.png"]);
+    await writeFile(join(source, "b.png"), a);
+    const events: unknown[] = [];
+    const published: number[] = [];
+    const results = await runQueuedCopies({ directory: output, source }, undefined, (event) => {
+      events.push(event);
+      if (event.state === "saved") published.push(db.list().length);
+    });
+    assert.deepEqual(results, [
+      { id: failed, state: "pending", pages: 0 },
+      { id: valid, state: "saved", pages: 1 },
+    ]);
+    assert.deepEqual(events, [
+      { job: 1, jobs: 2, state: "preparing", pages: 1, total: 2 },
+      { job: 1, jobs: 2, state: "pending", pages: 0, total: 2 },
+      { job: 2, jobs: 2, state: "preparing", pages: 1, total: 1 },
+      { job: 2, jobs: 2, state: "saved", pages: 1, total: 1 },
+    ]);
+    assert.deepEqual(published, [1]);
+    assert.deepEqual(db.pendingCopies().map((item) => item.id), [failed]);
+  } finally {
+    db.close();
+  }
+});
+
+test("a disconnected notification sink cannot turn a saved copy into a retry", async (t) => {
+  const { source, output, db } = await fixture(t);
+  try {
+    const id = await db.queueCopy(names);
+    const task = { directory: output, source };
+    let attempts = 0;
+    const results = await runQueuedCopies(task, undefined, () => {
+      attempts++;
+      if (attempts === 1) throw Error("Window closed");
+      return Promise.reject(Error("Notification permission denied"));
+    });
+    assert.equal(attempts, 3);
+    assert.deepEqual(results, [{ id, state: "saved", pages: 2 }]);
+    assert.deepEqual(await runQueuedCopies(task), []);
+    assert.deepEqual(await db.read(1), a);
+    assert.deepEqual(await db.read(2), b);
+  } finally {
+    db.close();
+  }
+});
