@@ -237,7 +237,8 @@ async function run() {
     const picker = p.getByLabel("Choose a local replacement");
     assert.match(await descriptionOf(picker), /Checksum mismatch.*Chapter 1 image 1/);
     await picker.focus();
-    await picker.setInputFiles({ name: "test.png", mimeType: "image/png", buffer: Buffer.from(before[1].content) });
+    const valid = { name: "test.png", mimeType: "image/png", buffer: Buffer.from(before[1].content) };
+    await picker.setInputFiles(valid);
     await p.keyboard.press("Tab");
     const confirm = button(p, "Replace image");
     await focusedInDialog(confirm);
@@ -246,6 +247,51 @@ async function run() {
     await focusedInDialog(button(p, "Cancel"));
     await p.keyboard.press("Enter");
     await focusedInDialog(picker);
+
+    // Lose access after the confirmation is visible and the header was
+    // readable. Never expose a browser path or leave a stale action enabled.
+    await picker.setInputFiles(valid);
+    await p.keyboard.press("Tab");
+    await focusedInDialog(confirm);
+    await p.evaluate(() => {
+      const read = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = async function () {
+        File.prototype.arrayBuffer = read;
+        throw new DOMException("private-fixture/rejected.jpg", "NotReadableError");
+      };
+    });
+    await p.keyboard.press("Enter");
+    const result = dialog.getByRole("status");
+    await result.filter({ hasText: "Could not read the replacement image" }).waitFor();
+    await focusedInDialog(result);
+    assert.doesNotMatch(await dialog.innerText(), /private-fixture|rejected.jpg/);
+    assert.equal(await confirm.count(), 0);
+    assert.deepEqual(await snapshot(), before);
+    await p.keyboard.press("Tab");
+    await focusedInDialog(picker);
+    await picker.setInputFiles(valid);
+    await p.keyboard.press("Tab");
+    await focusedInDialog(confirm);
+    await p.keyboard.press("Enter");
+    await result.filter({ hasText: "Replaced Chapter 1 image 1" }).waitFor();
+    await focusedInDialog(result);
+    assert.deepEqual((await snapshot())[0].content, before[1].content);
+    for (const target of [p.getByLabel("Verify a trusted backup"), button(p, "Download backup"),
+      dialog.locator("summary").filter({ hasText: "Image replacements" })]) {
+      await p.keyboard.press("Shift+Tab");
+      await focusedInDialog(target);
+    }
+    await p.keyboard.press("Enter");
+    await p.keyboard.press("Tab");
+    await focusedInDialog(button(p, "Undo replacement"));
+    p.once("dialog", d => d.accept());
+    await p.keyboard.press("Enter");
+    await result.filter({ hasText: "Restored previous bytes" }).waitFor();
+    await focusedInDialog(result);
+    assert.deepEqual(await snapshot(), before);
+    console.log("PASS unreadable image after confirmation, keyboard retry and byte-exact undo.");
+    await button(p, "Verify cabinet").press("Enter");
+    await result.filter({ hasText: "Checked 2 pages" }).waitFor();
   }
   const report = await dialog.innerText();
   assert.match(report, /Checksum mismatch/i);
@@ -371,6 +417,21 @@ async function run() {
     await sheet.waitFor({ state: "hidden" });
   }
   assert.deepEqual(await snapshot(review), []);
+  if (focusOnly) {
+    // Restore consumes the detached bytes that passed verification. Removing
+    // this disposable download must not strand the keyboard user at Restore.
+    await button(review, "Cabinet backup").press("Enter");
+    await trusted.setInputFiles(salvagePath);
+    await waitMessage(review, "Backup contains source mismatches.");
+    await focusedInDialog(sheet.getByRole("status"));
+    await rm(salvagePath);
+    await review.keyboard.press("Tab");
+    await focusedInDialog(recovery);
+    await review.keyboard.press("Enter");
+    await review.locator(".vt-volume").first().waitFor();
+    assert.deepEqual(await snapshot(review), before);
+    console.log("PASS keyboard restore after removing the verified backup file.");
+  }
   await review.context().close();
   console.log("PASS damaged source flagged despite valid backup file; recovery still available.");
   if (focusOnly) {

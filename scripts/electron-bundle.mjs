@@ -1,4 +1,4 @@
-// Linux fixture only. The four built files must stay separate from profiles,
+// Linux fixtures only. The built files must stay separate from profiles,
 // source images, SQLite files, receipts and all other mutable state.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -6,7 +6,17 @@ import { constants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
-const files = ["index.html", "main.cjs", "preload.cjs", "reader.js"];
+export function withReadOnlyBundle(dir, exercise) {
+  return checkBundle(dir, ["index.html", "main.cjs", "preload.cjs", "reader.js"], exercise);
+}
+
+export function withReadOnlyWorkerBundle(dir, exercise) {
+  return checkBundle(dir, ["native-import.mjs", "copy-worker.mjs"], exercise);
+}
+
+export function withReadOnlyBackgroundBundle(dir, exercise) {
+  return checkBundle(dir, ["main.mjs", "index.html", "run.mjs"], exercise);
+}
 
 // Child-process diagnostics can contain the fixture root and profile paths.
 // Share only recognized failure codes across the launcher boundary.
@@ -28,7 +38,7 @@ export function fixtureCode(code) {
     : "UNKNOWN";
 }
 
-async function inventory(dir, seal = false) {
+async function inventory(dir, files, seal = false) {
   const names = await readdir(dir);
   assert.ok(
     names.length === files.length && files.every((name) => names.includes(name)),
@@ -54,10 +64,10 @@ async function inventory(dir, seal = false) {
   return result;
 }
 
-export async function withReadOnlyBundle(dir, exercise) {
+async function checkBundle(dir, files, exercise) {
   const folder = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
-    const initial = await inventory(dir, true);
+    const initial = await inventory(dir, files, true);
     await folder.chmod(0o555);
     const original = await folder.stat({ bigint: true });
     async function check() {
@@ -68,7 +78,7 @@ export async function withReadOnlyBundle(dir, exercise) {
           current.ctimeNs === original.ctimeNs,
         "Electron bundle directory changed.",
       );
-      assert.deepEqual(await inventory(dir), initial, "Electron bundle file changed.");
+      assert.deepEqual(await inventory(dir, files), initial, "Electron bundle file changed.");
     }
     await exercise(check);
     await check();

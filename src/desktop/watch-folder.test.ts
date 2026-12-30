@@ -457,3 +457,55 @@ test("a reference scan repairs a missing unchanged copy but preserves a damaged 
     offline.close();
   }
 });
+
+test("tree monitoring ignores hidden and linked folders, reconnects a replacement and keeps missing originals", async (t) => {
+  const { output, source, bytes, reports, errors } = await fixture(t);
+  const outside = output + "-private",
+    hidden = join(source, ".hidden");
+  const nested = join(source, "Volume Δ");
+  for (const folder of [outside, hidden, nested]) {
+    await mkdir(folder);
+    await writeFile(join(folder, "1.png"), bytes);
+  }
+  await symlink(outside, join(source, "link"), "junction");
+  const watch = await watchFolder(
+    output,
+    source,
+    "copy",
+    (result) => reports.push(result),
+    (error) => errors.push(error),
+    { nested: true },
+  );
+  try {
+    await watch.rescan();
+    assert.deepEqual(reports[0], { saved: 1, failed: [], missing: [] });
+    await rename(nested, output + "-saved");
+    await symlink(outside, nested, "junction");
+    await watch.rescan();
+    assert.deepEqual(reports.at(-1)?.missing, ["Volume Δ/1.png"]);
+    await unlink(nested);
+    await mkdir(nested);
+    await watch.rescan();
+    await writeFile(join(outside, "new"), bytes);
+    await rename(join(outside, "new"), join(nested, "2.png"));
+    const deadline = Date.now() + 6000;
+    while (reports.reduce((n, r) => n + r.saved, 0) < 2 && Date.now() < deadline) await delay(50);
+    assert.deepEqual(errors, []);
+    assert.equal(
+      reports.reduce((n, r) => n + r.saved, 0),
+      2,
+    );
+  } finally {
+    await watch.close();
+  }
+  const db = await openLocalLibrary(output);
+  try {
+    assert.deepEqual(
+      db.list().map((row) => row.name),
+      ["Volume Δ/1.png", "Volume Δ/2.png"],
+    );
+    assert.deepEqual(await db.read(1), bytes);
+  } finally {
+    db.close();
+  }
+});

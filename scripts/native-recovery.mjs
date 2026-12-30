@@ -15,16 +15,25 @@ import { join } from "node:path";
 import { openLocalLibrary, verifyRecoverySnapshot } from "../src/desktop/local-library.ts";
 
 const [primary, secondary] = process.argv.slice(2);
-assert.ok(primary && secondary, "Supply two scratch directories.");
-assert.notEqual(
-  (await stat(primary)).dev,
-  (await stat(secondary)).dev,
-  "Supply two scratch directories on different filesystems.",
-);
-const first = await mkdtemp(join(primary, "vitrine-drill-"));
-let second;
+// Filesystem errors and assertion details can contain private paths or bytes.
+// Report the operation, never the exception or its stack.
+let guidance = "Supply two scratch directories.";
+let first, second;
 try {
+  assert.ok(primary && secondary, guidance);
+  guidance = "Check that the first scratch directory exists and is accessible.";
+  const from = await stat(primary);
+  assert.ok(from.isDirectory(), guidance);
+  guidance = "Check that the second scratch directory exists and is accessible.";
+  const to = await stat(secondary);
+  assert.ok(to.isDirectory(), guidance);
+  guidance = "Supply two scratch directories on different filesystems.";
+  assert.notEqual(from.dev, to.dev, guidance);
+  guidance = "Cannot write to the first scratch directory. Check permissions and available space.";
+  first = await mkdtemp(join(primary, "vitrine-drill-"));
+  guidance = "Cannot write to the second scratch directory. Check permissions and available space.";
   second = await mkdtemp(join(secondary, "vitrine-drill-"));
+  guidance = "Could not create the test snapshot. Check space, permissions and hard-link support.";
   const source = join(first, "Source");
   const root = join(first, "Old");
   const disconnected = join(first, "Disconnected");
@@ -47,6 +56,7 @@ try {
   } finally {
     writer.close();
   }
+  guidance = "The detached snapshot or torn-transfer check failed.";
   await rename(source, disconnected);
   await rm(root, { recursive: true });
   const expected = { revisions: 3, references: 1, queued: 1, objects: 2 };
@@ -59,6 +69,7 @@ try {
   await truncate(join(objects, (await readdir(objects))[0]), 1);
   await assert.rejects(check(torn), /missing|damaged/);
   assert.deepEqual((await readdir(torn)).sort(), ["catalog.sqlite", "objects"]);
+  guidance = "The offline recovery check failed. Check storage and hard-link support.";
   const fresh = join(first, "Recovered");
   await cp(backup.directory, fresh, { recursive: true });
   assert.deepEqual(await check(fresh), expected);
@@ -71,6 +82,7 @@ try {
   } finally {
     offline.close();
   }
+  guidance = "The reconnection, queue or preserved snapshot check failed.";
   await rename(disconnected, source);
   const recovered = await openLocalLibrary(fresh, source, "resume");
   try {
@@ -86,7 +98,15 @@ try {
   console.log(
     "PASS two filesystems, rejected torn transfer, read both revisions offline, reconnected one link, resumed one job and reverified the untouched backup.",
   );
+} catch {
+  console.error(guidance);
+  process.exitCode = 1;
 } finally {
-  if (second) await rm(second, { recursive: true, force: true, maxRetries: 3 });
-  await rm(first, { recursive: true, force: true, maxRetries: 3 });
+  for (const directory of [second, first]) {
+    if (!directory) continue;
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {
+      console.error("Could not remove a recovery drill folder. Check both scratch directories.");
+      process.exitCode = 1;
+    });
+  }
 }

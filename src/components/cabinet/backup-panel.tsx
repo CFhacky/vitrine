@@ -9,7 +9,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Database } from "lucide-react";
 import { Button } from "./button";
-import { useCabinet, readRawCabinet, replaceDamagedImage, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
+import { useCabinet, readRawCabinet, replaceDamagedImage, ReplacementReadError, undoImageReplacement, type Piece, type PieceInput } from "@/lib/cabinet-store";
 import { readImportArchive, type HeldPage } from "@/lib/import-journal";
 import { encodeBackup, inspectBackup, type BackupOptions } from "@/lib/backup";
 import { formatBytes } from "@/lib/format";
@@ -50,6 +50,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    verified?.update && "backup-update", warning && "backup-integrity",
  ].filter(Boolean).join(" ");
  const [message,setMessage] = useState("");
+ const [retryPage,setRetryPage] = useState<string | null>(null);
  const [busy,setBusy] = useState(false);
  const [storage,setStorage] = useState("");
  const status = useRef<HTMLParagraphElement>(null);
@@ -62,6 +63,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  }, [busy, message]);
  async function run(task:()=>Promise<void>){
    showResult.current = true;
+   setRetryPage(null);
    setBusy(true); setMessage("Checking cabinet…");
    try {await task()} catch(e){setMessage(e instanceof Error ? e.message : "Backup operation failed.")}
    finally {setBusy(false)}
@@ -163,10 +165,18 @@ export function BackupPanel({disabled=false, held, onRepair}: {
  }
  async function applyReplacement(){
    if(!replacement) return;
-   await replaceDamagedImage(replacement.page,replacement.hash,replacement.file);
+   try {
+     await replaceDamagedImage(replacement.page,replacement.hash,replacement.file);
+   } catch (error) {
+     if (error instanceof ReplacementReadError) {
+       setRetryPage(replacement.page.id);
+       setReplacement(null);
+     }
+     throw error;
+   }
    setReplacement(null);
    setIssues([]);
-   setMessage("Replaced "+replacement.page.title+". The previous image is kept below. Verify again to refresh findings.");
+   setMessage("Replaced "+replacement.page.title+". Open Image replacements to undo. Verify again to refresh findings.");
  }
  async function rollback(page:Piece) {
    await undoImageReplacement(page);
@@ -233,8 +243,11 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    await restoreCabinetCopy(copy,prefKeys);
    location.reload();
  }
+ // Put read failures immediately before the affected input. Tab returns
+ // to that picker even when verification found several damaged pages.
+ const result = <p ref={status} tabIndex={-1} role="status" className="text-base">{message}</p>;
  return <Dialog.Root onOpenChange={open=>{
-   if(!open){cancel.requested=true;setReplacement(null);setVerified(null);setFull(null);setIssues([]);setMessage("");return}
+   if(!open){cancel.requested=true;setRetryPage(null);setReplacement(null);setVerified(null);setFull(null);setIssues([]);setMessage("");return}
    navigator.storage?.estimate?.().then(({usage,quota})=>{
      if(quota) setStorage(formatBytes(usage??0)+" used of "+formatBytes(quota)+" browser allowance");
    }).catch(()=>{});
@@ -256,12 +269,16 @@ export function BackupPanel({disabled=false, held, onRepair}: {
   {issues.map(({severity,detail,repairUrl,replacement:target},index)=>(
     <li key={index} className="break-words">
       <span id={"finding-" + index}><b>{severity}</b> {detail}</span>
+      {target && retryPage===target.page.id && result}
       {target && <label className="block mt-2">Choose a local replacement
         <input type="file" id={"replacement-" + index} aria-describedby={"finding-" + index}
           disabled={busy || disabled} accept="image/jpeg,image/png,image/gif,image/webp,image/bmp,image/avif"
           className="block max-w-full p-2 border border-line" onChange={e=>{
             const file=e.target.files?.[0];
-            if(file) setReplacement({...target,file});
+            if(file) {
+              if(retryPage) {setRetryPage(null);setMessage("");}
+              setReplacement({...target,file});
+            }
             e.target.value="";
           }}/>
       </label>}
@@ -325,7 +342,7 @@ export function BackupPanel({disabled=false, held, onRepair}: {
    operation.abort();
    setMessage("Stopping after the current file operation…");
  }}>Stop backup</Button>}
- <p ref={status} tabIndex={-1} role="status">{message}</p>
+ {!retryPage && result}
  {warning && (
    <div role="alert" aria-atomic="true" id="backup-integrity" className="text-sm">
      {integrity.mismatched > 0 && <p>Original checksum mismatches ({integrity.mismatched}). Restoring keeps these potentially damaged images. Keep any older backups and run Verify cabinet after recovery.</p>}

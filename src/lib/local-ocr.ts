@@ -3,6 +3,7 @@ import { createOcrDecoder } from "./ocr-decode";
 import { recognizeInWorker } from "./ocr-worker";
 import { pageDigest } from "./page-digest";
 import { addTextBox, type TextBox } from "./page-text";
+import { readPart } from "./read-part";
 import workerUrl from "tesseract.js/dist/worker.min.js?url";
 import coreUrl from "tesseract.js-core/tesseract-core-lstm.wasm.js?url";
 import modelUrl from "@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url";
@@ -24,7 +25,7 @@ export async function identifyModel(file?: File) {
     throw Error("Unrecognized OCR model. Choose fra.traineddata or spa.traineddata from tessdata_fast 4.1.0.");
   // Reuse the UI selection snapshot for recognition, even if the source
   // drive disappears. The weak key allows a dismissed file to be collected.
-  const data = modelCopies.get(file) ?? new Blob([await file.arrayBuffer()]);
+  const data = modelCopies.get(file) ?? new Blob([await readPart(file)]);
   modelCopies.set(file, data);
   const digest = await pageDigest(data);
   if (

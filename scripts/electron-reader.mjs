@@ -21,10 +21,12 @@ if (
     : session
       ? process.argv.length !== 6 || !/^[0-9a-f]{64}$/.test(expected)
       : process.argv.length !== 3
-)
-  throw Error(
+) {
+  console.error(
     "Use ELECTRON followed by optional --preview or --check-snapshot, a snapshot directory and the saved catalog digest, or --trial and a working directory.",
   );
+  process.exit(2);
+}
 if (!executable || !isAbsolute(executable)) {
   console.error("Provide the absolute Electron executable path.");
   process.exit(2);
@@ -166,15 +168,17 @@ try {
       );
       await check();
       if (result.error) return fail(result.error.code);
-      if (
-        result.status !== 0 ||
-        !result.stdout.includes(
-          trial ? "PASS Electron trial" : session ? "PASS Electron snapshot" : "PASS Electron",
-        )
-      ) {
+      // A successful runtime may also print profile and source paths. For a
+      // user-provided session, forward only a recognized completion line.
+      const expectedLine = trial ? "PASS Electron " + phase : "PASS Electron snapshot preview";
+      const passed = session
+        ? result.stdout.split(/\r?\n/).includes(expectedLine)
+        : result.stdout.includes("PASS Electron");
+      if (result.status !== 0 || !passed) {
         return fail(result.stderr.match(/^Vitrine fixture failure ([A-Z_]+)$/m)?.[1]);
       }
-      console.log(result.stdout.trim());
+      if (!session) console.log(result.stdout.trim());
+      else if (trial) console.log(expectedLine);
       if (phase === "initial")
         await rename(join(state, "fixture-catalog"), join(state, "removed-original"));
     }

@@ -17,6 +17,11 @@ export function NotebookSubjects({ allowed, visibleId, onJump }: Props) {
     }
   }, [allowed, visibleId]);
   const [filter, setFilter] = useState("");
+  const [shown, setShown] = useState(batch);
+  const nextHeading = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (shown > batch) nextHeading.current?.focus();
+  }, [shown]);
   if (!subjects)
     return (
       <p role="alert">
@@ -36,15 +41,29 @@ export function NotebookSubjects({ allowed, visibleId, onJump }: Props) {
           type="search"
           autoComplete="off"
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onChange={(e) => {
+            setFilter(e.target.value);
+            setShown(batch);
+          }}
         />
       </label>
       <p role="status">
         {matches.length} {matches.length === 1 ? "subject" : "subjects"}
       </p>
-      {matches.map((subject) => (
-        <Subject key={subject.tag} subject={subject} onJump={onJump} />
+      {matches.slice(0, shown).map((subject, i) => (
+        <Subject
+          key={subject.tag}
+          subject={subject}
+          search={search}
+          onJump={onJump}
+          focusRef={i === shown - batch ? nextHeading : undefined}
+        />
       ))}
+      {matches.length > shown && (
+        <button type="button" onClick={() => setShown(shown + batch)}>
+          Show more subjects
+        </button>
+      )}
     </>
   );
 }
@@ -53,10 +72,14 @@ const batch = 24;
 
 function Subject({
   subject: { tag, references },
+  search,
   onJump,
+  focusRef,
 }: {
   subject: ReturnType<typeof notebookSubjects>[number];
+  search: string;
   onJump: Props["onJump"];
+  focusRef?: React.Ref<HTMLElement>;
 }) {
   const heading = useId();
   const [limit, setLimit] = useState(0);
@@ -73,7 +96,7 @@ function Subject({
         if (event.target === event.currentTarget) setLimit(event.currentTarget.open ? batch : 0);
       }}
     >
-      <summary id={heading}>
+      <summary id={heading} ref={focusRef}>
         {tag} · {references.length} {references.length === 1 ? "note" : "notes"}
       </summary>
       {limit > 0 && (
@@ -90,7 +113,16 @@ function Subject({
                   Go to <span id={heading + "-" + i}>{ref.chapter} · p. {ref.page}</span>
                 </button>
                 {ref.text && (
-                  <details>
+                  // A matching subject stays expanded as the filter changes.
+                  // Reset its note disclosures so a broader search hides old text.
+                  <details
+                    key={search}
+                    onToggle={({ currentTarget: preview }) => {
+                      if (!preview.open || !preview.contains(document.activeElement)) return;
+                      if (preview.getBoundingClientRect().bottom > window.innerHeight)
+                        preview.scrollIntoView({ block: "start" });
+                    }}
+                  >
                     <summary aria-describedby={heading + " " + heading + "-" + i}>
                       Show note {i + 1}
                     </summary>

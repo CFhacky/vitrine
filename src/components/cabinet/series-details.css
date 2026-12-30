@@ -217,9 +217,9 @@
     padding-inline: 0;
   }
 }
-/* On short screens the fixed header and footer can leave no room to
-   edit metadata. Scroll the whole dialog and keep the focused field visible. */
-@media (max-height: 540px) {
+/* A narrow header can wrap to several lines with enlarged text. Let the
+   whole dialog scroll when its header and footer could hide the editor. */
+@media (max-width: 799px), (max-height: 700px) {
   .vm-window { scroll-padding-block: 4px; }
   .vm-content { flex: none; overflow: visible; }
   .vm-window textarea { max-height: 60dvh; }

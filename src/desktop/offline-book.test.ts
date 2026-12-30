@@ -478,3 +478,30 @@ async function checkStoppedRead(t: TestContext, action: "abort" | "close") {
     book.close();
   }
 }
+
+test("native reads and legacy binding refuse truncated fields before using a valid filename", async (t) => {
+  const { source, storage, writer } = await fixture(t);
+  const name = "ch2/2.png";
+  await writeFile(join(source, name), png);
+  await writer.ingest([name], "reference");
+  const db = new DatabaseSync(join(storage, "catalog.sqlite"));
+  try {
+    db.exec("CREATE TEMP TABLE original AS SELECT * FROM history");
+    for (const field of ["name", "digest", "mode"]) {
+      db.exec(`UPDATE history SET ${field}=${field}||char(0)||'private-alias'`);
+      await assert.rejects(writer.read(1), /invalid catalog entry|unknown image/i);
+      assert.throws(() => writer.list(), /invalid offline catalog entry/i);
+      await assert.rejects(openOfflineBook(storage), /invalid offline catalog entry/i);
+      db.exec("DELETE FROM history; INSERT INTO history SELECT * FROM original");
+    }
+    assert.deepEqual(await writer.read(1), png);
+    db.exec("UPDATE history SET name=name||char(0)||'alias'; DROP TABLE source_binding; PRAGMA user_version=1");
+    await assert.rejects(async () => {
+      const reopened = await openLocalLibrary(storage, source);
+      reopened.close();
+    }, /v1 source/i);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+  } finally {
+    db.close();
+  }
+});

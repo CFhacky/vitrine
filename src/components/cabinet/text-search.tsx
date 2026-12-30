@@ -101,6 +101,21 @@ function HighlightPreview({ id, label, boxes }: { id: string; label: string; box
   );
 }
 
+// Observe the sheet for rotation and its description for text zoom.
+// HighlightPreview manages its own scroll position for the selected word.
+function watchSearchLayout(description: HTMLParagraphElement | null) {
+  const sheet = description?.closest('[role="dialog"]');
+  if (!description || !sheet) return;
+  const observer = new ResizeObserver(() => {
+    const active = document.activeElement;
+    if (active && sheet.contains(active) && !active.matches('[role="listbox"]'))
+      active.scrollIntoView({ block: "nearest" });
+  });
+  observer.observe(sheet);
+  observer.observe(description);
+  return () => observer.disconnect();
+}
+
 function SearchPanel({ current, onJump }: Props) {
   const { pieces, shelves } = useCabinet();
   const [query, setQuery] = useState("");
@@ -261,7 +276,7 @@ function SearchPanel({ current, onJump }: Props) {
 
   return (
     <>
-      <Dialog.Description>
+      <Dialog.Description ref={watchSearchLayout}>
         Search saved PDF text and OCR across the library. Recognition runs on this device
         and can miss or misread words.
       </Dialog.Description>
@@ -476,7 +491,7 @@ export function TextSearch({ current, onJump }: Props) {
         >
           <div className="vn-row">
             <Dialog.Title>Search page text</Dialog.Title>
-            <Dialog.Close aria-label="Close text search">
+            <Dialog.Close className="grid size-[44px] shrink-0 place-items-center" aria-label="Close text search">
               <X size={20} />
             </Dialog.Close>
           </div>

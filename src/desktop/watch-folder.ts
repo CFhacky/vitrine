@@ -2,16 +2,10 @@ import { ignoreObserverRejection } from "./observer.ts";
 import { SourceUnavailable, storageFailure, throwSourceUnavailable } from "./storage-failure.ts";
 import { watch } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
-import { openLocalLibrary } from "./local-library.ts";
+import { observeChildren, watchedImage } from "./watch-tree.ts";
+import { checkCatalogPin, openLocalLibrary, pinCatalog } from "./local-library.ts";
 
 export type ScanResult = { saved: number; missing: string[]; failed: string[] };
-
-// Catalogs can also contain manual imports and nested folders.
-function watchedImage(name: string) {
-  return (
-    !name.startsWith(".") && !name.includes("/") && /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name)
-  );
-}
 
 // Evaluate one opt-in folder per worker. Treat file events only as hints.
 // Reconcile against the durable catalog after startup and a quiet period.
@@ -22,12 +16,13 @@ export async function watchFolder(
   mode: "copy" | "reference",
   report: (result: ScanResult) => void,
   onError: (error: unknown) => void,
-  options: { existingOnly?: boolean } = {},
+  options: { existingOnly?: boolean; nested?: boolean } = {},
 ) {
   // The catalog checks identity when importing. Empty scans never call
   // reconcileImage, so independently verify the watched folder before reporting loss.
   // stat follows a junction back to a moved directory. Match the canonical
   // path used by the catalog binding as well as the underlying directory.
+  const pin = options.existingOnly ? pinCatalog(directory) : undefined;
   const approved = await realpath(source).catch(throwSourceUnavailable);
   const identity = await stat(approved, { bigint: true }).catch(throwSourceUnavailable);
   async function checkSource() {
@@ -48,26 +43,42 @@ export async function watchFolder(
     approved,
     options.existingOnly ? "resume" : "open",
     identity,
+    pin,
   );
   const controller = new AbortController();
   const { signal } = controller;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending = false;
   let running: Promise<void> | undefined;
+  function changed() {
+    if (signal.aborted) return;
+    clearTimeout(timer);
+    timer = setTimeout(rescan, 150);
+  }
+  function failedWatch() {
+    if (!signal.aborted)
+      ignoreObserverRejection(
+        onError(new SourceUnavailable("Source watch unavailable. Restart the watch.")),
+      );
+  }
+  const tree = options.nested ? observeChildren(approved, signal, changed, failedWatch) : undefined;
   async function reconcile() {
     do {
       pending = false;
       await checkSource();
-      const files = (await readdir(approved, { withFileTypes: true }).catch(throwSourceUnavailable))
-        .filter((file) => file.isFile() && watchedImage(file.name))
-        .map((file) => file.name)
-        .sort();
+      if (pin) checkCatalogPin(directory, pin);
+      const files = tree
+        ? await tree()
+        : (await readdir(approved, { withFileTypes: true }).catch(throwSourceUnavailable))
+            .filter((file) => file.isFile() && watchedImage(file.name))
+            .map((file) => file.name)
+            .sort();
       if (files.length > 4096) throw Error("Watch a folder containing at most 4,096 images.");
       const names = new Set(files);
       const missing = db
         .list()
         .map((entry) => String(entry.name))
-        .filter((name) => watchedImage(name) && !names.has(name));
+        .filter((name) => watchedImage(name, options.nested) && !names.has(name));
       const failed: string[] = [];
       let saved = 0;
       for (const name of files) {
@@ -83,6 +94,7 @@ export async function watchFolder(
         }
       }
       await checkSource();
+      if (pin) checkCatalogPin(directory, pin);
       if (!signal.aborted) ignoreObserverRejection(report({ saved, missing, failed }));
     } while (pending && !signal.aborted);
   }
@@ -104,17 +116,8 @@ export async function watchFolder(
   try {
     if (options.existingOnly && db.pendingCopies().length)
       throw Error("Finish pending copies before watching.");
-    const watcher = watch(approved, () => {
-      if (signal.aborted) return;
-      clearTimeout(timer);
-      timer = setTimeout(rescan, 150);
-    });
-    watcher.on("error", () => {
-      if (!signal.aborted)
-        ignoreObserverRejection(
-          onError(new SourceUnavailable("Source watch unavailable. Restart the watch.")),
-        );
-    });
+    const watcher = watch(approved, changed);
+    watcher.on("error", failedWatch);
     let closing: Promise<void> | undefined;
     void rescan();
     return {

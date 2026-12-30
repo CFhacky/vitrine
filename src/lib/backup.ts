@@ -47,7 +47,7 @@ function track(options: BackupOptions, phase: BackupProgress["phase"], total: nu
 
 async function sum(blob: Blob | ArrayBuffer, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const input = blob instanceof Blob ? await blob.arrayBuffer() : blob;
+  const input = blob instanceof Blob ? await readPart(blob) : blob;
   signal?.throwIfAborted();
   const bytes = await crypto.subtle.digest("SHA-256", input);
   signal?.throwIfAborted();
@@ -215,7 +215,7 @@ export async function encodeBackup(data: CabinetCopy, full?: Blob, options: Back
     // Detachment reads the source before sum() can check a deferred stop.
     options.signal?.throwIfAborted();
     if (!part.size) throw Error("Cannot back up an empty image.");
-    const bytes = owned && !hashes.has(part) ? await part.arrayBuffer() : undefined;
+    const bytes = owned && !hashes.has(part) ? await readPart(part) : undefined;
     const hash = hashes.get(part) ?? (await sum(bytes ?? part, options.signal));
     hashes.set(part, hash);
     const item: Part = { size: part.size, type: part.type, hash };

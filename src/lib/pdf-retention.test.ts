@@ -174,3 +174,21 @@ test("Undo keeps damaged bytes and their audit digests while held-page release s
     assert.equal(await saved.imageHistory![0].blob!.text(), "!");
   }
 });
+
+test("page edits cannot surface paths from unreadable history or PDF originals", async () => {
+  for (const target of ["legacy", "history", "pdf"]) {
+    const row = await fixture();
+    const [legacy, repaired] = row.originals!;
+    const source = target === "legacy" ? legacy.blob
+      : target === "history" ? repaired.imageHistory![0].blob! : repaired.pdfSource!.blob;
+    const read = source.arrayBuffer.bind(source);
+    source.arrayBuffer = async () => { throw Error("private-fixture/device/catalog.sqlite"); };
+    const plan = new Map([[row.id, row]]);
+    await assert.rejects(prepareTransfers(plan), {
+      name: "NotReadableError",
+      message: "Could not read the file. Check that it is available and try again.",
+    });
+    source.arrayBuffer = read;
+    assert(applyTransfer(row, await prepareTransfers(plan)));
+  }
+});
