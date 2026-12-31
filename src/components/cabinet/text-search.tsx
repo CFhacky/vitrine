@@ -2,18 +2,17 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { revealDialogFocus } from "./dialog-focus";
 import { ScanText, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { pieceObjectUrl, useCabinet, UNSORTED_ID, type Piece } from "@/lib/cabinet-store";
-import { buildLibrary } from "@/lib/library";
+import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
+import type { ReaderIndex } from "./reader";
 import { chapterRecognizer, identifyModel, NoPageTextError, recognizePage } from "@/lib/local-ocr";
 import type { TextBox } from "@/lib/page-text";
 import { createPageTextIndexer, pageMatcher } from "@/lib/page-text-search";
 import { readThrough } from "@/lib/notebook-subjects";
 import { readProgress } from "@/lib/progress";
-import { pageIndex } from "@/lib/page-targets";
 import { NotebookSubjects } from "./notebook-subjects";
 import "./text-search.css";
 
-type Props = { current: Piece; onJump: (id: string) => void };
+type Props = { indexData: ReaderIndex; current: Piece; onJump: (id: string) => void };
 const batch = 12;
 
 // Browser decoders and file readers can include private paths in exceptions.
@@ -43,12 +42,16 @@ function HighlightPreview({ id, label, boxes }: { id: string; label: string; box
   const prefix = useId();
   const preview = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
-  const [index, setIndex] = useState(0);
+  const [choice, setIndex] = useState(0);
+  // A corrected OCR layer can merge words or move the focused highlight.
+  const index = Math.min(choice, boxes.length - 1);
+  if (choice !== index) setIndex(index);
+  const active = boxes[index];
   function reveal() {
     if (list.current === document.activeElement)
       list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "center" });
   }
-  useLayoutEffect(reveal, [index]);
+  useLayoutEffect(reveal, [index, active.x, active.y, active.w, active.h]);
   // Rotation changes the viewport. Text zoom can move a highlight even
   // when the image itself keeps its size, as the instruction above it wraps.
   useLayoutEffect(() => {
@@ -116,8 +119,7 @@ function watchSearchLayout(description: HTMLParagraphElement | null) {
   return () => observer.disconnect();
 }
 
-function SearchPanel({ current, onJump }: Props) {
-  const { pieces, shelves } = useCabinet();
+function SearchPanel({ indexData: { library, byId, visibleId }, current, onJump }: Props) {
   const [query, setQuery] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
   const [limit, setLimit] = useState(batch);
@@ -135,7 +137,12 @@ function SearchPanel({ current, onJump }: Props) {
   const problem = useRef<HTMLParagraphElement>(null);
   const focusProblem = useRef(false);
   useLayoutEffect(() => {
-    if (failure && focusProblem.current) problem.current?.focus();
+    if (failure && focusProblem.current) {
+      // A skipped-page count can make the message taller than the sheet.
+      // Keep the first line (the page that failed) visible.
+      problem.current?.focus();
+      problem.current?.scrollIntoView({ block: "start" });
+    }
     focusProblem.current = false;
   }, [failure]);
   const modelInput = useRef<HTMLInputElement>(null);
@@ -171,23 +178,15 @@ function SearchPanel({ current, onJump }: Props) {
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
 
-  // Build only while the dialog is open. Use the same chapter and page
-  // ordering as the notebook so opening a result lands at its citation.
-  const library = useMemo(
-    () => buildLibrary(pieces, shelves, new Set(), UNSORTED_ID),
-    [pieces, shelves],
-  );
-  const visibleId = useMemo(() => pageIndex(pieces), [pieces]);
   const allowed = useMemo(
     () =>
       readThrough(
         library.find((series) => series.shelfId === current.shelfId),
         current.id,
-        new Set(readProgress().seen),
+        new Set(readProgress().seen.map(visibleId)),
       ),
-    [library, current.id, current.shelfId],
+    [library, current.id, current.shelfId, visibleId],
   );
-  const byId = useMemo(() => new Map(pieces.map((piece) => [piece.id, piece])), [pieces]);
   const indexPage = useMemo(createPageTextIndexer, []);
   const pages = useMemo(() => {
     return library.flatMap((series) =>
@@ -242,7 +241,7 @@ function SearchPanel({ current, onJump }: Props) {
     setChapterRun(chapter);
     setFailure("");
     setPhase("running");
-    setStatus("Starting recognition…");
+    if (!chapter) setStatus("Starting recognition…");
     const session = chapter ? chapterRecognizer() : undefined;
     if (session) task.signal.addEventListener("abort", session.close, { once: true });
     let saved = 0;
@@ -256,12 +255,12 @@ function SearchPanel({ current, onJump }: Props) {
       for (const [index, { piece, number }] of plan.entries()) {
         task.signal.throwIfAborted();
         at = number;
-        const prefix = chapter ? "Page " + number + " (" + (index + 1) + " of " + plan.length + ") · " : "";
+        // One live update per chapter page. The model can be reused and
+        // saved counts must exclude blank pages and work still in flight.
+        if (chapter) setStatus("Page " + number + " (" + (index + 1) + " of " + plan.length + ") · " + saved + " saved");
         try {
           await recognizePage(piece, task.signal, (message) => {
-            if (task.signal.aborted) return;
-            // Announce a single recognition milestone per page in chapter mode.
-            setStatus(prefix + (chapter && message.startsWith("Recognizing text") ? "Recognizing text" : message));
+            if (!chapter && !task.signal.aborted) setStatus(message);
           }, model?.file, session);
           saved++;
         } catch (error) {
@@ -375,7 +374,7 @@ function SearchPanel({ current, onJump }: Props) {
           )}
         </details>
       )}
-      {failure && <p ref={problem} role="alert" tabIndex={-1}>{failure}</p>}
+      {failure && <p ref={problem} role="alert" tabIndex={-1} data-ocr-feedback="">{failure}</p>}
       <div className="vn-row">
         <span>{source ? "This page · " + source.toUpperCase() : "No text on this page"}</span>
         {busy ? (
@@ -423,9 +422,11 @@ function SearchPanel({ current, onJump }: Props) {
           </button>
         </details>
       )}
-      <div role="status" aria-atomic="true">
-        {status && !chapterResult && <p>{status}</p>}
-        <p>
+      <div className="vt-search-status">
+        <p role="status" aria-atomic="true">{chapterResult ? "" : status}</p>
+        {/* Saving each page changes the index count. Keep matching-page
+            feedback available to readers searching during recognition. */}
+        <p role="status" aria-live={busy && chapterRun && !results ? "off" : "polite"}>
           {results
             ? (results.length === 1 ? "1 matching page" : results.length + " matching pages") +
               " · "
@@ -493,7 +494,7 @@ function SearchPanel({ current, onJump }: Props) {
   );
 }
 
-export function TextSearch({ current, onJump }: Props) {
+export function TextSearch({ indexData, current, onJump }: Props) {
   const [open, setOpen] = useState(false);
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
@@ -519,6 +520,7 @@ export function TextSearch({ current, onJump }: Props) {
             </Dialog.Close>
           </div>
           <SearchPanel
+            indexData={indexData}
             current={current}
             key={current.id}
             onJump={(id) => {

@@ -1,20 +1,8 @@
 // Run with node scripts/journal-browser.mjs. Set VITRINE_BROWSER to
 // chromium, webkit or firefox to use a Playwright browser.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { launchFixtureBrowser } from "./fixture-browser.mjs";
-import ts from "typescript";
-
-const source = await readFile(
-  new URL("../src/lib/import-journal.ts", import.meta.url),
-  "utf8",
-);
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.ESNext,
-  },
-});
+import { outputText } from "./journal-module.mjs";
 const origin = "https://vitrine.test";
 const browser = await launchFixtureBrowser();
 

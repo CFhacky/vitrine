@@ -8,7 +8,16 @@ import { Notebook } from "./notebook";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowLeft, Bookmark, ChevronLeft, ChevronRight, EyeOff, ScanSearch, Settings2, Minus, Plus } from "lucide-react";
 import { pieceObjectUrl, type Piece } from "@/lib/cabinet-store";
+import type { Series } from "@/lib/library";
 import "./reader.css";
+
+// The cabinet already grouped the full collection and resolved joined pages.
+// Use the same snapshot for navigation, citations and searchable text.
+export type ReaderIndex = {
+  library: readonly Series[];
+  byId: ReadonlyMap<string, Piece>;
+  visibleId: (id: string) => string;
+};
 
 type Fit = "width" | "height" | "page";
 type Options = { mode: "single" | "spread" | "scroll"; rtl: boolean; fit: Fit; cover: boolean; trim: number };
@@ -36,9 +45,11 @@ function sheets(pieces: Piece[], spread: boolean, cover: boolean) {
 }
 
 export function ReadView({
+  indexData,
   seriesName, chapterLabel, pieces, cursorId, rtl, fit, onCursor, onOpen, onBack, listPosition,
   onPrevChapter, onNextChapter, onBookmark, onSeen, bookmarkIds = [], onNoteJump,
 }: {
+  indexData: ReaderIndex;
   seriesName?: string;
   listPosition?: string;
   chapterLabel: string;
@@ -71,15 +82,20 @@ export function ReadView({
   const layout = useRef<HTMLSelectElement>(null);
   const trimSlider = useRef<HTMLInputElement>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
+  const pagesRef = useRef<HTMLDivElement>(null);
   const scrollCursor = useRef<string | null>(null);
   const alignedTop = useRef<number | null>(null);
   const index = Math.max(0, pieces.findIndex(p => p.id === cursorId));
   const current = pieces[index];
-  const sources = current ? noteSources(current) : { leaves: [], joins: [] };
-  const anchors = current ? pageTargets(current).map(target => target.id) : [];
+  // A disputed alias or an ID now active elsewhere cannot own this
+  // page's bookmark. Use the same projection as the notebook and gallery.
+  const belongsHere = (id: string) => indexData.visibleId(id) === current.id;
+  const anchors = current ? pageTargets(current).map(target => target.id).filter(belongsHere) : [];
+  const parts = current ? noteSources(current).leaves.filter(belongsHere) : [];
+  if (current && !parts.length) parts.push(current.id);
   const bookmarked = anchors.some(id => bookmarkIds.includes(id));
   function toggleBookmark() {
-    onBookmark(bookmarked ? anchors : sources.leaves, !bookmarked);
+    onBookmark(bookmarked ? anchors : parts, !bookmarked);
   }
   const scrolling = prefs.mode === "scroll";
   const groups = sheets(pieces, prefs.mode === "spread", prefs.cover);
@@ -115,7 +131,7 @@ export function ReadView({
     // explicit jump to a short spread. Preserve the selected page in that
     // case, but leave the focal point alone after a manual vertical pan.
     if (scrolling && alignedTop.current !== null) {
-      const image = node.querySelectorAll("img")[index]?.getBoundingClientRect();
+      const image = pagesRef.current?.children[index]?.getBoundingClientRect();
       const middle = node.getBoundingClientRect().top + node.clientHeight / 2;
       if (image && (middle < image.top || middle >= image.bottom)) alignPage(index);
       else alignedTop.current = node.scrollTop;
@@ -125,7 +141,7 @@ export function ReadView({
 
   function alignPage(i: number) {
     const node = stage.current;
-    const image = node?.querySelectorAll("img")[i];
+    const image = pagesRef.current?.children[i];
     if (!node || !image) return;
     node.scrollTop += image.getBoundingClientRect().top - node.getBoundingClientRect().top;
     // A short spread may never reach the viewport midpoint, especially at
@@ -184,9 +200,18 @@ export function ReadView({
     }
     alignedTop.current = null;
     const y = node.getBoundingClientRect().top + node.clientHeight / 2;
-    const images = node.querySelectorAll("img");
-    const page = Array.from(images).findIndex(image => image.getBoundingClientRect().bottom > y);
-    const id = pieces[page]?.id;
+    // Continuous pages are stacked in DOM order, even in RTL. Find the
+    // first bottom below the centre without measuring every preceding page.
+    const images = pagesRef.current?.children;
+    if (!images) return;
+    let low = 0;
+    let high = images.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (images[mid].getBoundingClientRect().bottom > y) high = mid;
+      else low = mid + 1;
+    }
+    const id = pieces[low]?.id;
     if (id && id !== cursorId) {
       scrollCursor.current = id;
       onCursor(id);
@@ -269,10 +294,10 @@ export function ReadView({
         <button onClick={toggleBookmark} aria-pressed={bookmarked} aria-label="Bookmark" title="Bookmark (B)">
           <Bookmark fill={bookmarked ? "currentColor" : "none"} />
         </button>
-        <Notebook current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
-          parts={sources.leaves} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
+        <Notebook indexData={indexData} current={{id:current.id,series:seriesName ?? "Untitled",chapter:chapterLabel,page:index+1}}
+          parts={parts} bookmarkIds={bookmarkIds} onBookmark={id => onBookmark([id], true)}
           onJump={jumpToPage}/>
-        <TextSearch current={current} onJump={jumpToPage}/>
+        <TextSearch indexData={indexData} current={current} onJump={jumpToPage}/>
         <button onClick={() => onOpen(current.id)} title="Inspect (I)" aria-label="Inspect"><ScanSearch /></button>
         <Dialog.Trigger title="Reading settings" aria-label="Reading settings"><Settings2 /></Dialog.Trigger>
         <button onClick={toggle} aria-label="Hide controls" title="Hide controls (H)"><EyeOff /></button>
@@ -358,7 +383,7 @@ export function ReadView({
             if (canTurnByTouch(event.currentTarget)) advance((x < .24) === prefs.rtl ? 1 : -1);
           } else toggle();
         }}>
-        <div className="vr-pages" style={{
+        <div ref={pagesRef} className="vr-pages" style={{
           width: zoom + "%",
           height: scrolling ? "auto" : zoom + "%",
           maxWidth: scrolling ? 1050 * zoom / 100 : undefined,

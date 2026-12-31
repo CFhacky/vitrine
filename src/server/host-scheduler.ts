@@ -3,6 +3,14 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
 const MAX_WAIT = 10_000;
+const NETWORK_RETRY = 400;
+const OFFLINE_PAUSE = 30_000;
+function transient(error: unknown) {
+  return (
+    error instanceof Error &&
+    /took too long|could not be reached|connection dropped/i.test(error.message)
+  );
+}
 function deferred() {
   return new Error("This source asked to pause. Retry the incomplete import later.");
 }
@@ -14,6 +22,9 @@ type Gate = {
   limit: number;
   successes: number;
   until: number;
+  firstFailure?: number;
+  lastFailure?: number;
+  offlineUntil?: number;
   waiting: Ticket[];
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -47,8 +58,12 @@ export function hostScheduler() {
     hosts.set(host, gate);
     function pump() {
       clearTimeout(gate.timer);
-      const delay = gate.until - Date.now();
-      if (delay > MAX_WAIT) {
+      const now = Date.now();
+      const delay = gate.until - now;
+      if (gate.offlineUntil && gate.offlineUntil > now) {
+        for (const ticket of gate.waiting.splice(0))
+          ticket.fail(Error("This source is unreachable. Retry the incomplete import later."));
+      } else if (delay > MAX_WAIT) {
         for (const ticket of gate.waiting.splice(0)) ticket.fail(deferred());
       }
       if (!gate.waiting.length && !gate.active) {
@@ -87,7 +102,15 @@ export function hostScheduler() {
     });
     try {
       signal?.throwIfAborted();
+      // Measure the quiet interval at admission. A queued page can wait out
+      // Retry-After without receiving any evidence of a continuing outage.
+      if (gate.lastFailure !== undefined && Date.now() - gate.lastFailure >= MAX_WAIT)
+        gate.firstFailure = undefined;
       const reply = await request();
+      // A slower sibling may still return after the offline pause starts.
+      // Any HTTP response proves reachability. Keep gate.until for pacing.
+      gate.firstFailure = undefined;
+      gate.offlineUntil = undefined;
       if (reply.kind === "done") {
         if (reply.status === 429 || reply.status >= 500) {
           gate.limit = Math.max(1, Math.floor(gate.limit / 2));
@@ -107,6 +130,25 @@ export function hostScheduler() {
         }
       }
       return reply;
+    } catch (error) {
+      // Apply the pause before releasing this slot. Backing off only the
+      // failing page lets the rest of a chapter flood an unreachable host.
+      // A successful probe warms the existing limit back up gradually.
+      if (!signal?.aborted && transient(error)) {
+        gate.limit = 1;
+        gate.successes = 0;
+        const now = Date.now();
+        gate.until = Math.max(gate.until, now + NETWORK_RETRY);
+        gate.lastFailure = now;
+        gate.firstFailure ??= now;
+        // Otherwise 200 unavailable pages can occupy a stream for nearly
+        // four minutes even when every connection fails immediately.
+        if (now - gate.firstFailure >= MAX_WAIT) {
+          gate.offlineUntil = now + OFFLINE_PAUSE;
+          gate.firstFailure = undefined;
+        }
+      }
+      throw error;
     } finally {
       gate.active--;
       pump();
@@ -151,12 +193,8 @@ export async function requestWithRetries<T extends Reply>(
     } catch (error) {
       signal?.throwIfAborted();
       const reason = error instanceof Error ? error : new Error("That site could not be reached.");
-      if (
-        attempt >= 3 ||
-        !/took too long|could not be reached|connection dropped/i.test(reason.message)
-      )
-        throw reason;
-      await sleep(400 * attempt, undefined, { signal });
+      if (attempt >= 3 || !transient(reason)) throw reason;
+      await sleep(NETWORK_RETRY * attempt, undefined, { signal });
       continue;
     }
     if (reply.kind !== "done" || (reply.status !== 429 && reply.status < 500)) return reply;

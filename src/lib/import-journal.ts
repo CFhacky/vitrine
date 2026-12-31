@@ -1,3 +1,4 @@
+import { clearBlobStore } from "./clear-blob-store.ts";
 import type { PieceInput } from "./cabinet-store.ts";
 
 export type ChapterJob = {
@@ -210,18 +211,12 @@ export function replaceImportArchive({ jobs, quarantine }: ImportArchive) {
     const held = tx.objectStore("quarantine");
     plans.clear();
     for (const job of jobs) plans.add(withoutMarker(job));
-    // WebKit may retain every backing file after clear(). Queue individual
-    // deletes before new holds, preserving atomic replacement across stores.
-    const keys = held.getAllKeys();
-    keys.onsuccess = () => {
-      try {
-        for (const key of keys.result) held.delete(key);
-        for (const page of quarantine)
-          held.add({ ...withoutMarker(page), _heldRevision: crypto.randomUUID() });
-      } catch {
-        tx.abort();
-      }
-    };
+    const replacements = quarantine.map(page => ({
+      ...withoutMarker(page), _heldRevision: crypto.randomUUID(),
+    }));
+    clearBlobStore(held, () => {
+      for (const page of replacements) held.add(page);
+    });
   });
 }
 

@@ -528,6 +528,29 @@ test("an unknown cancellation on a fresh catalog is a no-op", async (t) => {
   }
 });
 
+test("a changed host queue cannot publish even a matching prefix before reinspection", async (t) => {
+  const { db, output, source } = await fixture(t);
+  try {
+    const first = await db.queueCopy(["a.png"]);
+    const old = await db.queueCopy(["b.png"]);
+    const task = { directory: output, source };
+    assert.equal(db.cancelCopy(old), 1);
+    const next = await db.queueCopy(["b.png"]);
+    for (const expectedIds of [[first, old], [next, first], []]) {
+      await assert.rejects(runQueuedCopies({ ...task, expectedIds }), /copy queue changed/i);
+    }
+    assert.deepEqual(db.pendingCopies().map((row) => row.id), [first, next]);
+    assert.deepEqual(db.list(), []);
+    assert.deepEqual(await readdir(join(output, "objects")), []);
+    assert.deepEqual(await runQueuedCopies({ ...task, expectedIds: [first, next] }), [
+      { id: first, state: "saved", pages: 1 },
+      { id: next, state: "saved", pages: 1 },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
 test("two worker snapshots publish each request once, leaving an early cancellation untouched", async (t) => {
   const { db, output, source } = await fixture(t);
   const task = { directory: output, source };

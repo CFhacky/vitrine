@@ -41,6 +41,7 @@ export async function streamZip64(
   open: () => Promise<WritableStream<Uint8Array>>,
   signal: AbortSignal,
   progress?: (done: number, total: number) => void,
+  mode: "descriptor" | "java" = "descriptor",
 ) {
   signal.throwIfAborted();
   if (!Number.isSafeInteger(files.length) || files.length < 1)
@@ -52,6 +53,9 @@ export async function streamZip64(
     for (const { name } of files) checkName(name, seen);
   }
   const { ZipWriter, BlobReader } = await import("@zip.js/zip.js/lib/zip-core-custom.js");
+  // The optional two-pass path requires a staged destination whose abort
+  // discards partial output. Ordinary streaming remains single-pass.
+  const addJava = mode === "java" ? (await import("./java-zip-entry.ts")).addJavaEntry : null;
   signal.throwIfAborted();
   const destination = await open();
   try {
@@ -67,7 +71,8 @@ export async function streamZip64(
     const stream = Array.isArray(files) ? files : checkedArchive(files, signal);
     for await (const file of stream) {
       signal.throwIfAborted();
-      await writer.add(file.name, new BlobReader(file.blob), { signal });
+      if (addJava) await addJava(writer, file, signal);
+      else await writer.add(file.name, new BlobReader(file.blob), { signal });
       progress?.(++done, files.length);
     }
     signal.throwIfAborted();

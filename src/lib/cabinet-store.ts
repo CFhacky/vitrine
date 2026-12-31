@@ -1,3 +1,4 @@
+import { clearBlobStore } from "./clear-blob-store.ts";
 import { openV1Database, storageSession } from "./import-journal.ts";
 import { applyTransfer, attachments, copyUndoPage, deleteAndRetain, pdfSourceKey, prepareTransfers, walkPages, withoutExistingSources } from "./pdf-retention";
 import { validPageText, type PageText } from "./page-text";
@@ -874,11 +875,7 @@ export async function clearAllPieces(expected = snapshot): Promise<void> {
           keys.result.length !== ids.size || keys.result.some(key => typeof key !== "string" || !ids.has(key))) {
         throw Error("Cabinet changed or contains unreadable records. Reload and review before clearing.");
       }
-      if (detachStoredBlobs()) {
-        // On WebKit, clear() can leave every IndexedDB Blob file behind
-        // after restart. Delete live keys in this same transaction.
-        for (const key of keys.result) pieces.delete(key);
-      } else pieces.clear();
+      clearBlobStore(pieces);
       for (const id of shelves.keys()) {
         if (id !== UNSORTED_ID) shelfStore.delete(id);
       }
