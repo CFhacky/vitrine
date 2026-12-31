@@ -4,6 +4,8 @@
 
 Extract this branch into its own folder. With Node 22.16 and npm installed, run **preview-vitrine.bat**. On first use it installs the pinned dependencies. The local Vite server listens on 127.0.0.1 port 18264. Close its console when finished.
 
+To try the standalone **Windows Desktop preview** (with direct-to-disk library, folder watching, background copies, verified `.vitrine` export, and offline disk reader), run **launch-vitrine-desktop.bat**. It builds into and uses an isolated profile under `%LOCALAPPDATA%\VitrineDesktopPreview\` and expects Electron at `%LOCALAPPDATA%\vitrine-tools\electron\node_modules\electron\dist\electron.exe` (or override `VITRINE_ELECTRON`).
+
 This preview opens a separate browser origin. An empty collection on first launch is expected. Your old library remains at its existing address in the original browser profile. Do not point the preview at a live cabinet. Use sample files or a copy.
 
 ### Optional offline checkout check

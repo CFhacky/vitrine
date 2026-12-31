@@ -23,6 +23,7 @@ import { SeriesDetails } from "./series-details";
 import { useSeriesMetadata } from "./use-series-metadata";
 import { filterSeries } from "@/lib/series-metadata";
 import { BackupPanel } from "./backup-panel";
+import { DesktopPanel } from "./desktop-panel";
 import { readyImportJournal, storageSession, holdPage, readImportArchive, readJournalSnapshot, confirmHeldPage, releasePage, replaceImportArchive, saveJobs, reconcileChapter, isCovered, type ChapterJob } from "@/lib/import-journal";
 import * as Dialog from "@radix-ui/react-dialog";
 import { fileSave, supported as supportsFilePicker } from "browser-fs-access";
@@ -2389,6 +2390,7 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
                 <RotateCcw size={18} />
               </button>
             )}
+            <DesktopPanel />
             <BackupPanel held={quarantined} disabled={folderBusy || importing || stitching} onRepair={(target: string) => {
               if (busy.current || !/^https?:\/\//i.test(target)) return;
               setShowImports(true);
