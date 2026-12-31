@@ -65,12 +65,14 @@ try {
     assert.ok(
       Number.isInteger(Number(profile)) &&
         Number(profile) >= (illustrated ? 3 : 2) &&
-        Number(profile) <= (illustrated ? 1024 : 255),
+        Number(profile) <= (illustrated ? 2048 : 255),
     );
     cases.splice(0, cases.length, ...["full", "delta"].map((boundary) => ({ mode: "profile", boundary })));
   }
   if (process.argv.includes("--pdf-editions"))
     cases.splice(0, cases.length, { mode: "editions", boundary: "pdf" });
+  if (process.argv.includes("--duplicate-profiles"))
+    cases.splice(0, cases.length, ...["seed", "full", "delta"].map((boundary) => ({ mode: "duplicates", boundary })));
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -116,6 +118,17 @@ try {
     if (mode === "editions") {
       const { restorePdfEditions } = await import("./pdf-editions.mjs");
       await restorePdfEditions(await open(), async () => {
+        await context.close();
+        await launch();
+        return open();
+      });
+      assert.deepEqual(errors, []);
+      await context.close();
+      continue;
+    }
+    if (mode === "duplicates") {
+      const { duplicateProfiles } = await import("./duplicate-profiles.mjs");
+      await duplicateProfiles(await open(), root, boundary, async () => {
         await context.close();
         await launch();
         return open();

@@ -113,3 +113,24 @@ test("Keep widely spaced outlined letters, punctuation and vertical strokes", ()
     ],
   );
 });
+
+test("Reject repeated solid bars and paired lights but preserve the same spacing with glyphs", () => {
+  for (const letters of [false, true]) {
+    const img = canvas();
+    img.rect(10, 12, 252, 80, 245);
+    img.rect(270, 15, 100, 260, 25);
+    for (let i = 0; i < 8; i++) {
+      const x = 28 + i * 28;
+      img.rect(x, 38, 14, 21, 15);
+      if (letters) img.rect(x + 4, 42, 6, 13, 245);
+    }
+    for (let i = 0; i < 4; i++) {
+      const y = 40 + i * 56;
+      for (const x of [293, 323]) {
+        img.rect(x, y, 18, 18, 240);
+        if (letters) img.rect(x + 4, y + 4, 10, 10, 25);
+      }
+    }
+    assert.equal(detectBalloons(img).length, letters ? 2 : 0);
+  }
+});

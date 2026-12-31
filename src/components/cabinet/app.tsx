@@ -96,6 +96,7 @@ import {
 } from "@/lib/keys";
 import {
   archivePath,
+  groupArchivePages,
   buildLibrary,
   canonicalPage,
   chapterFolder,
@@ -1528,25 +1529,13 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
   }
 
   async function* archiveFilesForPieces(list: Piece[], fallbackSeries: string, assembly?: StudioChapter[], includeAddresses = false, matter?: Matter, signal?: AbortSignal, readBlob = pieceBlob): AsyncGenerator<NamedFile> {
-    // A stored chapter can span multiple source URLs. Keep Studio's exact
-    // boundaries and page order, including custom placements.
     const spreads = spreadLookup(assembly ?? []);
-    const placements = new Map<string, StudioChapter>();
-    for (const chapter of assembly ?? [])
-      for (const page of chapter.pieces) placements.set(page.id, chapter);
-    const groups = new Map<string, Piece[]>();
-    for (const piece of list) {
-      const key = placements.get(piece.id)?.key ?? `${piece.shelfId}\n${piece.sourcePage || piece.id}`;
-      const group = groups.get(key);
-      if (group) group.push(piece);
-      else groups.set(key, [piece]);
-    }
+    const groups = groupArchivePages<Piece, StudioChapter>(list, assembly ?? readingOrder);
     const bySeries = new Map<string, ManifestChapter[]>();
 
     let sequence = 0;
-    for (const [key, group] of groups) {
+    for (const [key, { chapter, group }] of groups) {
       signal?.throwIfAborted();
-      const chapter = placements.get(group[0].id);
       const ordered = chapter ? group : [...group].sort((a, b) => {
         const left = pageIndex(a.title);
         const right = pageIndex(b.title);
@@ -2222,10 +2211,21 @@ function ReadyCabinet({ cabinet }: { cabinet: ReturnType<typeof useCabinet> }) {
     if (command.id === "search" || command.id === "find" || command.id === "address") {
       const field = document.getElementById(command.id === "address" ? "page-url" : "search");
       if (!field) return false;
-      field.focus();
+      if (command.id === "address" && field.closest("[hidden]")) {
+        // Focus only after Add titles becomes visible. Leave an intervening
+        // pointer or keyboard focus move alone.
+        const opener = document.activeElement;
+        setShowImports(true);
+        requestAnimationFrame(() => {
+          if (document.activeElement === opener) field.focus();
+        });
+      } else field.focus();
       return true;
     }
     if (command.id === "gather") {
+      // The last address persists across launches. A shortcut in another
+      // field must not submit it while Add titles is collapsed.
+      if (!showImportPanel || folderBusy) return false;
       void runImport();
       return true;
     }

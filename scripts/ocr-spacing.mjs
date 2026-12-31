@@ -5,7 +5,8 @@
 // On Linux with Node 24.24 and canvas 1.2.1, 47dfc87 located 150 of 156
 // regions (missed six spaced ellipses) and made 30 extra proposals. The
 // spacing-only filter lost 50 more regions. The revised filter retained
-// all 150 and made 12 extra proposals. This set informed the revision.
+// all 150 and made 12 extra proposals. Repeated solid grids reduced this
+// to one on Node 22.16. This set informed both revisions.
 import assert from "node:assert/strict";
 import { detectBalloons } from "./ocr-balloon.mjs";
 import { score } from "./ocr-metrics.mjs";
@@ -180,5 +181,5 @@ if (process.argv.includes("--check")) {
   assert.equal(totals.samples, 192);
   assert.equal(totals.expected, 156);
   assert.deepEqual(regressions, [], "Regressed lettering samples");
-  assert.ok(totals.extra <= 12, "Unexpected region proposals");
+  assert.ok(totals.extra <= 2, "Unexpected region proposals");
 }

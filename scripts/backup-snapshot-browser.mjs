@@ -276,9 +276,71 @@ async function run(incremental) {
   await restored.context().close();
   await context.close();
 }
+// Observe a native FileReader while it is LOADING. Exercise the source
+// File, not an index or the baseline. The retry must still restore it.
+async function cancelFile() {
+  const context = await browser.newContext();
+  const page = await open(context);
+  const results = await page.evaluate(async (images) => {
+    const { encodeBackup, decodeBackup } = window.api;
+    const file = (png) => new File(
+      [Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], "plate.png", { type: "image/png" },
+    );
+    const copy = (blob) => ({
+      shelves: [{ id: "unsorted", name: "Unsorted", createdAt: 0 }],
+      pages: [{
+        id: "one", title: "Plate", tags: [], artist: "", notes: "", host: "",
+        imageUrl: "", sourcePage: "", shelfId: "unsorted", mime: blob.type,
+        width: 1, height: 1, bytes: blob.size, blob, savedAt: 1, order: 0,
+      }],
+      journal: { jobs: [], quarantine: [] },
+      preferences: {},
+    });
+    const full = await encodeBackup(copy(file(images[0])));
+    const source = file(images[1]);
+    const results = [];
+    for (const base of [undefined, full]) {
+      const controller = new AbortController();
+      const reason = new Error("Stopped while reading the page");
+      const read = FileReader.prototype.readAsArrayBuffer;
+      const events = [];
+      FileReader.prototype.readAsArrayBuffer = function (part) {
+        if (part === source) {
+          this.addEventListener("loadstart", () => {
+            if (this.readyState === FileReader.LOADING) events.push("loading");
+            controller.abort(reason);
+          });
+          this.addEventListener("abort", () => events.push("abort"));
+          this.addEventListener("load", () => events.push("load"));
+        }
+        return read.call(this, part);
+      };
+      try {
+        await encodeBackup(copy(source), base, { signal: controller.signal });
+      } catch (error) {
+        if (error !== reason) throw error;
+        events.push("cancelled");
+      } finally {
+        FileReader.prototype.readAsArrayBuffer = read;
+      }
+      const retry = await encodeBackup(copy(source), base, { signal: new AbortController().signal });
+      const restored = await decodeBackup(retry, base);
+      const bytes = await restored.pages[0].blob.arrayBuffer();
+      results.push([events, btoa(String.fromCharCode(...new Uint8Array(bytes)))]);
+    }
+    return results;
+  }, images);
+  await context.close();
+  assert.deepEqual(results, [false, true].map(() => [["loading", "abort", "cancelled"], images[1]]));
+  assert.deepEqual(errors, []);
+  console.log("PASS full and incremental Stop aborted a live page FileReader and retries restored exact PNG bytes.");
+}
 try {
-  await run(false);
-  await run(true);
+  await cancelFile();
+  if (!process.argv.includes("--file-only")) {
+    await run(false);
+    await run(true);
+  }
 } finally {
   await browser.close();
 }

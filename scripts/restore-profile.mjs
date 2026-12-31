@@ -1,5 +1,5 @@
 // VITRINE_BROWSER=chromium node --experimental-strip-types scripts/restore-browser.mjs --profile=96
-// Add --illustrated for 3–1024 skyline pages and pixel checks after restart.
+// Add --illustrated for 3–2048 skyline pages and pixel checks after restart.
 // Only this disposable Chromium instance reports process memory on Linux.
 // Sampling PSS apportions shared pages and excludes the fixture generator.
 import assert from "node:assert/strict";

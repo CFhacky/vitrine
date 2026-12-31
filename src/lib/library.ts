@@ -301,6 +301,28 @@ export function pageFile(index: number, mime: string): string {
   return `${String(index + 1).padStart(3, "0")}.${extensionFor(mime)}`;
 }
 
+// Export the resolved chapter, including title corrections and URL aliases.
+// Retain only selected IDs and preserve the caller's page order for Studio.
+export function groupArchivePages<T extends LibraryPiece, C extends Chapter>(pages: T[], chapters: C[]) {
+  const placements = new Map<string, C | undefined>();
+  for (const page of pages) placements.set(page.id, undefined);
+  for (const chapter of chapters) {
+    for (const page of chapter.pieces) {
+      if (placements.has(page.id)) placements.set(page.id, chapter);
+    }
+  }
+  const groups = new Map<string, { chapter: C | undefined; group: T[] }>();
+  for (const page of pages) {
+    const chapter = placements.get(page.id);
+    // Dropped files without a shelf chapter keep their original grouping.
+    const key = chapter?.key ?? `${page.shelfId}\n${page.sourcePage || page.id}`;
+    const found = groups.get(key);
+    if (found) found.group.push(page);
+    else groups.set(key, { chapter, group: [page] });
+  }
+  return groups;
+}
+
 export function archivePath(series: string, chapter: string, file: string): string {
   return `${safeSegment(series)}/${safeSegment(chapter)}/${file}`;
 }

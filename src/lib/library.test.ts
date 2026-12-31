@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pdfPartName, parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
+import { groupArchivePages, pdfPartName, parseRelease, chapterFolder, chapterLabel, chaptersInRange, newReleases, archivePath, buildLibrary, chapterGaps, chapterId, chapterNumber, chapterQueue, comicInfo, isCreditPage, seriesTitle, storedChapterId } from "./library.ts";
 
 test("a chapter title becomes the series, and the number stays a number", () => {
   assert.equal(seriesTitle("Record of Ragnarok Chapter 10"), "Record of Ragnarok");
@@ -168,4 +168,27 @@ test("mixed PDF names preserve both the ordinal and range on UTF-8 filesystems",
   assert.match(name, /^10001-𠮷+-Chapter-012\.10\.pdf$/u);
   assert.equal(pdfPartName(3, "", "Chapter-015"), "0003-Chapter-015.pdf");
   assert.equal(pdfPartName(1, "The Sea", "-ch-1-10"), "0001-The-Sea-ch-1-10.pdf");
+});
+
+test("series publishing keeps corrected chapters separate and combines URL aliases", () => {
+  const page = {
+    shelfId: "s", sourcePage: "https://a.test/ink/chapter-12.10/", host: "a.test",
+    savedAt: 1, order: 0, mime: "image/jpeg", width: 1, height: 1,
+  };
+  const pages = [
+    { ...page, id: "c", title: "Chapter 12 image 1" },
+    { ...page, id: "d", title: "Chapter 13 image 1" },
+    { ...page, id: "e", sourcePage: page.sourcePage.slice(0, -1), title: "Chapter 12 image 2" },
+  ];
+  const [series] = buildLibrary(pages, [{ id: "s", name: "Ink" }], new Set(), "unsorted");
+  const ordered = series.chapters.flatMap(ch => ch.pieces);
+  const groups = groupArchivePages(ordered, series.chapters);
+  assert.deepEqual([...groups.values()].map(({ chapter, group }) =>
+    [chapter?.label, chapter?.number, group.map(row => row.id)]), [
+    ["Chapter 12.10", 12.1, ["c", "e"]],
+    ["Chapter 13", 13, ["d"]],
+  ]);
+  const [selection] = groupArchivePages([pages[1]], series.chapters).values();
+  assert.equal(selection.chapter?.label, "Chapter 13");
+  assert.equal(selection.chapter?.sourcePage, page.sourcePage);
 });

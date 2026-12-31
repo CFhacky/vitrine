@@ -321,22 +321,31 @@ async function restart(bundle, queue, submit, drift, mode = "crash") {
       await after.tab.waitForFunction(() => !!window.resumeDiscovery);
       const refused = async (message) => {
         await restore.click();
-        await reviewer.waitForFunction(
-          (text) =>
-            window.vitrine
-              .notices()
-              .some((value) => typeof value === "string" && value.includes(text)),
-          message,
-        );
+        try {
+          await reviewer.waitForFunction(
+            (text) =>
+              window.vitrine
+                .notices()
+                .some((value) => typeof value === "string" && value.includes(text)),
+            message,
+          );
+        } catch (error) {
+          const info = await reviewer
+            .evaluate(async () => ({
+              notices: window.vitrine.notices(),
+              locks: await navigator.locks.query(),
+            }))
+            .catch(() => null);
+          throw Error(`${error.message} (expected ${JSON.stringify(message)}, saw ${JSON.stringify(info)})`);
+        }
       };
       await refused("Another tab is importing");
       await after.tab.evaluate(() => window.resumeDiscovery());
-      await after.tab.waitForFunction(async () => {
-        const { held } = await navigator.locks.query();
-        return (
-          localStorage.getItem("vitrine-waiting-v1") === "[]" &&
-          !held.some((lock) => lock.name === "vitrine-restore" || lock.name === "vitrine-import-worker")
-        );
+      await after.tab.waitForFunction(() => localStorage.getItem("vitrine-waiting-v1") === "[]");
+      // Wait on real Web Locks barriers rather than non-atomic navigator.locks.query().
+      await reviewer.evaluate(async () => {
+        await navigator.locks.request("vitrine-import-worker", { mode: "exclusive" }, () => {});
+        await navigator.locks.request("vitrine-restore", { mode: "exclusive" }, () => {});
       });
       assert.deepEqual(requests, [first.slice(2)], "reimport downloaded a transferred original");
       assert.deepEqual(
