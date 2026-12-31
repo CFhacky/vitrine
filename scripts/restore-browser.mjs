@@ -3,7 +3,7 @@
 // Set VITRINE_BROWSER=webkit or firefox for the non-CDP cases.
 // Pass --crash to additionally terminate disposable Chromium processes via CDP.
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, opendir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,6 +38,23 @@ if (process.argv.includes("--crash") && engine !== chromium)
 const masked = process.argv.includes("--masked-webkit");
 if (masked && engine !== webkit) throw Error("--masked-webkit requires WebKit");
 const origin = "https://vitrine.test/";
+// Measure only the closed synthetic profile. This includes the browser's
+// own files and journals. Logical size is not free space or resident memory.
+async function profileSize(path, total = { bytes: 0, blobs: 0, blobBytes: 0 }) {
+  for await (const entry of await opendir(path)) {
+    const child = join(path, entry.name);
+    if (entry.isDirectory()) await profileSize(child, total);
+    else if (entry.isFile()) {
+      const size = (await lstat(child)).size;
+      total.bytes += size;
+      if (entry.name.endsWith(".blob")) {
+        total.blobs++;
+        total.blobBytes += size;
+      }
+    }
+  }
+  return total;
+}
 const root = await mkdtemp(join(tmpdir(), "vitrine-restore-"));
 const originalCovers = JSON.stringify({ unsorted: "x".repeat(128 * 1024) });
 let context;
@@ -55,7 +72,8 @@ try {
   const repairs = process.argv.find((arg) => arg.startsWith("--repair-cycles="))?.split("=")[1];
   const repeat = repairs ?? process.argv.find((arg) => arg.startsWith("--cycles="))?.slice(9);
   if (repeat !== undefined) {
-    assert.match(repeat, /^([1-9]|1[0-9]|2[0-4])$/);
+    assert.match(repeat, /^[1-9][0-9]?$/);
+    assert.ok(Number(repeat) <= (repairs ? 48 : 24));
     cases.splice(0, cases.length, { mode: "cycles", boundary: "images" });
   }
   const profile = process.argv.find((arg) => arg.startsWith("--profile="))?.slice(10);
@@ -73,6 +91,8 @@ try {
     cases.splice(0, cases.length, { mode: "editions", boundary: "pdf" });
   if (process.argv.includes("--duplicate-profiles"))
     cases.splice(0, cases.length, ...["seed", "full", "delta"].map((boundary) => ({ mode: "duplicates", boundary })));
+  if (process.argv.includes("--clear-storage"))
+    cases.splice(0, cases.length, { mode: "clear", boundary: "files" });
   for (const { mode, boundary } of cases) {
     const errors = [];
     async function launch() {
@@ -147,6 +167,27 @@ try {
       await context.close();
       continue;
     }
+    if (mode === "clear") {
+      const { exerciseClear } = await import("./clear-storage.mjs");
+      const samples = [];
+      for (const stage of ["seed", "clear", "reopen"]) {
+        if (stage !== "seed") await launch();
+        await exerciseClear(await open(), stage);
+        await context.close();
+        assert.deepEqual(errors, []);
+        samples.push(await profileSize(join(root, mode + "-" + boundary)));
+      }
+      console.log("Closed profiles after seed, clear and reopen", samples);
+      if (engine === webkit) {
+        assert.ok(
+          samples[0].blobs > 0 && samples[0].blobBytes > 0,
+          "No nonempty WebKit blob files found after seeding. Cannot verify file cleanup.",
+        );
+        assert.equal(samples[2].blobs, 0, "WebKit retained cleared image files");
+      }
+      console.log("PASS cleared 513 images and 513 held pages across a cold restart.");
+      continue;
+    }
     if (mode === "cycles") {
       const { checkStorage } = repairs
         ? await import("./repair-cycles.mjs")
@@ -156,20 +197,18 @@ try {
         await checkStorage(await open(), cycle, Number(repeat));
         await context.close();
         assert.deepEqual(errors, []);
-        if (repairs && process.argv.includes("--round-trip") && engine === webkit) {
-          // Measure only our closed disposable WebKit profile. A clear()
-          // regression can pass every checksum but leak a full copy per run.
-          const files = (await readdir(root, { recursive: true })).filter((file) =>
-            file.endsWith(".blob"),
-          );
-          if (files.length) {
-            let bytes = 0;
-            for (const file of files) bytes += (await stat(join(root, file))).size;
-            console.log("WebKit retained", files.length, "blob files,", bytes, "bytes");
-            // 24 x 512px PNGs plus two revisions need under 24 MiB.
-            // Leave room for a second generation awaiting cleanup.
-            assert.ok(bytes < 72 * 1024 * 1024, "Unbounded file growth after clear and restore");
-          } else console.log("WebKit blob layout unavailable, skipped file growth check");
+        const measure = process.argv.includes("--measure-storage");
+        const guard = repairs && process.argv.includes("--round-trip") && engine === webkit;
+        if (measure || guard) {
+          const { bytes, blobs, blobBytes } = await profileSize(join(root, mode + "-" + boundary));
+          assert.ok(bytes > 0);
+          if (measure) console.log(JSON.stringify({ cycle, closedProfileBytes: bytes, blobs, blobBytes }));
+          if (guard && blobs) {
+            console.log("WebKit retained", blobs, "blob files,", blobBytes, "bytes");
+            // 24 x 512px PNGs and two revisions need under 24 MiB.
+            // Allow an additional generation awaiting cleanup.
+            assert.ok(blobBytes < 72 * 1024 * 1024, "Unbounded file growth after clear and restore");
+          } else if (guard) console.log("WebKit blob layout unavailable, skipped file growth check");
         }
       }
       continue;

@@ -1,10 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 
-export async function buildWorkerBundle(app) {
+export async function buildWorkerBundle(app, desktop = false) {
   // Keep Node built-ins and top-level await in both modules. A web-root
   // worker URL or a source .ts dependency breaks after moving the bundle.
-  const external = [/^node:/];
+  const external = [/^node:/, "electron"];
+  const entry = desktop ? "desktop-transfer-host.mjs" : "native-import.mjs";
   await build({
     base: "./",
     configFile: false,
@@ -19,9 +20,9 @@ export async function buildWorkerBundle(app) {
       outDir: app,
       minify: false,
       lib: {
-        entry: fileURLToPath(new URL("native-import.mjs", import.meta.url)),
+        entry: fileURLToPath(new URL(entry, import.meta.url)),
         formats: ["es"],
-        fileName: () => "native-import.mjs",
+        fileName: () => (desktop ? "main.mjs" : "native-import.mjs"),
       },
       rolldownOptions: { external, output: { codeSplitting: false } },
     },

@@ -14,6 +14,10 @@ export function withReadOnlyWorkerBundle(dir, exercise) {
   return checkBundle(dir, ["native-import.mjs", "copy-worker.mjs"], exercise);
 }
 
+export function withReadOnlyTransferBundle(dir, exercise) {
+  return checkBundle(dir, ["main.mjs", "index.html", "preload.cjs", "copy-worker.mjs"], exercise);
+}
+
 export function withReadOnlyBackgroundBundle(dir, exercise) {
   return checkBundle(dir, ["main.mjs", "index.html", "run.mjs"], exercise);
 }
